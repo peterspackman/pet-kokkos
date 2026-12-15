@@ -490,7 +490,7 @@ void attention_backward2(Workspace& ws, const std::string& key, View2D in_adj, V
   View2D dm = ws.tmp(T, D), dm_t = ws.tmp(K * T, D);
   linear_bwd(dm, ao, wo, 0);  // before in_adj, which may be ao, changes
   linear_bwd(dm_t, ao_t, wo, 0);
-  attention_bwd(ws, key, in_adj, cf_adj, ao, qkv, cf, wi, wo, as.tk, as.S, as.H, as.hd, as.temperature, beta);
+  attention_bwd(ws, key, in_adj, cf_adj, ao, qkv, cf, wi, wo, as.tk, as.S, as.H, as.hd, as.temperature, beta, false);
   View2D qa_t = ws.tmp(K * T, 3 * D);
   if (!attention_bwd_tan_fast(ws, qa_t, cf_adj_t, dm, dm_t, qkv, qkv_t, ws.peek2(key + ":merged"), merged_t,
                               ws.peek2(key + ":ml"), pbar, cf, cf_t, as.tk, as.S, as.H, as.hd, as.temperature, K)) {
@@ -948,6 +948,8 @@ HvpOut PetModel::hvp_pass(const DeviceEdgeData& dev, int K, RView2D vdot_raw) {
       dev.n_struct != 1 || dev.edge_capacity || dev.padded || (dev.n_local >= 0 && dev.n_local != dev.n_atoms) ||
       dev.centres() != dev.n_atoms)
     throw std::runtime_error("pet: the Hessian-vector product takes one whole structure");
+  if (h_.smooth_attention_cutoff)
+    throw std::runtime_error("pet: the Hessian-vector product has no smooth attention cutoff");
   const int R = dev.n_raw;
   if ((int) dev.raw_slot.extent(0) != R || (int) vdot_raw.extent(0) != K * R)
     throw std::runtime_error("pet: the Hessian-vector product needs the raw list's slots and K tangents per raw edge");

@@ -406,6 +406,13 @@ then `./models`, `.`, `$XDG_DATA_HOME/pet/models` (or
 `~/.local/share/pet/models`), and finally `models/` in the source tree.
 `pet-eval --models` lists what it can find.
 
+For models trained with `smooth_attention_cutoff`, use a version of metatrain
+that supports it when converting the checkpoint. Older model files without
+the flag keep the original attention. With smooth attention, `method="auto"`
+falls back to finite differences for Hessian-vector products. Use native
+precision for finite differences. The `wide` and `layers` recompute tiers
+keep the full attention rows in memory.
+
 ## Numerics
 
 `PET_PRECISION` sets the precision when you build:
