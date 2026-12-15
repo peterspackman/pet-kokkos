@@ -266,8 +266,10 @@ class Calculator {
   BatchResult compute_pairs(const DevicePairListView& pairs, const double* positions, const double* cell = nullptr,
                             bool compute_forces = true) const;
   // How far past its owned atoms an engine must supply ghosts: one cutoff per
-  // message-passing layer, and one more for an adaptive cutoff, which needs each
-  // of those atoms' complete neighbourhoods; with D3, at least its reach
+  // message-passing layer, one more for the feedforward featurizer, which
+  // combines the reversed messages once more after the last layer, and one more
+  // for an adaptive cutoff, which needs each of those atoms' complete
+  // neighbourhoods; with D3, at least its reach
   // (D3::ghost_cutoff without an exchange).
   double ghost_cutoff() const;
   // The same for an engine with an Exchange (ghosts one cutoff deep): PET's
