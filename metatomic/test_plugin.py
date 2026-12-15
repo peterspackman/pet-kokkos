@@ -148,8 +148,9 @@ def test_capabilities():
     # A CUDA build reads and writes device memory too, and says so first.
     assert capabilities.supported_devices in (["cpu"], ["cuda", "cpu"])
     assert 1 in capabilities.atomic_types and 8 in capabilities.atomic_types
-    # Two message-passing layers and the adaptive cutoff, 7.5 A each.
-    assert capabilities.interaction_range == pytest.approx(3 * 7.5)
+    # Two message-passing layers, the feedforward featurizer and the adaptive
+    # cutoff, 7.5 A each.
+    assert capabilities.interaction_range == pytest.approx(4 * 7.5)
 
     (pairs,) = m.requested_pair_lists()
     assert pairs.full_list

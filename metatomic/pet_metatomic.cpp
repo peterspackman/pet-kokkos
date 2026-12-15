@@ -413,7 +413,8 @@ class PetModel final : public metatomic::BaseModel {
     const std::vector<Device> devices = {Device::CPU};
 #endif
     // Everything an atom's energy depends on: one cutoff per message-passing
-    // layer, and one more for the adaptive cutoff (ghost_cutoff).
+    // layer, one more for the feedforward featurizer and one more for the
+    // adaptive cutoff (ghost_cutoff).
     return metatomic::ModelCapabilities::builder()
         .atomic_types(types)
         .interaction_range(calc_->ghost_cutoff())

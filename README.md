@@ -352,7 +352,8 @@ for `charge` and `spin_multiplicity` if the model is charge-conditioned
 (pet-omol). With `selected_atoms`, a system's energy is the selected atoms'
 share and its gradients are with respect to every atom, so an engine can pass
 ghost atoms out to the model's `interaction_range` (one cutoff per
-message-passing layer, plus one for the adaptive cutoff) and select its own.
+message-passing layer, plus one for the feedforward featurizer and one for the
+adaptive cutoff) and select its own.
 
 The plugin carries its own Kokkos, with its symbols hidden, and starts it with
 the first model.
