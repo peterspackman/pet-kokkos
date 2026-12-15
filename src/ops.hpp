@@ -122,16 +122,16 @@ void assemble_energy(RView1D per_atom, View1D net, IView1D species, RView1D comp
 
 // Multi-head attention over each atom's tokens (Tokens above), with log(cf) as a
 // per-key bias, followed by the output linear. `save` keeps what the backward
-// needs under `key`.
+// needs under `key`. `smooth`: metatrain's smooth_attention_cutoff (Hypers).
 void attention(Workspace& ws, const std::string& key, View2D out, View2D qkv, View2D cf_seq,
                const WeightRef& w_out, View1D b_out, const Tokens& tk, int S, int heads, int head_dim,
-               double temperature, bool save);
+               double temperature, bool save, bool smooth);
 // in_adj (onto beta * in_adj) is the adjoint of the input linear's input;
 // cf_seq_adj accumulates. `key` names the forward's saves.
 void attention_bwd(Workspace& ws, const std::string& key, View2D in_adj, View2D cf_seq_adj,
                    View2D out_adj, View2D qkv, View2D cf_seq, const WeightRef& w_in,
                    const WeightRef& w_out, const Tokens& tk, int S, int heads, int head_dim,
-                   double temperature, Net beta);
+                   double temperature, Net beta, bool smooth);
 // The same two over runs of atoms of about `chunk` tokens each, so that qkv and
 // the backward's other [T, wide] temporaries are a run's rows: make_qkv(q, r0,
 // r1) writes into q the qkv rows of tokens [r0, r1). The same bits as above.

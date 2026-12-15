@@ -194,6 +194,13 @@ inline const std::vector<std::string>& golden_models() {
   return m;
 }
 
+// Keep the untrained models out of golden_models(): other tests assume
+// trained weights and support for exact Hessian-vector products.
+inline const std::vector<std::string>& smooth_models() {
+  static const std::vector<std::string> m{"pet-random-smooth", "pet-random-smooth-adaptive"};
+  return m;
+}
+
 // The models a test of the machinery around the network runs -- neighbour
 // lists, caches, stepping, an engine's ghosts -- which is the same for every
 // architecture: every golden model on a GPU, and on the host only the first
