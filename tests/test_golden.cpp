@@ -30,9 +30,7 @@ constexpr double kStressTolerance = 1e-4;   // eV/Angstrom^3
 }  // namespace
 
 TEST_CASE("goldens reproduce the reference energy, forces and stress", "[model][golden]") {
-  std::vector<std::string> models = golden_models();
-  models.insert(models.end(), smooth_models().begin(), smooth_models().end());
-  for (const auto& model : models) {
+  for (const auto& model : all_golden_models()) {
     pet::Calculator* calcp = shared_calculator(model);
     if (!calcp) {
       WARN("model '" << model << "' is not installed; skipping its goldens");

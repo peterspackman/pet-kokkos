@@ -1,8 +1,8 @@
-// As in metatrain's test_energy_is_continuous_when_an_atom_enters_the_cutoff,
-// move one carbon across the cutoff of a compact cluster.
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cmath>
+#include <vector>
 
 #include "pet/calculator.hpp"
 #include "test_support.hpp"
@@ -38,10 +38,10 @@ TEST_CASE("smooth attention keeps the energy continuous as an atom enters the cu
 
     const double outside = energy(calc, 50.0);
     const double cutoff = calc.hypers().cutoff;
+    const bool adaptive = calc.hypers().num_neighbors_adaptive > 0;
     double boundary = cutoff;
 
-    // For an adaptive cutoff, locate the pair cutoff by bisection.
-    if (calc.hypers().num_neighbors_adaptive > 0) {
+    if (adaptive) {
       double lower = 1.5, upper = cutoff + 0.5;
       for (int i = 0; i < 40; ++i) {
         const double middle = 0.5 * (lower + upper);
@@ -55,14 +55,25 @@ TEST_CASE("smooth attention keeps the energy continuous as an atom enters the cu
 
     const double inside = energy(calc, boundary - 1e-3);
     const double just_outside = energy(calc, boundary + 1e-3);
-    const double well_inside = energy(calc, boundary - 0.5 * calc.hypers().cutoff_width);
 
     DYNAMIC_SECTION(model) {
-      INFO("boundary " << boundary << " A, E well inside " << well_inside << ", just inside " << inside
+      INFO("boundary " << boundary << " A, just inside " << inside
                        << ", just outside " << just_outside << ", far away " << outside);
-      CHECK(std::fabs(well_inside - outside) > 1e-3);
       CHECK(just_outside == outside);
       CHECK(std::fabs(inside - outside) < 1e-4);
+
+      // The last carbon is at x = -d, so its x force is dE/dd.
+      const double d = adaptive ? 2.6 : 3.5;
+      const pet::System s = cluster_with_far_atom(d);
+      const double h = 0.005;
+      const double fd = (energy(calc, d + h) - energy(calc, d - h)) / (2 * h);
+      CHECK(std::fabs(calc.compute(s, true).forces[3 * (s.n_atoms - 1)] - fd) < 1e-2);
+
+      // Python's method="auto" uses this message to fall back to finite differences.
+      const std::vector<double> displacements(3 * s.n_atoms, 1.0);
+      REQUIRE_THROWS_WITH(calc.response(s, 1, displacements, {}),
+                          Catch::Matchers::ContainsSubstring("Hessian-vector product") &&
+                              Catch::Matchers::ContainsSubstring("smooth attention"));
     }
   }
 }

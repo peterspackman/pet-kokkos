@@ -154,8 +154,7 @@ def unwrap(model):
     network itself -- see pet_backbone())."""
     if not (hasattr(model, "gnn_layers") or hasattr(model, "backend")):
         model = getattr(model, "model", model)
-    # metatrain after 2026.4.1 loads a checkpoint as a MetatrainModel: the PET
-    # module is its `core`, with the composition and the scaler beside it
+    # Newer metatrain versions keep the composition and scaler on the wrapper.
     if hasattr(model, "core") and not hasattr(model.core, "scaler"):
         core = model.core
         core.additive_models = model.additive_models
@@ -240,7 +239,8 @@ def load_named_model(model_name: str, version: str = "latest"):
 
 def extract_composition(model, target: str, n_species: int):
     """Per-species-index composition (reference) energies, length n_species."""
-    if len(model.additive_models) == 0:  # an untrained checkpoint has none yet
+    if len(model.additive_models) == 0:
+        warnings.warn("no additive models in the checkpoint, assuming zero composition energies")
         return [0.0] * n_species
     cm = model.additive_models[0]
     inner = getattr(cm, "model", cm)
@@ -252,7 +252,8 @@ def extract_composition(model, target: str, n_species: int):
 
 def extract_energy_scale(model, target: str) -> float:
     sc = model.scaler
-    if sc is None:  # an untrained checkpoint does not scale its energies
+    if sc is None:
+        warnings.warn("no scaler in the checkpoint, assuming an energy scale of 1")
         return 1.0
     inner = getattr(sc, "model", sc)
     block = inner.scales[target].block(0)

@@ -122,7 +122,7 @@ void assemble_energy(RView1D per_atom, View1D net, IView1D species, RView1D comp
 
 // Multi-head attention over each atom's tokens (Tokens above), with log(cf) as a
 // per-key bias, followed by the output linear. `save` keeps what the backward
-// needs under `key`. `smooth`: metatrain's smooth_attention_cutoff (Hypers).
+// needs under `key`.
 void attention(Workspace& ws, const std::string& key, View2D out, View2D qkv, View2D cf_seq,
                const WeightRef& w_out, View1D b_out, const Tokens& tk, int S, int heads, int head_dim,
                double temperature, bool save, bool smooth);

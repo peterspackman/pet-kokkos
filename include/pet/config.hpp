@@ -45,9 +45,6 @@ struct Hypers {
   CutoffFunction cutoff_function = CutoffFunction::Bump;
 
   double attention_temperature = 1.0;
-  // metatrain's smooth_attention_cutoff: a token attends to itself at full
-  // weight, and the central token weighs its neighbours with weights that grow
-  // smoothly with their cutoff factors (attention.cpp).
   bool smooth_attention_cutoff = false;
   double cutoff = 7.5;
   double cutoff_width = 0.5;

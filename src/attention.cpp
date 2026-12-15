@@ -76,7 +76,11 @@ struct Teams {
 };
 Teams teams(int N, int H, int S, std::size_t values) {
   const std::size_t bytes = sizeof(Net) * values + 16;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
   const int T = std::min(256, (S + kLanes - 1) / kLanes * kLanes);
+#else
+  const int T = 1;
+#endif
   const int level = bytes <= std::size_t(AttnPolicy::scratch_size_max(0)) ? 0 : 1;
   return {AttnPolicy(N * H, T).set_scratch_size(level, Kokkos::PerTeam(bytes)), level, bytes};
 }
@@ -234,7 +238,7 @@ struct Forward {
     for (int d = 0; d < nd; ++d) acc[d] = Net(0);
     Net mx = kOff, l = Net(0);
     for (int k = 0; k < cnt; ++k) {
-      const Net lc = smooth && k == sq ? Net(0) : lcf(k);  // smooth: itself at full weight
+      const Net lc = smooth && k == sq ? Net(0) : lcf(k);
       if (off(lc)) continue;
       const Net s = dot_row<HD>(K(k), q, nd) * sc + lc;
       const Net nm = s > mx ? s : mx;
@@ -1068,7 +1072,7 @@ __global__ void forward(const float* qkv, int ldq, const int* off, int N, const 
     float p[4];
     for (int i = 0; i < 2; ++i) {  // query row i: s[2i], s[2i+1] against k0, k0 + 1
       float x[2];
-      for (int j = 0; j < 2; ++j)  // smooth: a query attends to itself at full weight
+      for (int j = 0; j < 2; ++j)
         x[j] = lc[j] > -1e29f ? s[2 * i + j] * sc + (smooth && k0 + j == qr[i] ? 0.0f : lc[j]) : -1e30f;
       const float nm = fmaxf(mx[i], quad_max(fmaxf(x[0], x[1])));
       const float alpha = __expf(mx[i] - nm);
@@ -1203,7 +1207,7 @@ __global__ void backward(const float* qkv, int ldq, const int* off, int N, const
       Frag<X3> aa, dsa;  // as A: (x0, x2, x1, x3)
       for (int e = 0; e < 4; ++e) {  // key rr[e / 2], query q0 + e % 2
         const int i = e / 2, q = q0 + e % 2, slot = (e % 2) * 2 + e / 2;
-        const bool self = smooth && q == rr[i];  // a bias of 0, so no share of the cf adjoint
+        const bool self = smooth && q == rr[i];
         const float lcs = self ? 0.0f : lc[i];
         const float a = sl[q] > 0.0f && lc[i] > -1e29f ? __expf(s[e] * sc + lcs - sm[q]) * sl[q] : 0.0f;
         const float ds = a * (dp[e] - sd[q]);
@@ -1521,19 +1525,9 @@ void zero_dead(View2D x, const Tokens& tk) {
       });
 }
 
-// ---- smooth attention cutoff ------------------------------------------------------
-//
-// metatrain's smooth_attention_cutoff changes two things. Every token attends to
-// itself with a bias of 0 rather than its own log cf (the passes above, under
-// `smooth`). And the central token's row gets weights that grow smoothly with
-// the keys' cutoff factors f (smooth_cutoff_attention, metatrain's
-// transformer.py): with the logits soft-capped, L = c tanh(sc q.k / c), a key
-// with 0 < f < 1 scores
-//   s = L + log f - softplus(log(1 - f) + L - O),
-// O the log of the sum over the other live keys of exp(L + P log f), a key with
-// f >= 1 scores L, and the weights are softmax(s). The kernels below overwrite
-// the central rows the passes above wrote, and add that row's adjoints to theirs,
-// a team per (atom, head) in the network's precision whatever the attention mode.
+// Replace the central row with metatrain's smooth_cutoff_attention.
+// For 0 < f < 1 its score is L + log f - softplus(log(1 - f) + L - O),
+// where O = logsumexp(L + P log f) over the other keys.
 constexpr Net kLogitCap = Net(5);
 constexpr Net kEstablishedPower = Net(8);
 constexpr Net kTinyFactor = Net(1e-15);  // below it, log f passes no gradient
@@ -1543,7 +1537,7 @@ KOKKOS_INLINE_FUNCTION Net softplus(Net u) {
 }
 KOKKOS_INLINE_FUNCTION Net sigmoid(Net u) { return Net(1) / (Net(1) + Kokkos::exp(-u)); }
 
-// The log of the sum of exp(x) over the live keys [0, cnt) other than j.
+// Exclude j before summing to avoid cancellation when it dominates.
 KOKKOS_INLINE_FUNCTION Net log_others(const Net* x, int cnt, int j) {
   Net mx = kOff;
   for (int k = 0; k < cnt; ++k)
@@ -1555,13 +1549,13 @@ KOKKOS_INLINE_FUNCTION Net log_others(const Net* x, int cnt, int j) {
   return mx + Kokkos::log(sum);
 }
 
-// The central row's values per key in scratch: the capped logit L, x = L + P log f,
-// O (for 0 < f < 1) and the weight w, and the backward's ds, a and dl.
 struct CentralRow {
   View2D qkv, cf_seq;
   Tokens tk;
   int S, H, hd;
   Net sc;
+  int level;
+  std::size_t bytes;
 
   KOKKOS_INLINE_FUNCTION static std::size_t values(int S) { return 7 * std::size_t(S); }
 
@@ -1602,7 +1596,7 @@ struct CentralForward {
   KOKKOS_INLINE_FUNCTION void operator()(const Member& m) const {
     const int n = m.league_rank() / r.H, h = m.league_rank() % r.H, hd = r.hd, D = r.H * hd;
     const int cnt = r.tk.count(n), row0 = r.tk.row(n, 0);
-    Net* L = (Net*) m.team_scratch(0).get_shmem(sizeof(Net) * CentralRow::values(r.S));
+    Net* L = scratch(m, r.level, r.bytes);
     Net *x = L + r.S, *O = x + r.S, *w = O + r.S;
     r.weights(m, n, h, L, x, O, w);
     Kokkos::parallel_for(Kokkos::TeamThreadRange(m, hd), [&](int d) {
@@ -1613,10 +1607,7 @@ struct CentralForward {
   }
 };
 
-// With g the central row's output adjoint, dw = g.v and ds = w (dw - g.out),
-// a = ds sigmoid(log(1 - f) + L - O) the adjoint of O, and, through O, each key k
-// gets X = sum over the other keys j with 0 < f < 1 of a exp(x_k - O_j) on its
-// L and P X on its log f. The cf share (to be divided by f) is f df.
+// a is the adjoint of O. X collects the contributions from the other keys.
 struct CentralBackward {
   CentralRow r;
   View2D g0, qkv_adj, cfh;
@@ -1624,7 +1615,7 @@ struct CentralBackward {
   KOKKOS_INLINE_FUNCTION void operator()(const Member& m) const {
     const int n = m.league_rank() / r.H, h = m.league_rank() % r.H, hd = r.hd, D = r.H * hd, S = r.S;
     const int cnt = r.tk.count(n), row0 = r.tk.row(n, 0);
-    Net* L = (Net*) m.team_scratch(0).get_shmem(sizeof(Net) * CentralRow::values(S));
+    Net* L = scratch(m, r.level, r.bytes);
     Net *x = L + S, *O = x + S, *w = O + S, *ds = w + S, *a = ds + S, *dl = a + S;
     r.weights(m, n, h, L, x, O, w);
     Kokkos::parallel_for(Kokkos::TeamThreadRange(m, cnt), [&](int j) {
@@ -1646,7 +1637,7 @@ struct CentralBackward {
     Kokkos::parallel_for(Kokkos::TeamThreadRange(m, cnt), [&](int k) {
       const Net f = r.cf_seq(n, k);
       dl[k] = Net(0);
-      if (f <= Net(0)) return;  // a key no query sees
+      if (f <= Net(0)) return;
       Net X = Net(0);
       for (int j = 0; j < cnt; ++j)
         if (j != k && a[j] != Net(0)) X += a[j] * Kokkos::exp(x[k] - O[j]);
@@ -1678,17 +1669,6 @@ struct CentralBackward {
   }
 };
 
-// A team per (atom, head): whole warps (wavefronts) enough for its S keys on a
-// GPU, one thread on the host.
-AttnPolicy central_policy(int N, int H, int S) {
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-  const int T = std::min(256, (S + kLanes - 1) / kLanes * kLanes);
-#else
-  const int T = 1;
-#endif
-  return AttnPolicy(N * H, T).set_scratch_size(0, Kokkos::PerTeam(sizeof(Net) * CentralRow::values(S)));
-}
-
 template <int HD>
 void attention_impl(Workspace& ws, const std::string& key, View2D out, View2D qkv, View2D cf_seq,
                     const WeightRef& w_out, View1D b_out, const Tokens& tk, int S, int H, int hd,
@@ -1699,9 +1679,11 @@ void attention_impl(Workspace& ws, const std::string& key, View2D out, View2D qk
   View2D merged = save ? ws.n2(key + ":merged", T, D) : ws.tmp(T, D);
   View2D ml = save ? ws.n2(key + ":ml", N * H * S, 2) : View2D();
   auto finish = [&] {
-    if (smooth)
-      Kokkos::parallel_for("attn_central", central_policy(N, H, S),
-                           CentralForward{CentralRow{qkv, cf_seq, tk, S, H, hd, sc}, merged});
+    if (smooth) {
+      const Teams t = teams(N, H, S, CentralRow::values(S));
+      const CentralRow row{qkv, cf_seq, tk, S, H, hd, sc, t.level, t.bytes};
+      Kokkos::parallel_for("attn_central", t.policy, CentralForward{row, merged});
+    }
     zero_dead(merged, tk);
     linear(out, merged, w_out, b_out);
   };
@@ -1833,7 +1815,7 @@ struct Keys {
       for (int q = 0; q < cnt; ++q) {
         const Net invl = st.l[q * st.sm];
         if (invl <= Net(0)) continue;  // padding query
-        const bool self = smooth && q == sk;  // a bias of 0, so no share of the cf adjoint
+        const bool self = smooth && q == sk;
         const Net a = fast_exp(dot_row<HD>(Q(q), k, nd) * sc + (self ? Net(0) : lcf) - st.m[q * st.sm]) * invl;
         Net ds = Net(0);
         if constexpr (DK) ds = a * (dot_row<HD>(G(q), v, nd) - st.d[q * st.sd]);
@@ -2005,8 +1987,7 @@ void attention_bwd_impl(Workspace& ws, const std::string& key, View2D in_adj, Vi
   View2D cfh = ws.tmp(N * S, H);  // per key and head: the cf adjoint's share
   View2D dq_out = ws.tmp(N * H * S, 1);  // per query and head: dO.out
   View2D merged = ws.peek2(key + ":merged"), ml = ws.peek2(key + ":ml");
-  // smooth: the central rows' output adjoint, taken out of the passes' and added
-  // back through the smooth row's own backward
+  // Only CentralBackward should propagate the central row's adjoint.
   View2D g0 = smooth ? ws.tmp(N, D) : View2D();
   if (smooth)
     Kokkos::parallel_for(
@@ -2016,9 +1997,11 @@ void attention_bwd_impl(Workspace& ws, const std::string& key, View2D in_adj, Vi
         });
   // Last: the cf shares summed over heads, and the input's adjoint.
   auto cf_and_input_adjoint = [&] {
-    if (smooth)
-      Kokkos::parallel_for("attn_central_bwd", central_policy(N, H, S),
-                           CentralBackward{CentralRow{qkv, cf_seq, tk, S, H, hd, sc}, g0, qkv_adj, cfh});
+    if (smooth) {
+      const Teams t = teams(N, H, S, CentralRow::values(S));
+      const CentralRow row{qkv, cf_seq, tk, S, H, hd, sc, t.level, t.bytes};
+      Kokkos::parallel_for("attn_central_bwd", t.policy, CentralBackward{row, g0, qkv_adj, cfh});
+    }
     Kokkos::parallel_for(
         "attn_bwd_cf", RangePolicy(0, N * S), KOKKOS_LAMBDA(int i) {
           const int sk = i % S, n = i / S;

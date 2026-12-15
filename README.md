@@ -409,8 +409,9 @@ then `./models`, `.`, `$XDG_DATA_HOME/pet/models` (or
 For models trained with `smooth_attention_cutoff`, use a version of metatrain
 that supports it when converting the checkpoint. Older model files without
 the flag keep the original attention. With smooth attention, `method="auto"`
-falls back to finite differences for Hessian-vector products. The `wide`
-and `layers` recompute tiers keep the full attention rows in memory.
+falls back to finite differences for Hessian-vector products. Use native
+precision for finite differences. The `wide` and `layers` recompute tiers
+keep the full attention rows in memory.
 
 ## Numerics
 

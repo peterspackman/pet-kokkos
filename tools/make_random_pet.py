@@ -16,17 +16,7 @@
 # url = "https://download.pytorch.org/whl/cpu"
 # explicit = true
 # ///
-"""A small PET checkpoint with fixed pseudo-random weights, for tests.
-
-The species cover the structures in make_golden.py.
-The weights come from numpy, seeded by each parameter's name, so the checkpoint
-is the same whatever the torch version or the order the parameters are made in:
-
-    uv run tools/make_random_pet.py --out models/pet-random-smooth.ckpt
-    uv run tools/make_random_pet.py --adaptive 4 --out models/pet-random-smooth-adaptive.ckpt
-
-then convert_pet.py --ckpt and make_golden.py --ckpt as for any checkpoint.
-"""
+"""Make a reproducible PET checkpoint for the smooth attention tests."""
 import argparse
 import zlib
 
@@ -59,8 +49,7 @@ def make_model(adaptive):
 
 
 def fill(model):
-    """Matrices N(0, 1/fan_in), norm weights 1 + N(0, 0.1^2), everything else
-    N(0, 0.1^2), each from a generator seeded by the parameter's name."""
+    # Seed by name so the order of the parameters doesn't matter.
     with torch.no_grad():
         for name, p in model.named_parameters():
             rng = np.random.default_rng([SEED, zlib.crc32(name.encode())])

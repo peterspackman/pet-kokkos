@@ -194,11 +194,16 @@ inline const std::vector<std::string>& golden_models() {
   return m;
 }
 
-// Keep the untrained models out of golden_models(): other tests assume
-// trained weights and support for exact Hessian-vector products.
+// Some tests using golden_models() require exact Hessian-vector products.
 inline const std::vector<std::string>& smooth_models() {
   static const std::vector<std::string> m{"pet-random-smooth", "pet-random-smooth-adaptive"};
   return m;
+}
+
+inline std::vector<std::string> all_golden_models() {
+  auto models = golden_models();
+  models.insert(models.end(), smooth_models().begin(), smooth_models().end());
+  return models;
 }
 
 // The models a test of the machinery around the network runs -- neighbour
