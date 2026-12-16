@@ -71,8 +71,9 @@ class PluginCalculator(Calculator):
         if device not in capabilities.supported_devices:
             raise ValueError(f"the model runs on {capabilities.supported_devices}, not {device}")
         self.device = device
-        (self.pairs,) = self.model.requested_pair_lists()
-        self.inputs = {q.name for q in self.model.requested_inputs()}
+        energy = [mta.Quantity(name="energy", unit="eV", sample_kind="system")]
+        (self.pairs,) = self.model.requested_pair_lists(energy)
+        self.inputs = {q.name for q in self.model.requested_inputs(energy)}
         self.charge, self.spin = charge, spin_multiplicity
         self.neighbors = vesin.NeighborList(cutoff=self.pairs.cutoff, full_list=self.pairs.full_list)
         if device == "cuda":
@@ -92,15 +93,16 @@ class PluginCalculator(Calculator):
         return Labels(names, values, assume_unique=assume_unique)
 
     def _system(self, atoms):
-        cell = atoms.cell[:] if atoms.pbc.any() else np.zeros((3, 3))
+        cell = atoms.cell.array.copy()
+        cell[~atoms.pbc] = 0
         system = mta.System(
-            "Angstrom",
             self._array(atoms.numbers, np.int32),
             self._array(atoms.positions, np.float64),
             self._array(cell, np.float64),
             self._array(atoms.pbc, bool),
+            length_unit="Angstrom",
         )
-        i, j, S, D = self.neighbors.compute(atoms.positions, cell, atoms.pbc, "ijSD", copy=False)
+        i, j, S, D = self.neighbors.compute(atoms.positions, atoms.cell.array, atoms.pbc, "ijSD", copy=False)
         samples = np.empty((len(i), 5), dtype=np.int32)
         samples[:, 0], samples[:, 1], samples[:, 2:] = i, j, S
         pairs = TensorBlock(
@@ -135,7 +137,6 @@ class PluginCalculator(Calculator):
         outputs = [mta.Quantity(name="energy", unit="eV", sample_kind="system", gradients=gradients)]
         if "energies" in properties:
             outputs.append(mta.Quantity(name="energy", unit="eV", sample_kind="atom"))
-        # metatomic's consistency checks can not read device outputs yet.
         results = mta.execute_model(
             self.model, [self._system(atoms)], outputs, check_consistency=self.device == "cpu"
         )

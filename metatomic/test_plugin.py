@@ -78,11 +78,11 @@ def golden(name, case):
 def make_system(atoms, cutoff, charge=None, spin=None):
     """A metatomic System for `atoms`, with the full pair list at `cutoff`."""
     system = mta.System(
-        "Angstrom",
         np.asarray(atoms.numbers, dtype=np.int32),
         np.asarray(atoms.positions, dtype=np.float64),
         np.asarray(atoms.cell[:], dtype=np.float64),
         np.asarray(atoms.pbc, dtype=bool),
+        length_unit="Angstrom",
     )
 
     i, j, S, D = ase.neighborlist.neighbor_list("ijSD", atoms, cutoff)
@@ -123,8 +123,8 @@ def golden_atoms(g):
 
 def system_for(name, atoms, **kwargs):
     m = model(name)
-    cutoff = m.requested_pair_lists()[0].cutoff
-    if m.requested_inputs():
+    cutoff = m.requested_pair_lists([ENERGY])[0].cutoff
+    if m.requested_inputs([ENERGY]):
         kwargs.setdefault("charge", 0)
         kwargs.setdefault("spin", 1)
     return make_system(atoms, cutoff, **kwargs)
@@ -151,13 +151,13 @@ def test_capabilities():
     # Two message-passing layers and the adaptive cutoff, 7.5 A each.
     assert capabilities.interaction_range == pytest.approx(3 * 7.5)
 
-    (pairs,) = m.requested_pair_lists()
+    (pairs,) = m.requested_pair_lists([ENERGY])
     assert pairs.full_list
     assert pairs.cutoff == pytest.approx(7.5)
-    assert m.requested_inputs() == []
+    assert m.requested_inputs([ENERGY]) == []
 
-    assert model("pet-mols-s-v1.1").requested_inputs() == []
-    inputs = model("pet-omol-s").requested_inputs()
+    assert model("pet-mols-s-v1.1").requested_inputs([ENERGY]) == []
+    inputs = model("pet-omol-s").requested_inputs([ENERGY])
     assert [q.name for q in inputs] == ["charge", "spin_multiplicity"]
 
 
@@ -421,14 +421,14 @@ def device_system(torch, name, atoms, order=None, charge=None, spin=None):
     """`atoms` as a System in CUDA memory, its pairs too (metatensor wants a
     block's labels where its values are); `order` reorders the pairs."""
     m = model(name)
-    options = m.requested_pair_lists()[0]
+    options = m.requested_pair_lists([ENERGY])[0]
     cuda = torch.device("cuda")
     system = mta.System(
-        "Angstrom",
         torch.tensor(atoms.numbers, dtype=torch.int32, device=cuda),
         torch.tensor(atoms.positions, dtype=torch.float64, device=cuda),
         torch.tensor(atoms.cell[:], dtype=torch.float64, device=cuda),
         torch.tensor(atoms.pbc, dtype=torch.bool, device=cuda),
+        length_unit="Angstrom",
     )
     i, j, S, D = ase.neighborlist.neighbor_list("ijSD", atoms, options.cutoff)
     if order is not None:
@@ -444,7 +444,7 @@ def device_system(torch, name, atoms, order=None, charge=None, spin=None):
         properties=torch_range(torch, "distance", 1, samples.device),
     )
     system.add_pairs(options, pairs)
-    if m.requested_inputs():
+    if m.requested_inputs([ENERGY]):
         for key, value in (("charge", charge or 0), ("spin_multiplicity", spin or 1)):
             block = TensorBlock(
                 values=torch.tensor([[float(value)]], dtype=torch.float64, device=cuda),
@@ -539,12 +539,6 @@ def test_device_selected_atoms(torch):
 
 
 @needs_cuda
-@pytest.mark.xfail(
-    strict=True,
-    raises=mta.MetatomicError,
-    reason="metatomic wants custom data on the system's device, but validates it "
-    "with labels it makes on the CPU, so device systems can not carry a charge yet",
-)
 def test_device_charge_and_spin(torch):
     name = "pet-omol-s"
     water = ase.Atoms(
@@ -574,8 +568,8 @@ def test_device_unit_conversion(torch):
 
 @needs_cuda
 def test_device_consistency_checks(torch):
-    """metatomic's checks cannot yet look at device outputs. When this starts
-    failing, they can: run the device tests with them."""
-    atoms = golden_atoms(golden("pet-mad-xs", "crystal"))
-    with pytest.raises(mta.MetatomicError, match="on different devices"):
-        evaluate("pet-mad-xs", [device_system(torch, "pet-mad-xs", atoms)], [ENERGY])
+    name = "pet-mad-xs"
+    atoms = golden_atoms(golden(name, "crystal"))
+    host = evaluate(name, [system_for(name, atoms)], [ENERGY])
+    device = evaluate(name, [device_system(torch, name, atoms)], [ENERGY])
+    same(device[0], host[0])
