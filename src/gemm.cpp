@@ -26,36 +26,27 @@ GemmMode& global_gemm_mode() {
 
 #if defined(KOKKOS_ENABLE_CUDA)
 cublasHandle_t get_cublas_handle() {
-  static struct Holder {
-    cublasHandle_t h = nullptr;
-    Holder() {
-      if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("cublasCreate failed");
-    }
-    ~Holder() {
-      if (h) cublasDestroy(h);
-    }
-  } holder;
-  cublasSetStream(holder.h, ExecSpace().cuda_stream());
-  cublasSetMathMode(holder.h,
-                    global_gemm_mode() == GemmMode::TF32 ? CUBLAS_TF32_TENSOR_OP_MATH
-                                                         : CUBLAS_DEFAULT_MATH);
-  return holder.h;
+  static cublasHandle_t h = [] {
+    cublasHandle_t hh = nullptr;
+    if (cublasCreate(&hh) != CUBLAS_STATUS_SUCCESS)
+      throw std::runtime_error("cublasCreate failed");
+    return hh;
+  }();
+  cublasSetStream(h, ExecSpace().cuda_stream());
+  cublasSetMathMode(h, global_gemm_mode() == GemmMode::TF32 ? CUBLAS_TF32_TENSOR_OP_MATH
+                                                            : CUBLAS_DEFAULT_MATH);
+  return h;
 }
 #elif defined(KOKKOS_ENABLE_HIP)
 rocblas_handle get_rocblas_handle() {
-  static struct Holder {
-    rocblas_handle h = nullptr;
-    Holder() {
-      if (rocblas_create_handle(&h) != rocblas_status_success)
-        throw std::runtime_error("rocblas_create_handle failed");
-    }
-    ~Holder() {
-      if (h) rocblas_destroy_handle(h);
-    }
-  } holder;
-  rocblas_set_stream(holder.h, ExecSpace().hip_stream());
-  return holder.h;
+  static rocblas_handle h = [] {
+    rocblas_handle hh = nullptr;
+    if (rocblas_create_handle(&hh) != rocblas_status_success)
+      throw std::runtime_error("rocblas_create_handle failed");
+    return hh;
+  }();
+  rocblas_set_stream(h, ExecSpace().hip_stream());
+  return h;
 }
 #endif
 

@@ -722,47 +722,42 @@ void conv_tp_scatter_bwd(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w,
         });
 
     // 2. d_sh for all 16 spherical harmonics in ONE fused pass over mul per edge!
-    // Reads x0(src, c) ONCE per channel instead of 16x -> ~10x less global memory traffic.
-    struct Sum16 {
-      Net v[16];
-      KOKKOS_INLINE_FUNCTION Sum16() {
-        for (int i = 0; i < 16; ++i) v[i] = Net(0);
-      }
-      KOKKOS_INLINE_FUNCTION void operator+=(const Sum16& o) {
-        for (int i = 0; i < 16; ++i) v[i] += o.v[i];
-      }
-    };
+    // Uses explicit per-team scratch reduction (avoids Kokkos struct-reducer overhead on HIP).
+    const std::size_t shmem = static_cast<std::size_t>(kWarpSize) * 16 * sizeof(Net);
     Kokkos::parallel_for(
-        "mp::conv_tp_l0_bwd_sh", TeamPolicy(E, kWarpSize),
+        "mp::conv_tp_l0_bwd_sh",
+        TeamPolicy(E, kWarpSize).set_scratch_size(0, Kokkos::PerTeam(shmem)),
         KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
           const int e = team.league_rank();
           const int src = edge_src(e);
           const int dst = edge_dst(e);
-          Sum16 acc;
-          Kokkos::parallel_reduce(
-              Kokkos::TeamThreadRange(team, mul),
-              [&](const int c, Sum16& loc) {
-                const Net xv = x0(src, c);
-                const Net w0x = tp_w(e, wo0 + c) * xv;
-                const Net w1x = tp_w(e, wo1 + c) * xv;
-                const Net w2x = tp_w(e, wo2 + c) * xv;
-                const Net w3x = tp_w(e, wo3 + c) * xv;
-                loc.v[0] += w0x * dm0(dst, c);
-                for (int m = 0; m < 3; ++m) loc.v[1 + m] += w1x * dm1(dst * 3 + m, c);
-                for (int m = 0; m < 5; ++m) loc.v[4 + m] += w2x * dm2(dst * 5 + m, c);
-                for (int m = 0; m < 7; ++m) loc.v[9 + m] += w3x * dm3(dst * 7 + m, c);
-              },
-              acc);
-          Kokkos::single(Kokkos::PerTeam(team), [&]() {
-            const Net f0 = cg_val(cb0);
-            const Net f1 = cg_val(cb1);
-            const Net f2 = cg_val(cb2);
-            const Net f3 = cg_val(cb3);
-            d_sh(e, 0) = f0 * acc.v[0];
-            for (int m = 0; m < 3; ++m) d_sh(e, 1 + m) = f1 * acc.v[1 + m];
-            for (int m = 0; m < 5; ++m) d_sh(e, 4 + m) = f2 * acc.v[4 + m];
-            for (int m = 0; m < 7; ++m) d_sh(e, 9 + m) = f3 * acc.v[9 + m];
-          });
+          const int tid = team.team_rank();
+          const int nthr = team.team_size();
+          Net loc[16];
+          for (int j = 0; j < 16; ++j) loc[j] = Net(0);
+          for (int c = tid; c < mul; c += nthr) {
+            const Net xv = x0(src, c);
+            const Net w0x = tp_w(e, wo0 + c) * xv;
+            const Net w1x = tp_w(e, wo1 + c) * xv;
+            const Net w2x = tp_w(e, wo2 + c) * xv;
+            const Net w3x = tp_w(e, wo3 + c) * xv;
+            loc[0] += w0x * dm0(dst, c);
+            for (int m = 0; m < 3; ++m) loc[1 + m] += w1x * dm1(dst * 3 + m, c);
+            for (int m = 0; m < 5; ++m) loc[4 + m] += w2x * dm2(dst * 5 + m, c);
+            for (int m = 0; m < 7; ++m) loc[9 + m] += w3x * dm3(dst * 7 + m, c);
+          }
+          auto* buf = static_cast<Net*>(team.team_scratch(0).get_shmem(shmem));
+          for (int j = 0; j < 16; ++j) buf[j * nthr + tid] = loc[j];
+          team.team_barrier();
+          for (int j = tid; j < 16; j += nthr) {
+            Net s = Net(0);
+            for (int t = 0; t < nthr; ++t) s += buf[j * nthr + t];
+            const Net f = (j == 0) ? cg_val(cb0)
+                        : (j < 4)  ? cg_val(cb1)
+                        : (j < 9)  ? cg_val(cb2)
+                                   : cg_val(cb3);
+            d_sh(e, j) = f * s;
+          }
         });
     return;
   }

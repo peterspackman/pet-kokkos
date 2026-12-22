@@ -249,11 +249,14 @@ void eval_edge_geometry(View2D bessel, View1D cutoff, View2D sh,
       });
 }
 
-// Backprop d_bessel [E, nb], d_cutoff [E], d_sh [E, 16] -> d_pos [N, 3] and d_strain [B, 6].
-void bwd_edge_geometry(RView2D d_pos, RView2D d_strain,
+// Backprop d_bessel [E, nb], d_cutoff [E], d_sh [E, 16] -> d_pos [N, 3] and d_strain [B, 6]
+// Zero-atomic 3-pass CSR reduction (fast on both CUDA and AMD MI250X/HIP!).
+void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
                        View2D d_bessel, View1D d_cutoff, View2D d_sh,
                        const BatchedGraph& g, const KSpaceGeometry& kg, const Model& m) {
   const int E = g.n_edges;
+  const int N = g.n_atoms;
+  const int B = g.n_graphs;
   if (E == 0) return;
   const int nb = m.num_bessel;
   const double r_max = m.r_max;
@@ -263,11 +266,15 @@ void bwd_edge_geometry(RView2D d_pos, RView2D d_strain,
   auto bw = m.bessel_weights;
   auto vec = g.edge_vec;
   auto dist = g.edge_dist;
-  auto src = g.edge_src;
-  auto dst = g.edge_dst;
-  auto batch = g.batch;
+  auto src_off = g.src_offsets;
+  auto dst_off = g.dst_offsets;
+  auto dst_edges = g.dst_edges;
+  auto aoff = kg.atom_offsets;
   auto is_pbc = kg.graph_is_pbc;
 
+  RView2D edge_grad = ws.r2("mp:egrad", E, 3);
+
+  // Pass 1: per-edge dE/d(edge_vec) (zero atomics!)
   Kokkos::parallel_for(
       "mp::edge_geom_bwd", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
         const double r = dist(e);
@@ -311,28 +318,66 @@ void bwd_edge_geometry(RView2D d_pos, RView2D d_strain,
         vjp_sh_l3(vx, vy, vz, inv_r, gY, dv);
 
         const double rad_fac = dE_dr * inv_r;
-        const double gx = dv[0] + rad_fac * vx;
-        const double gy = dv[1] + rad_fac * vy;
-        const double gz = dv[2] + rad_fac * vz;
+        edge_grad(e, 0) = dv[0] + rad_fac * vx;
+        edge_grad(e, 1) = dv[1] + rad_fac * vy;
+        edge_grad(e, 2) = dv[2] + rad_fac * vz;
+      });
 
-        const int i_src = src(e);
-        const int i_dst = dst(e);
-        // vec = pos[dst] - pos[src] + shift
-        Kokkos::atomic_add(&d_pos(i_dst, 0), gx);
-        Kokkos::atomic_add(&d_pos(i_dst, 1), gy);
-        Kokkos::atomic_add(&d_pos(i_dst, 2), gz);
-        Kokkos::atomic_add(&d_pos(i_src, 0), -gx);
-        Kokkos::atomic_add(&d_pos(i_src, 1), -gy);
-        Kokkos::atomic_add(&d_pos(i_src, 2), -gz);
+  // Pass 2: zero-atomic CSR fold into d_pos[N, 3]
+  // vec = pos[dst] - pos[src] + shift => +g on dst, -g on src
+  Kokkos::parallel_for(
+      "mp::edge_pos_fold", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
+        double gx = 0.0, gy = 0.0, gz = 0.0;
+        const int d0 = dst_off(n), d1 = dst_off(n + 1);
+        for (int k = d0; k < d1; ++k) {
+          const int e = dst_edges(k);
+          gx += edge_grad(e, 0);
+          gy += edge_grad(e, 1);
+          gz += edge_grad(e, 2);
+        }
+        const int s0 = src_off(n), s1 = src_off(n + 1);
+        for (int e = s0; e < s1; ++e) {
+          gx -= edge_grad(e, 0);
+          gy -= edge_grad(e, 1);
+          gz -= edge_grad(e, 2);
+        }
+        d_pos(n, 0) += gx;
+        d_pos(n, 1) += gy;
+        d_pos(n, 2) += gz;
+      });
 
-        const int b = batch(i_src);
-        if (is_pbc(b)) {
-          Kokkos::atomic_add(&d_strain(b, 0), gx * vx);
-          Kokkos::atomic_add(&d_strain(b, 1), gy * vy);
-          Kokkos::atomic_add(&d_strain(b, 2), gz * vz);
-          Kokkos::atomic_add(&d_strain(b, 3), 0.5 * (gx * vy + gy * vx));
-          Kokkos::atomic_add(&d_strain(b, 4), 0.5 * (gx * vz + gz * vx));
-          Kokkos::atomic_add(&d_strain(b, 5), 0.5 * (gy * vz + gz * vy));
+  // Pass 3: zero-atomic team-parallel fold into d_strain[B, 6]
+  // Edges of graph b are contiguous in [src_off(aoff(b)), src_off(aoff(b+1))).
+  const int team_sz = (kWarpSize > 1) ? 256 : 1;
+  const std::size_t shmem = static_cast<std::size_t>(team_sz) * 6 * sizeof(double);
+  Kokkos::parallel_for(
+      "mp::edge_strain_fold",
+      TeamPolicy(B, team_sz).set_scratch_size(0, Kokkos::PerTeam(shmem)),
+      KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+        const int b = team.league_rank();
+        if (!is_pbc(b)) return;
+        const int e0 = src_off(aoff(b));
+        const int e1 = src_off(aoff(b + 1));
+        double loc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        const int tid = team.team_rank();
+        const int nthr = team.team_size();
+        for (int e = e0 + tid; e < e1; e += nthr) {
+          const double gx = edge_grad(e, 0), gy = edge_grad(e, 1), gz = edge_grad(e, 2);
+          const double vx = vec(e, 0), vy = vec(e, 1), vz = vec(e, 2);
+          loc[0] += gx * vx;
+          loc[1] += gy * vy;
+          loc[2] += gz * vz;
+          loc[3] += 0.5 * (gx * vy + gy * vx);
+          loc[4] += 0.5 * (gx * vz + gz * vx);
+          loc[5] += 0.5 * (gy * vz + gz * vy);
+        }
+        auto* buf = static_cast<double*>(team.team_scratch(0).get_shmem(shmem));
+        for (int k = 0; k < 6; ++k) buf[k * nthr + tid] = loc[k];
+        team.team_barrier();
+        for (int k = tid; k < 6; k += nthr) {
+          double s = 0.0;
+          for (int t = 0; t < nthr; ++t) s += buf[k * nthr + t];
+          d_strain(b, k) += s;
         }
       });
 }
@@ -661,14 +706,20 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
                                             compute_forces ? &lc.dens_mlp : nullptr);
     lc.dens_raw = dens_raw;
 
-    View1D density = ws.n1(lp + ".rho", N, true);
+    View1D density = ws.n1(lp + ".rho", N);
     {
-      auto dst = g.edge_dst;
+      auto dst_off = g.dst_offsets;
+      auto dst_edges = g.dst_edges;
       Kokkos::parallel_for(
-          "mp::dens_scat", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
-            const Net z = dens_raw(e, 0);
-            const Net ed = Kokkos::tanh(z * z) * cutoff(e);
-            Kokkos::atomic_add(&density(dst(e)), ed);
+          "mp::dens_scat", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
+            Net acc = Net(0);
+            const int k0 = dst_off(n), k1 = dst_off(n + 1);
+            for (int k = k0; k < k1; ++k) {
+              const int e = dst_edges(k);
+              const Net z = dens_raw(e, 0);
+              acc += Kokkos::tanh(z * z) * cutoff(e);
+            }
+            density(n) = acc;
           });
     }
     View1D denom = ws.n1(lp + ".denom", N);
@@ -1330,7 +1381,7 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
       auto d_msg_pg = IrrepTensor::alloc(ws, lp + ".dmpg", N, layer.gate.in);
       gate_bwd(d_msg_pg, d_msg_gated, lc.msg_pre_gate, layer.gate);
 
-      // norm + res backward: msg_pre_gate = msg_lin1 / denom + node_res
+      // norm + res backward: msg_pre_gate = msg_lin1 / denom + node_res (zero atomics!)
       auto d_msg_lin1 = IrrepTensor::alloc(ws, lp + ".dmlin1", N, layer.linear_1.out);
       View1D d_denom = ws.n1(lp + ".ddenom", N, true);
       auto denom = lc.denom;
@@ -1340,15 +1391,26 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
         auto ml = lc.msg_lin1.groups[grp];
         const int dim = d_msg_pg.spec.groups[grp].dim();
         const int mul = d_msg_pg.spec.groups[grp].mul;
+        const int total_c = dim * mul;
         Kokkos::parallel_for(
-            "mp::norm_bwd", RangePolicy(0, N * dim * mul), KOKKOS_LAMBDA(const int idx) {
-              const int c = idx % mul;
-              const int row = idx / mul;
-              const int n = row / dim;
+            "mp::norm_bwd", TeamPolicy(N, kWarpSize),
+            KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+              const int n = team.league_rank();
               const Net inv_d = Net(1) / denom(n);
-              const Net g_val = dpg(row, c);
-              dml(row, c) = g_val * inv_d;
-              Kokkos::atomic_add(&d_denom(n), -g_val * ml(row, c) * inv_d * inv_d);
+              const Net inv_d2 = inv_d * inv_d;
+              Net acc = Net(0);
+              Kokkos::parallel_reduce(
+                  Kokkos::TeamThreadRange(team, total_c),
+                  [&](const int idx, Net& loc) {
+                    const int m_i = idx / mul;
+                    const int c = idx % mul;
+                    const int row = n * dim + m_i;
+                    const Net g_val = dpg(row, c);
+                    dml(row, c) = g_val * inv_d;
+                    loc -= g_val * ml(row, c) * inv_d2;
+                  },
+                  acc);
+              Kokkos::single(Kokkos::PerTeam(team), [&]() { d_denom(n) += acc; });
             });
       }
 
@@ -1442,7 +1504,7 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
     }
 
     // 7.7 Edge geometry backward (d_bessel, d_cutoff, d_sh -> d_pos, d_strain)
-    bwd_edge_geometry(d_pos, d_strain, d_bessel, d_cutoff, d_sh, g, kg, m);
+    bwd_edge_geometry(ws, d_pos, d_strain, d_bessel, d_cutoff, d_sh, g, kg, m);
     if (do_prof) ms_bb_bwd = toc_ms(t0);
   }
   if (do_prof) {
