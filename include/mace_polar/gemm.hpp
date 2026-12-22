@@ -29,6 +29,10 @@ class ScopedGemmMode {
 void gemm(View2D C, View2D A, View2D B, Net alpha = Net(1), Net beta = Net(0),
           bool transA = false, bool transB = false);
 
+// Full-precision (Real = double in mixed/fp64) row-major GEMM on MemSpace.
+void gemm_real(RView2D C, RView2D A, RView2D B, Real alpha = Real(1), Real beta = Real(0),
+               bool transA = false, bool transB = false);
+
 // Convenience: C = A * B^T + beta * C (standard linear layer Y = X * W^T).
 inline void linear_fwd(View2D Y, View2D X, View2D W, Net beta = Net(0)) {
   gemm(Y, X, W, Net(1), beta, false, true);

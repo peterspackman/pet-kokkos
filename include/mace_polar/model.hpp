@@ -416,4 +416,10 @@ RadialSpline build_pair_radial_spline(const Model& m, const RadialMLP& mlp,
                                       const std::vector<std::pair<int, int>>& z_pairs,
                                       bool is_density_tanh_sq, const std::string& label);
 
+// Build an ordered-pair 1D cubic Hermite spline for a FactoredEdgeMLP (e.g. PolarMACE)
+// over ordered species index pairs (sp_src, sp_dst).
+RadialSpline build_factored_pair_radial_spline(const Model& m, const FactoredEdgeMLP& mlp,
+                                               const std::vector<std::pair<int, int>>& sp_pairs,
+                                               bool is_density_tanh_sq, const std::string& label);
+
 }  // namespace mace_polar

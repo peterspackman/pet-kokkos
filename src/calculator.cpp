@@ -121,9 +121,39 @@ struct EquilCache {
   RView2D delta_q;     // [B, 2] target - sum(q_in)
 };
 
-// Fukui charge & spin equilibration (forward):
-//   q_a_out[:, 0] = q_a_in[:, 0] + f_norm[:, 0] * (T_a - sum(q_a_in[:, 0]))
-//   q_b_out[:, 0] = q_b_in[:, 0] + f_norm[:, 1] * (T_b - sum(q_b_in[:, 0]))
+struct Sum4D {
+  double v[4];
+  KOKKOS_INLINE_FUNCTION Sum4D() { v[0] = v[1] = v[2] = v[3] = 0.0; }
+  KOKKOS_INLINE_FUNCTION void operator+=(const Sum4D& o) {
+    v[0] += o.v[0]; v[1] += o.v[1]; v[2] += o.v[2]; v[3] += o.v[3];
+  }
+};
+
+struct Sum3D {
+  double v[3];
+  KOKKOS_INLINE_FUNCTION Sum3D() { v[0] = v[1] = v[2] = 0.0; }
+  KOKKOS_INLINE_FUNCTION void operator+=(const Sum3D& o) {
+    v[0] += o.v[0]; v[1] += o.v[1]; v[2] += o.v[2];
+  }
+};
+
+struct Sum2D {
+  double v[2];
+  KOKKOS_INLINE_FUNCTION Sum2D() { v[0] = v[1] = 0.0; }
+  KOKKOS_INLINE_FUNCTION void operator+=(const Sum2D& o) {
+    v[0] += o.v[0]; v[1] += o.v[1];
+  }
+};
+
+struct Sum6D {
+  double v[6];
+  KOKKOS_INLINE_FUNCTION Sum6D() { for (int i = 0; i < 6; ++i) v[i] = 0.0; }
+  KOKKOS_INLINE_FUNCTION void operator+=(const Sum6D& o) {
+    for (int i = 0; i < 6; ++i) v[i] += o.v[i];
+  }
+};
+
+// Fukui charge & spin equilibration (forward, team-parallel over atoms in each graph):
 void fukui_equilibrate_fwd(Workspace& ws, const std::string& pfx,
                            RView2D q_a_out, RView2D q_b_out,
                            RView2D q_a_in, RView2D q_b_in,
@@ -141,27 +171,31 @@ void fukui_equilibrate_fwd(Workspace& ws, const std::string& pfx,
   auto fs = cache.f_sum;
   auto dq = cache.delta_q;
 
+  const int tsz = (kWarpSize > 1) ? 256 : 1;
   Kokkos::parallel_for(
-      "mp::fukui_fwd", RangePolicy(0, B), KOKKOS_LAMBDA(const int b) {
-        const int a0 = aoff(b);
-        const int a1 = aoff(b + 1);
-        double sf0 = 0.0, sf1 = 0.0;
-        double sq0 = 0.0, sq1 = 0.0;
-        for (int i = a0; i < a1; ++i) {
-          sf0 += static_cast<double>(fukui_raw(i, 0));
-          sf1 += static_cast<double>(fukui_raw(i, 1));
-          sq0 += q_a_in(i, 0);
-          sq1 += q_b_in(i, 0);
-        }
-        fs(b, 0) = sf0;
-        fs(b, 1) = sf1;
+      "mp::fukui_fwd", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+        const int b = team.league_rank();
+        const int a0 = aoff(b), a1 = aoff(b + 1);
+        Sum4D s;
+        Kokkos::parallel_reduce(
+            Kokkos::TeamThreadRange(team, a0, a1),
+            [&](const int i, Sum4D& loc) {
+              loc.v[0] += static_cast<double>(fukui_raw(i, 0));
+              loc.v[1] += static_cast<double>(fukui_raw(i, 1));
+              loc.v[2] += q_a_in(i, 0);
+              loc.v[3] += q_b_in(i, 0);
+            },
+            s);
+        const double sf0 = s.v[0], sf1 = s.v[1];
         const double d0 = (sf0 == 0.0) ? 1.0 : sf0;
         const double d1 = (sf1 == 0.0) ? 1.0 : sf1;
-        const double del0 = target_a(b) - sq0;
-        const double del1 = target_b(b) - sq1;
-        dq(b, 0) = del0;
-        dq(b, 1) = del1;
-        for (int i = a0; i < a1; ++i) {
+        const double del0 = target_a(b) - s.v[2];
+        const double del1 = target_b(b) - s.v[3];
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+          fs(b, 0) = sf0; fs(b, 1) = sf1;
+          dq(b, 0) = del0; dq(b, 1) = del1;
+        });
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, a0, a1), [&](const int i) {
           const double w0 = static_cast<double>(fukui_raw(i, 0)) / d0;
           const double w1 = static_cast<double>(fukui_raw(i, 1)) / d1;
           fn(i, 0) = w0;
@@ -172,12 +206,11 @@ void fukui_equilibrate_fwd(Workspace& ws, const std::string& pfx,
             q_a_out(i, m) = q_a_in(i, m);
             q_b_out(i, m) = q_b_in(i, m);
           }
-        }
+        });
       });
 }
 
-// Exact VJP of fukui_equilibrate_fwd:
-// Given d_qa_out, d_qb_out [N, 4], writes d_qa_in, d_qb_in [N, 4] and d_fukui_raw [N, 2].
+// Exact VJP of fukui_equilibrate_fwd (team-parallel over atoms in each graph):
 void fukui_equilibrate_bwd(RView2D d_qa_in, RView2D d_qb_in, View2D d_fukui_raw,
                            RView2D d_qa_out, RView2D d_qb_out,
                            const BatchedGraph& g, IView1D aoff, const EquilCache& cache) {
@@ -186,22 +219,24 @@ void fukui_equilibrate_bwd(RView2D d_qa_in, RView2D d_qb_in, View2D d_fukui_raw,
   auto fs = cache.f_sum;
   auto dq = cache.delta_q;
 
+  const int tsz = (kWarpSize > 1) ? 256 : 1;
   Kokkos::parallel_for(
-      "mp::fukui_bwd", RangePolicy(0, B), KOKKOS_LAMBDA(const int b) {
-        const int a0 = aoff(b);
-        const int a1 = aoff(b + 1);
-        double gf0 = 0.0, gf1 = 0.0;
-        for (int i = a0; i < a1; ++i) {
-          gf0 += d_qa_out(i, 0) * fn(i, 0);
-          gf1 += d_qb_out(i, 0) * fn(i, 1);
-        }
-        const double sf0 = fs(b, 0);
-        const double sf1 = fs(b, 1);
-        const double del0 = dq(b, 0);
-        const double del1 = dq(b, 1);
-        for (int i = a0; i < a1; ++i) {
-          const double g0 = d_qa_out(i, 0) - gf0;
-          const double g1 = d_qb_out(i, 0) - gf1;
+      "mp::fukui_bwd", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+        const int b = team.league_rank();
+        const int a0 = aoff(b), a1 = aoff(b + 1);
+        Sum2D gf;
+        Kokkos::parallel_reduce(
+            Kokkos::TeamThreadRange(team, a0, a1),
+            [&](const int i, Sum2D& loc) {
+              loc.v[0] += d_qa_out(i, 0) * fn(i, 0);
+              loc.v[1] += d_qb_out(i, 0) * fn(i, 1);
+            },
+            gf);
+        const double sf0 = fs(b, 0), sf1 = fs(b, 1);
+        const double del0 = dq(b, 0), del1 = dq(b, 1);
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, a0, a1), [&](const int i) {
+          const double g0 = d_qa_out(i, 0) - gf.v[0];
+          const double g1 = d_qb_out(i, 0) - gf.v[1];
           d_qa_in(i, 0) = g0;
           d_qb_in(i, 0) = g1;
           for (int m = 1; m < 4; ++m) {
@@ -210,7 +245,7 @@ void fukui_equilibrate_bwd(RView2D d_qa_in, RView2D d_qb_in, View2D d_fukui_raw,
           }
           d_fukui_raw(i, 0) = static_cast<Net>((sf0 == 0.0) ? (d_qa_out(i, 0) * del0) : (g0 * del0 / sf0));
           d_fukui_raw(i, 1) = static_cast<Net>((sf1 == 0.0) ? (d_qb_out(i, 0) * del1) : (g1 * del1 / sf1));
-        }
+        });
       });
 }
 
@@ -356,46 +391,251 @@ void eval_edge_geometry(View2D bessel, View1D cutoff, View2D sh, RView1D node_es
 }
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-struct EdgeStrainFoldFunctor {
-  static constexpr int kStrainTeam = 256;
-  IView1D is_pbc, src_off, aoff;
-  RView2D edge_grad, vec, d_strain;
+KOKKOS_INLINE_FUNCTION double warp_reduce_sum_d(double v) {
+#if defined(__CUDA_ARCH__)
+  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+#elif defined(__HIP_DEVICE_COMPILE__)
+  for (int off = 32; off > 0; off >>= 1) v += __shfl_down(v, off);
+#endif
+  return v;
+}
+
+using EdgeBwdTeam128 =
+    Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<128, 4>,
+                       Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+
+template <bool NeedBessel, bool DoZBL>
+struct EdgeGeomBwdGpuFunctor {
+  static constexpr int kBlk = 128;
+  int E, B, nb, p, zbl_p;
+  bool apply_cut;
+  Model::RadialType rtype;
+  Model::DistanceTransform dt;
+  double r_max, pref, g_coeff, dt_a, dt_q, dt_p, dt_alpha;
+  double zbl_c0, zbl_c1, zbl_c2, zbl_c3, zbl_aexp, zbl_apref;
+  RView1D dt_cov, zbl_cov, scale_sp, bw, dist, d_edge_dr;
+  IView1D z_dev, spec, esrc, edst, batch, is_pbc;
+  View2D d_bessel, d_sh;
+  View1D d_cutoff;
+  RView2D vec, edge_grad, d_strain;
+
   KOKKOS_INLINE_FUNCTION void operator()(const TeamPolicy::member_type& team) const {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    const int b = team.league_rank();
-    if (!is_pbc(b)) return;
-    const int e0 = src_off(aoff(b));
-    const int e1 = src_off(aoff(b + 1));
-    double loc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     const int tid = team.team_rank();
-    const int nthr = team.team_size();
-    for (int e = e0 + tid; e < e1; e += nthr) {
-      const double gx = edge_grad(e, 0), gy = edge_grad(e, 1), gz = edge_grad(e, 2);
+    const int e = team.league_rank() * kBlk + tid;
+    double st0 = 0.0, st1 = 0.0, st2 = 0.0, st3 = 0.0, st4 = 0.0, st5 = 0.0;
+
+    if (e < E) {
+      const double r = dist(e);
+      const double inv_r = 1.0 / r;
       const double vx = vec(e, 0), vy = vec(e, 1), vz = vec(e, 2);
-      loc[0] += gx * vx;
-      loc[1] += gy * vy;
-      loc[2] += gz * vz;
-      loc[3] += 0.5 * (gx * vy + gy * vx);
-      loc[4] += 0.5 * (gx * vz + gz * vx);
-      loc[5] += 0.5 * (gy * vz + gz * vy);
+      double dE_dr = d_edge_dr(e);
+
+      if constexpr (NeedBessel) {
+        const double env = poly_cutoff_val(r, r_max, p);
+        const double d_env_dr = poly_cutoff_deriv(r, r_max, p);
+        dE_dr += static_cast<double>(d_cutoff(e)) * d_env_dr;
+
+        double x = r;
+        double dx_dr = 1.0;
+        if (dt == Model::DistanceTransform::Agnesi) {
+          const int Zu = z_dev(spec(esrc(e)));
+          const int Zv = z_dev(spec(edst(e)));
+          const double r0 = 0.5 * (dt_cov(Zu) + dt_cov(Zv));
+          const double t = Kokkos::fmax(r / r0, 1e-6);
+          const double tq = Kokkos::pow(t, dt_q);
+          const double tqp = Kokkos::pow(t, dt_q - dt_p);
+          const double denom = 1.0 + tqp;
+          const double f = dt_a * tq / denom;
+          x = 1.0 / (1.0 + f);
+          const double df_dt = dt_a * (tq / t) * (dt_q + dt_p * tqp) / (denom * denom);
+          dx_dr = -(x * x) * df_dt / r0;
+        } else if (dt == Model::DistanceTransform::Soft) {
+          const int Zu = z_dev(spec(esrc(e)));
+          const int Zv = z_dev(spec(edst(e)));
+          const double r0 = dt_cov(Zu) + dt_cov(Zv);
+          const double p0 = 0.75 * r0;
+          const double p1 = (4.0 / 3.0) * r0;
+          const double mid = 0.5 * (p0 + p1);
+          const double al = dt_alpha / (p1 - p0);
+          const double th = Kokkos::tanh(al * (r - mid));
+          const double s = 0.5 * (1.0 + th);
+          const double ds_dr = 0.5 * al * (1.0 - th * th);
+          x = p0 + (r - p0) * s;
+          dx_dr = s + (r - p0) * ds_dr;
+        }
+
+        if (rtype == Model::RadialType::Bessel) {
+          if (x > 1e-8) {
+            const double inv_x = 1.0 / x;
+            const double inv_x2 = inv_x * inv_x;
+            for (int k = 0; k < nb; ++k) {
+              const double w = bw(k);
+              const double s = Kokkos::sin(w * x);
+              const double c = Kokkos::cos(w * x);
+              const double b_val = pref * s * inv_x;
+              const double db_dr = pref * (w * c * x - s) * inv_x2 * dx_dr;
+              const double g_b = static_cast<double>(d_bessel(e, k));
+              dE_dr += apply_cut ? (g_b * (db_dr * env + b_val * d_env_dr)) : (g_b * db_dr);
+            }
+          } else {
+            for (int k = 0; k < nb; ++k) {
+              const double w = bw(k);
+              const double wx = w * x;
+              const double b_val = pref * w * (1.0 - wx * wx / 6.0);
+              const double db_dr = pref * (-w * w * w * x / 3.0) * dx_dr;
+              const double g_b = static_cast<double>(d_bessel(e, k));
+              dE_dr += apply_cut ? (g_b * (db_dr * env + b_val * d_env_dr)) : (g_b * db_dr);
+            }
+          }
+        } else if (rtype == Model::RadialType::Gaussian) {
+          for (int k = 0; k < nb; ++k) {
+            const double d = x - bw(k);
+            const double b_val = Kokkos::exp(g_coeff * d * d);
+            const double db_dr = b_val * (2.0 * g_coeff * d) * dx_dr;
+            const double g_b = static_cast<double>(d_bessel(e, k));
+            dE_dr += apply_cut ? (g_b * (db_dr * env + b_val * d_env_dr)) : (g_b * db_dr);
+          }
+        } else {
+          double t_prev2 = 1.0, dt_prev2 = 0.0;
+          double t_prev1 = x, dt_prev1 = 1.0;
+          for (int k = 0; k < nb; ++k) {
+            double b_val, db_dx;
+            if (k == 0) {
+              b_val = t_prev1; db_dx = dt_prev1;
+            } else {
+              b_val = 2.0 * x * t_prev1 - t_prev2;
+              db_dx = 2.0 * t_prev1 + 2.0 * x * dt_prev1 - dt_prev2;
+              t_prev2 = t_prev1; dt_prev2 = dt_prev1;
+              t_prev1 = b_val; dt_prev1 = db_dx;
+            }
+            const double db_dr = db_dx * dx_dr;
+            const double g_b = static_cast<double>(d_bessel(e, k));
+            dE_dr += apply_cut ? (g_b * (db_dr * env + b_val * d_env_dr)) : (g_b * db_dr);
+          }
+        }
+      }
+
+      if constexpr (DoZBL) {
+        const int Zu = z_dev(spec(esrc(e)));
+        const int Zv = z_dev(spec(edst(e)));
+        const double r_max_z = zbl_cov(Zu) + zbl_cov(Zv);
+        if (r < r_max_z) {
+          const double a = zbl_apref * 0.529 /
+                           (Kokkos::pow(static_cast<double>(Zu), zbl_aexp) +
+                            Kokkos::pow(static_cast<double>(Zv), zbl_aexp));
+          const double inv_a = 1.0 / a;
+          const double u = r * inv_a;
+          const double e0 = zbl_c0 * Kokkos::exp(-3.2 * u);
+          const double e1 = zbl_c1 * Kokkos::exp(-0.9423 * u);
+          const double e2 = zbl_c2 * Kokkos::exp(-0.4028 * u);
+          const double e3 = zbl_c3 * Kokkos::exp(-0.2016 * u);
+          const double phi = e0 + e1 + e2 + e3;
+          const double dphi_dr = -(3.2 * e0 + 0.9423 * e1 + 0.4028 * e2 + 0.2016 * e3) * inv_a;
+          const double zfac = 14.3996 * static_cast<double>(Zu * Zv);
+          const double v = zfac * phi * inv_r;
+          const double dv_dr = zfac * (dphi_dr * r - phi) * inv_r * inv_r;
+          const double env_z = poly_cutoff_val(r, r_max_z, zbl_p);
+          const double denv_z = poly_cutoff_deriv(r, r_max_z, zbl_p);
+          const double de_zbl_dr = 0.5 * (dv_dr * env_z + v * denv_z);
+          dE_dr += scale_sp(spec(edst(e))) * de_zbl_dr;
+        }
+      }
+
+      Net gY[16];
+      for (int j = 0; j < 16; ++j) gY[j] = d_sh(e, j);
+      Net dv[3];
+      vjp_sh_l3(static_cast<Net>(vx), static_cast<Net>(vy), static_cast<Net>(vz),
+                static_cast<Net>(inv_r), gY, dv);
+
+      const double rad_fac = dE_dr * inv_r;
+      const double gx = static_cast<double>(dv[0]) + rad_fac * vx;
+      const double gy = static_cast<double>(dv[1]) + rad_fac * vy;
+      const double gz = static_cast<double>(dv[2]) + rad_fac * vz;
+      edge_grad(e, 0) = gx;
+      edge_grad(e, 1) = gy;
+      edge_grad(e, 2) = gz;
+
+      const int b = (B == 1) ? 0 : batch(esrc(e));
+      if (is_pbc(b)) {
+        st0 = gx * vx;
+        st1 = gy * vy;
+        st2 = gz * vz;
+        st3 = 0.5 * (gx * vy + gy * vx);
+        st4 = 0.5 * (gx * vz + gz * vx);
+        st5 = 0.5 * (gy * vz + gz * vy);
+        if (B > 1) {
+          Kokkos::atomic_add(&d_strain(b, 0), static_cast<Real>(st0));
+          Kokkos::atomic_add(&d_strain(b, 1), static_cast<Real>(st1));
+          Kokkos::atomic_add(&d_strain(b, 2), static_cast<Real>(st2));
+          Kokkos::atomic_add(&d_strain(b, 3), static_cast<Real>(st3));
+          Kokkos::atomic_add(&d_strain(b, 4), static_cast<Real>(st4));
+          Kokkos::atomic_add(&d_strain(b, 5), static_cast<Real>(st5));
+        }
+      }
     }
-    __shared__ double buf[6 * kStrainTeam];
-    for (int k = 0; k < 6; ++k) buf[k * kStrainTeam + tid] = loc[k];
-    team.team_barrier();
-    for (int k = tid; k < 6; k += nthr) {
-      double s = 0.0;
-      for (int t = 0; t < nthr; ++t) s += buf[k * kStrainTeam + t];
-      d_strain(b, k) += s;
+
+    if (B == 1 && is_pbc(0)) {
+      st0 = warp_reduce_sum_d(st0); st1 = warp_reduce_sum_d(st1); st2 = warp_reduce_sum_d(st2);
+      st3 = warp_reduce_sum_d(st3); st4 = warp_reduce_sum_d(st4); st5 = warp_reduce_sum_d(st5);
+      constexpr int n_warps = kBlk / kWarpSize;
+      const int warp = tid / kWarpSize;
+      const int lane = tid % kWarpSize;
+      __shared__ double sw[6][n_warps];
+      if (lane == 0) {
+        sw[0][warp] = st0; sw[1][warp] = st1; sw[2][warp] = st2;
+        sw[3][warp] = st3; sw[4][warp] = st4; sw[5][warp] = st5;
+      }
+      team.team_barrier();
+      if (tid < 6) {
+        double sum = 0.0;
+        for (int w = 0; w < n_warps; ++w) sum += sw[tid][w];
+        Kokkos::atomic_add(&d_strain(0, tid), static_cast<Real>(sum));
+      }
     }
 #else
     (void)team;
 #endif
   }
 };
+
+struct EdgePosFoldWarpFunctor {
+  IView1D dst_off, dst_edges, src_off;
+  RView2D edge_grad, d_pos;
+  KOKKOS_INLINE_FUNCTION void operator()(const int gtid) const {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const int n = gtid / kWarpSize;
+    const int lane = gtid % kWarpSize;
+    double gx = 0.0, gy = 0.0, gz = 0.0;
+    const int d0 = dst_off(n), d1 = dst_off(n + 1);
+    for (int k = d0 + lane; k < d1; k += kWarpSize) {
+      const int e = dst_edges(k);
+      gx += edge_grad(e, 0);
+      gy += edge_grad(e, 1);
+      gz += edge_grad(e, 2);
+    }
+    const int s0 = src_off(n), s1 = src_off(n + 1);
+    for (int e = s0 + lane; e < s1; e += kWarpSize) {
+      gx -= edge_grad(e, 0);
+      gy -= edge_grad(e, 1);
+      gz -= edge_grad(e, 2);
+    }
+    gx = warp_reduce_sum_d(gx);
+    gy = warp_reduce_sum_d(gy);
+    gz = warp_reduce_sum_d(gz);
+    if (lane == 0) {
+      d_pos(n, 0) += gx;
+      d_pos(n, 1) += gy;
+      d_pos(n, 2) += gz;
+    }
+#else
+    (void)gtid;
+#endif
+  }
+};
 #endif
 
 // Backprop d_bessel [E, nb], d_cutoff [E], d_edge_dr [E], d_sh [E, 16] (+ ZBL) -> d_pos [N, 3] and d_strain [B, 6]
-// Zero-atomic 3-pass CSR reduction (fast on both CUDA and AMD MI250X/HIP!).
 void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
                        View2D d_bessel, View1D d_cutoff, RView1D d_edge_dr, View2D d_sh,
                        const BatchedGraph& g, const KSpaceGeometry& kg, const Model& m,
@@ -436,7 +676,32 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
 
   RView2D edge_grad = ws.r2("mp:egrad", E, 3);
 
-  // Pass 1: per-edge dE/d(edge_vec) (zero atomics!)
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+  // Pass 1 (GPU): templated edge_geom_bwd + fused block-reduced strain accumulation!
+  const int n_blks = (E + EdgeGeomBwdGpuFunctor<false, false>::kBlk - 1) /
+                     EdgeGeomBwdGpuFunctor<false, false>::kBlk;
+  auto launch_gpu_bwd = [&](auto nb_tag, auto zbl_tag) {
+    constexpr bool kNB = decltype(nb_tag)::value;
+    constexpr bool kZBL = decltype(zbl_tag)::value;
+    EdgeGeomBwdGpuFunctor<kNB, kZBL> fn{
+        E, B, nb, p, zbl_p, apply_cut, rtype, dt, r_max, pref, g_coeff, dt_a, dt_q, dt_p, dt_alpha,
+        zbl_c0, zbl_c1, zbl_c2, zbl_c3, zbl_aexp, zbl_apref,
+        dt_cov, zbl_cov, scale_sp, bw, dist, d_edge_dr,
+        z_dev, spec, esrc, edst, g.batch, is_pbc,
+        d_bessel, d_sh, d_cutoff, vec, edge_grad, d_strain};
+    Kokkos::parallel_for("mp::edge_geom_bwd_gpu",
+                         EdgeBwdTeam128(n_blks, EdgeGeomBwdGpuFunctor<kNB, kZBL>::kBlk), fn);
+  };
+  if (!need_bessel && !do_zbl)      launch_gpu_bwd(std::false_type{}, std::false_type{});
+  else if (!need_bessel && do_zbl)  launch_gpu_bwd(std::false_type{}, std::true_type{});
+  else if (need_bessel && !do_zbl)  launch_gpu_bwd(std::true_type{}, std::false_type{});
+  else                              launch_gpu_bwd(std::true_type{}, std::true_type{});
+
+  // Pass 2 (GPU): warp-parallel coalesced fold into d_pos[N, 3] (zero atomics!)
+  Kokkos::parallel_for("mp::edge_pos_fold_gpu", RangePolicy(0, N * kWarpSize),
+                       EdgePosFoldWarpFunctor{dst_off, dst_edges, src_off, edge_grad, d_pos});
+#else
+  // Pass 1 (CPU): per-edge dE/d(edge_vec) (zero atomics!)
   Kokkos::parallel_for(
       "mp::edge_geom_bwd", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
         const double r = dist(e);
@@ -489,11 +754,7 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
                 const double b_val = pref * s * inv_x;
                 const double db_dr = pref * (w * c * x - s) * inv_x2 * dx_dr;
                 const double g_b = static_cast<double>(d_bessel(e, k));
-                if (apply_cut) {
-                  dE_dr += g_b * (db_dr * env + b_val * d_env_dr);
-                } else {
-                  dE_dr += g_b * db_dr;
-                }
+                dE_dr += apply_cut ? (g_b * (db_dr * env + b_val * d_env_dr)) : (g_b * db_dr);
               }
             } else {
               for (int k = 0; k < nb; ++k) {
@@ -502,11 +763,7 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
                 const double b_val = pref * w * (1.0 - wx * wx / 6.0);
                 const double db_dr = pref * (-w * w * w * x / 3.0) * dx_dr;
                 const double g_b = static_cast<double>(d_bessel(e, k));
-                if (apply_cut) {
-                  dE_dr += g_b * (db_dr * env + b_val * d_env_dr);
-                } else {
-                  dE_dr += g_b * db_dr;
-                }
+                dE_dr += apply_cut ? (g_b * (db_dr * env + b_val * d_env_dr)) : (g_b * db_dr);
               }
             }
           } else if (rtype == Model::RadialType::Gaussian) {
@@ -515,11 +772,7 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
               const double b_val = Kokkos::exp(g_coeff * d * d);
               const double db_dr = b_val * (2.0 * g_coeff * d) * dx_dr;
               const double g_b = static_cast<double>(d_bessel(e, k));
-              if (apply_cut) {
-                dE_dr += g_b * (db_dr * env + b_val * d_env_dr);
-              } else {
-                dE_dr += g_b * db_dr;
-              }
+              dE_dr += apply_cut ? (g_b * (db_dr * env + b_val * d_env_dr)) : (g_b * db_dr);
             }
           } else {
             double t_prev2 = 1.0, dt_prev2 = 0.0;
@@ -527,23 +780,16 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
             for (int k = 0; k < nb; ++k) {
               double b_val, db_dx;
               if (k == 0) {
-                b_val = t_prev1;
-                db_dx = dt_prev1;
+                b_val = t_prev1; db_dx = dt_prev1;
               } else {
                 b_val = 2.0 * x * t_prev1 - t_prev2;
                 db_dx = 2.0 * t_prev1 + 2.0 * x * dt_prev1 - dt_prev2;
-                t_prev2 = t_prev1;
-                dt_prev2 = dt_prev1;
-                t_prev1 = b_val;
-                dt_prev1 = db_dx;
+                t_prev2 = t_prev1; dt_prev2 = dt_prev1;
+                t_prev1 = b_val; dt_prev1 = db_dx;
               }
               const double db_dr = db_dx * dx_dr;
               const double g_b = static_cast<double>(d_bessel(e, k));
-              if (apply_cut) {
-                dE_dr += g_b * (db_dr * env + b_val * d_env_dr);
-              } else {
-                dE_dr += g_b * db_dr;
-              }
+              dE_dr += apply_cut ? (g_b * (db_dr * env + b_val * d_env_dr)) : (g_b * db_dr);
             }
           }
         }
@@ -586,8 +832,7 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
         edge_grad(e, 2) = static_cast<double>(dv[2]) + rad_fac * vz;
       });
 
-  // Pass 2: zero-atomic CSR fold into d_pos[N, 3]
-  // vec = pos[dst] - pos[src] + shift => +g on dst, -g on src
+  // Pass 2 (CPU): zero-atomic CSR fold into d_pos[N, 3]
   Kokkos::parallel_for(
       "mp::edge_pos_fold", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
         double gx = 0.0, gy = 0.0, gz = 0.0;
@@ -609,31 +854,27 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
         d_pos(n, 2) += gz;
       });
 
-  // Pass 3: zero-atomic team-parallel fold into d_strain[B, 6]
-  // Edges of graph b are contiguous in [src_off(aoff(b)), src_off(aoff(b+1))).
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-  Kokkos::parallel_for("mp::edge_strain_fold",
-                       TeamPolicy(B, EdgeStrainFoldFunctor::kStrainTeam),
-                       EdgeStrainFoldFunctor{is_pbc, src_off, aoff, edge_grad, vec, d_strain});
-#else
-  Kokkos::parallel_for(
-      "mp::edge_strain_fold_cpu", RangePolicy(0, B), KOKKOS_LAMBDA(const int b) {
-        if (!is_pbc(b)) return;
-        const int e0 = src_off(aoff(b));
-        const int e1 = src_off(aoff(b + 1));
-        double loc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        for (int e = e0; e < e1; ++e) {
+  // Pass 3 (CPU): parallel fold into d_strain[B, 6] (parallel over edges even when B == 1!)
+  for (int b = 0; b < B; ++b) {
+    if (!is_pbc(b)) continue;
+    const int e0 = src_off(aoff(b));
+    const int e1 = src_off(aoff(b + 1));
+    Sum6D st;
+    Kokkos::parallel_reduce(
+        "mp::edge_strain_fold_cpu", RangePolicy(e0, e1),
+        KOKKOS_LAMBDA(const int e, Sum6D& loc) {
           const double gx = edge_grad(e, 0), gy = edge_grad(e, 1), gz = edge_grad(e, 2);
           const double vx = vec(e, 0), vy = vec(e, 1), vz = vec(e, 2);
-          loc[0] += gx * vx;
-          loc[1] += gy * vy;
-          loc[2] += gz * vz;
-          loc[3] += 0.5 * (gx * vy + gy * vx);
-          loc[4] += 0.5 * (gx * vz + gz * vx);
-          loc[5] += 0.5 * (gy * vz + gz * vy);
-        }
-        for (int k = 0; k < 6; ++k) d_strain(b, k) += loc[k];
-      });
+          loc.v[0] += gx * vx;
+          loc.v[1] += gy * vy;
+          loc.v[2] += gz * vz;
+          loc.v[3] += 0.5 * (gx * vy + gy * vx);
+          loc.v[4] += 0.5 * (gx * vz + gz * vx);
+          loc.v[5] += 0.5 * (gy * vz + gz * vy);
+        },
+        st);
+    for (int k = 0; k < 6; ++k) d_strain(b, k) += st.v[k];
+  }
 #endif
 }
 
@@ -659,6 +900,8 @@ struct StepForwardCache {
   IrrepTensor q_ir;
   IrrepTensor mixed_feats;
   View2D nonlin_out;
+  SparseUvuCache dot_cache;
+  SparseUvuCache tpo_cache;
   MLPCache nonlin_mlp;
   ReadoutCache ro_cache;
   EquilCache equil;
@@ -778,18 +1021,25 @@ struct Calculator::Impl {
   }
 
   bool build_pair_splines_from_spec(const std::vector<int>& spec_vec, int N) const {
-    if (model.distance_transform == Model::DistanceTransform::None) return false;
     static const bool env_ok = [] {
       const char* e = std::getenv("MACE_POLAR_RADIAL_SPLINE");
       return !(e && e[0] == '0');
     }();
     if (!env_ok) return false;
 
-    bool any_plain = false;
+    bool any_factored = false;
+    bool any_plain_dt = false;
+    std::size_t total_w_factored = 0;
     for (const auto& l : model.layers) {
-      if (!l.has_factored_edge_mlp) any_plain = true;
+      if (l.has_factored_edge_mlp) {
+        any_factored = true;
+        total_w_factored += static_cast<std::size_t>(l.conv_tp_weights.out_dim);
+        if (l.has_density) total_w_factored += 1;
+      } else if (model.distance_transform != Model::DistanceTransform::None) {
+        any_plain_dt = true;
+      }
     }
-    if (!any_plain) return false;
+    if (!any_factored && !any_plain_dt) return false;
 
     std::vector<uint8_t> seen(static_cast<std::size_t>(model.num_elements), 0);
     std::vector<int> active;
@@ -801,8 +1051,30 @@ struct Calculator::Impl {
         active.push_back(sp);
       }
     }
-    if (active.empty() || active.size() > 7) return false;
+    if (active.empty()) return false;
+    if (any_plain_dt && active.size() > 7) return false;
     std::sort(active.begin(), active.end());
+
+    const int S = static_cast<int>(active.size());
+    if (any_factored) {
+      static const std::size_t max_bytes = [] {
+        const char* e = std::getenv("MACE_POLAR_SPLINE_MAX_MB");
+        const int mb = e ? std::max(0, std::atoi(e)) : 256;
+        return static_cast<std::size_t>(mb) * 1024ull * 1024ull;
+      }();
+#if defined(MACE_POLAR_FP64)
+      int est_K = 2048;
+#else
+      int est_K = (model.distance_transform != Model::DistanceTransform::None) ? 512 : 256;
+#endif
+      if (const char* env_k = std::getenv("MACE_POLAR_SPLINE_K")) {
+        const int kv = std::atoi(env_k);
+        if (kv >= 32 && kv <= 8192) est_K = kv;
+      }
+      const std::size_t est_bytes =
+          std::size_t(S) * std::size_t(S) * std::size_t(est_K) * total_w_factored * 4 * sizeof(Net);
+      if (est_bytes > max_bytes) return false;
+    }
 
     auto& pc = pair_splines;
     if (pc.n_pairs > 0 && active.size() <= pc.active_species.size()) {
@@ -816,22 +1088,36 @@ struct Calculator::Impl {
       if (subset) return true;
     }
 
-    const int S = static_cast<int>(active.size());
-    std::vector<std::pair<int, int>> z_pairs;
-    z_pairs.reserve(static_cast<std::size_t>(S * (S + 1) / 2));
     pc.species_pair_lut = IView2D("mp:pair_lut", model.num_elements, model.num_elements);
     auto h_lut = Kokkos::create_mirror_view(pc.species_pair_lut);
     for (int i = 0; i < model.num_elements; ++i)
       for (int j = 0; j < model.num_elements; ++j) h_lut(i, j) = 0;
 
+    std::vector<std::pair<int, int>> z_pairs;
+    std::vector<std::pair<int, int>> sp_pairs;
     int pidx = 0;
-    for (int a = 0; a < S; ++a) {
-      for (int b = a; b < S; ++b) {
-        const int sa = active[a], sb = active[b];
-        h_lut(sa, sb) = pidx;
-        h_lut(sb, sa) = pidx;
-        z_pairs.emplace_back(model.atomic_numbers[sa], model.atomic_numbers[sb]);
-        ++pidx;
+    if (any_factored) {
+      // Ordered pairs (s_src, s_dst): S * S pairs
+      sp_pairs.reserve(static_cast<std::size_t>(S * S));
+      for (int a = 0; a < S; ++a) {
+        for (int b = 0; b < S; ++b) {
+          const int sa = active[a], sb = active[b];
+          h_lut(sa, sb) = pidx;
+          sp_pairs.emplace_back(sa, sb);
+          ++pidx;
+        }
+      }
+    } else {
+      // Symmetric pairs (Zu, Zv): S * (S + 1) / 2 pairs
+      z_pairs.reserve(static_cast<std::size_t>(S * (S + 1) / 2));
+      for (int a = 0; a < S; ++a) {
+        for (int b = a; b < S; ++b) {
+          const int sa = active[a], sb = active[b];
+          h_lut(sa, sb) = pidx;
+          h_lut(sb, sa) = pidx;
+          z_pairs.emplace_back(model.atomic_numbers[sa], model.atomic_numbers[sb]);
+          ++pidx;
+        }
       }
     }
     Kokkos::deep_copy(pc.species_pair_lut, h_lut);
@@ -843,7 +1129,16 @@ struct Calculator::Impl {
     for (int li = 0; li < model.num_interactions; ++li) {
       const auto& layer = model.layers[li];
       const std::string lp = "L" + std::to_string(li);
-      if (!layer.has_factored_edge_mlp) {
+      if (layer.has_factored_edge_mlp) {
+        pc.tp_w_splines[li] = build_factored_pair_radial_spline(
+            model, layer.conv_tp_weights, sp_pairs, false, lp + ".ftpw");
+        if (layer.has_density) {
+          pc.dens_splines[li] = build_factored_pair_radial_spline(
+              model, layer.density_fn, sp_pairs, true, lp + ".fdens");
+        } else {
+          pc.dens_splines[li] = RadialSpline{};
+        }
+      } else if (!layer.has_factored_edge_mlp && any_plain_dt) {
         pc.tp_w_splines[li] =
             build_pair_radial_spline(model, layer.plain_tp_weights, z_pairs, false, lp + ".ptpw");
         if (layer.has_density) {
@@ -1720,6 +2015,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
   RView2D q_a, q_b, q_a_0, q_b_0, q_tot, s_tot, final_fukui, dipole_graph;
   RView1D le_graph, elec_e_graph;
   IrrepTensor pot_ir, le_q_up, le_v_up;
+  SparseUvuCache le_dotq_cache, le_dotv_cache;
   MLPCache le_mlp_cache;
   std::vector<StepForwardCache> step_caches;
 
@@ -1751,17 +2047,26 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     {
       auto aoff = kg.atom_offsets;
       auto pos = g.positions;
+      const int tsz = (kWarpSize > 1) ? 256 : 1;
       Kokkos::parallel_for(
-          "mp::bary", RangePolicy(0, B), KOKKOS_LAMBDA(const int b) {
+          "mp::bary", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+            const int b = team.league_rank();
             const int a0 = aoff(b), a1 = aoff(b + 1);
-            double sx = 0.0, sy = 0.0, sz = 0.0;
-            for (int i = a0; i < a1; ++i) {
-              sx += pos(i, 0); sy += pos(i, 1); sz += pos(i, 2);
-            }
-            const double inv = (a1 > a0) ? (1.0 / static_cast<double>(a1 - a0)) : 0.0;
-            barycenter(b, 0) = sx * inv;
-            barycenter(b, 1) = sy * inv;
-            barycenter(b, 2) = sz * inv;
+            Sum3D s;
+            Kokkos::parallel_reduce(
+                Kokkos::TeamThreadRange(team, a0, a1),
+                [&](const int i, Sum3D& loc) {
+                  loc.v[0] += pos(i, 0);
+                  loc.v[1] += pos(i, 1);
+                  loc.v[2] += pos(i, 2);
+                },
+                s);
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+              const double inv = (a1 > a0) ? (1.0 / static_cast<double>(a1 - a0)) : 0.0;
+              barycenter(b, 0) = s.v[0] * inv;
+              barycenter(b, 1) = s.v[1] * inv;
+              barycenter(b, 2) = s.v[2] * inv;
+            });
           });
     }
 
@@ -1821,7 +2126,8 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       sc.mixed_feats = mixed;
 
       auto invar_ir = IrrepTensor::alloc(ws, sp + ".invar", N, fu.dot_products.out);
-      sparse_uvu_tp_fwd(ws, sp + ".dot", invar_ir, features_mixed, mixed, fu.dot_products);
+      sparse_uvu_tp_fwd(ws, sp + ".dot", invar_ir, features_mixed, mixed, fu.dot_products,
+                        compute_forces ? &sc.dot_cache : nullptr);
 
       const int C = fu.dot_products.out.groups[0].mul;
       View2D cat_in = ws.n2(sp + ".cat", N, 2 * C);
@@ -1848,7 +2154,8 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       nonlin_ir.groups = {nonlin_out};
 
       auto new_feats = IrrepTensor::alloc(ws, sp + ".newf", N, fu.tp_out.out);
-      sparse_uvu_tp_fwd(ws, sp + ".tpo", new_feats, features_mixed, nonlin_ir, fu.tp_out);
+      sparse_uvu_tp_fwd(ws, sp + ".tpo", new_feats, features_mixed, nonlin_ir, fu.tp_out,
+                        compute_forces ? &sc.tpo_cache : nullptr);
 
       auto upd_out = readout_fwd(ws, sp + ".ro", new_feats, fu.readout,
                                  compute_forces ? &sc.ro_cache : nullptr);
@@ -1903,10 +2210,12 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       equiv_linear_fwd(le_v_up, pot_ir, le.linear_up_v, false);
 
       auto dq_ir = IrrepTensor::alloc(ws, "mp:le_dq", N, le.dot_products_q.out);
-      sparse_uvu_tp_fwd(ws, "mp:le_dotq", dq_ir, node_feats_list.back(), le_q_up, le.dot_products_q);
+      sparse_uvu_tp_fwd(ws, "mp:le_dotq", dq_ir, node_feats_list.back(), le_q_up, le.dot_products_q,
+                        compute_forces ? &le_dotq_cache : nullptr);
 
       auto dv_ir = IrrepTensor::alloc(ws, "mp:le_dv", N, le.dot_products_v.out);
-      sparse_uvu_tp_fwd(ws, "mp:le_dotv", dv_ir, node_feats_list.back(), le_v_up, le.dot_products_v);
+      sparse_uvu_tp_fwd(ws, "mp:le_dotv", dv_ir, node_feats_list.back(), le_v_up, le.dot_products_v,
+                        compute_forces ? &le_dotv_cache : nullptr);
 
       const int C = le.dot_products_q.out.groups[0].mul;
       View2D le_cat = ws.n2("mp:le_cat", N, 2 * C);
@@ -2070,11 +2379,13 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
 
         auto d_q_up = IrrepTensor::alloc(ws, "mp:dle_dqup", N, le_q_up.spec, true);
         sparse_uvu_tp_bwd(ws, "mp:dle_dotq", d_nf_list.back(), d_q_up, d_dq_ir,
-                          node_feats_list.back(), le_q_up, le.dot_products_q, true, false);
+                          node_feats_list.back(), le_q_up, le.dot_products_q, true, false,
+                          &le_dotq_cache);
 
         auto d_v_up = IrrepTensor::alloc(ws, "mp:dle_dvup", N, le_v_up.spec, true);
         sparse_uvu_tp_bwd(ws, "mp:dle_dotv", d_nf_list.back(), d_v_up, d_dv_ir,
-                          node_feats_list.back(), le_v_up, le.dot_products_v, true, false);
+                          node_feats_list.back(), le_v_up, le.dot_products_v, true, false,
+                          &le_dotv_cache);
 
         auto d_qsum_ir = IrrepTensor::alloc(ws, "mp:dle_dqsum", N, pol.charges_irreps);
         equiv_linear_bwd(d_qsum_ir, d_q_up, le.linear_up_q, false);
@@ -2108,7 +2419,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
         nonlin_ir.groups = {sc.nonlin_out};
         auto d_nonlin_ir = IrrepTensor::alloc(ws, sp + ".dnonl", N, fu.tp_out.in2);
         sparse_uvu_tp_bwd(ws, sp + ".tpo", d_fmix, d_nonlin_ir, d_new_feats, features_mixed,
-                          nonlin_ir, fu.tp_out, true, false);
+                          nonlin_ir, fu.tp_out, true, false, &sc.tpo_cache);
 
         View2D d_cat = radial_mlp_bwd(ws, sp + ".mlp", d_nonlin_ir.groups[0], fu.nonlinearity,
                                       sc.nonlin_mlp);
@@ -2125,7 +2436,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
 
         auto d_mixed = IrrepTensor::alloc(ws, sp + ".dmix", N, sc.mixed_feats.spec);
         sparse_uvu_tp_bwd(ws, sp + ".dot", d_fmix, d_mixed, d_invar_ir, features_mixed,
-                          sc.mixed_feats, fu.dot_products, true, false);
+                          sc.mixed_feats, fu.dot_products, true, false, &sc.dot_cache);
 
         equiv_linear_bwd(d_fmix, d_mixed, fu.pe_node_feats, true);
 
@@ -2162,28 +2473,42 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
           auto aoff = kg.atom_offsets;
           auto pos = g.positions;
           auto is_pbc = kg.graph_is_pbc;
+          const int tsz = (kWarpSize > 1) ? 256 : 1;
           Kokkos::parallel_for(
-              "mp::ext_bary_bwd", RangePolicy(0, B), KOKKOS_LAMBDA(const int b) {
+              "mp::ext_bary_bwd", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                const int b = team.league_rank();
                 const double ex = d_ef(b, 0), ey = d_ef(b, 1), ez = d_ef(b, 2);
                 if (ex == 0.0 && ey == 0.0 && ez == 0.0) return;
                 const int a0 = aoff(b), a1 = aoff(b + 1);
                 double sum_dv = 0.0;
-                for (int i = a0; i < a1; ++i) sum_dv += d_vdisp(i);
+                Kokkos::parallel_reduce(
+                    Kokkos::TeamThreadRange(team, a0, a1),
+                    [&](const int i, double& acc) { acc += d_vdisp(i); }, sum_dv);
                 const double mean_dv = (a1 > a0) ? (sum_dv / static_cast<double>(a1 - a0)) : 0.0;
-                for (int i = a0; i < a1; ++i) {
-                  const double c = d_vdisp(i) - mean_dv;
-                  const double fx = c * ex, fy = c * ey, fz = c * ez;
-                  d_pos(i, 0) += fx;
-                  d_pos(i, 1) += fy;
-                  d_pos(i, 2) += fz;
-                  if (is_pbc(b)) {
-                    d_strain(b, 0) += fx * pos(i, 0);
-                    d_strain(b, 1) += fy * pos(i, 1);
-                    d_strain(b, 2) += fz * pos(i, 2);
-                    d_strain(b, 3) += 0.5 * (fx * pos(i, 1) + fy * pos(i, 0));
-                    d_strain(b, 4) += 0.5 * (fx * pos(i, 2) + fz * pos(i, 0));
-                    d_strain(b, 5) += 0.5 * (fy * pos(i, 2) + fz * pos(i, 1));
-                  }
+                const bool pbc_b = (is_pbc(b) != 0);
+                Sum6D st;
+                Kokkos::parallel_reduce(
+                    Kokkos::TeamThreadRange(team, a0, a1),
+                    [&](const int i, Sum6D& loc) {
+                      const double c = d_vdisp(i) - mean_dv;
+                      const double fx = c * ex, fy = c * ey, fz = c * ez;
+                      d_pos(i, 0) += fx;
+                      d_pos(i, 1) += fy;
+                      d_pos(i, 2) += fz;
+                      if (pbc_b) {
+                        loc.v[0] += fx * pos(i, 0);
+                        loc.v[1] += fy * pos(i, 1);
+                        loc.v[2] += fz * pos(i, 2);
+                        loc.v[3] += 0.5 * (fx * pos(i, 1) + fy * pos(i, 0));
+                        loc.v[4] += 0.5 * (fx * pos(i, 2) + fz * pos(i, 0));
+                        loc.v[5] += 0.5 * (fy * pos(i, 2) + fz * pos(i, 1));
+                      }
+                    },
+                    st);
+                if (pbc_b) {
+                  Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                    for (int k = 0; k < 6; ++k) d_strain(b, k) += st.v[k];
+                  });
                 }
               });
         }

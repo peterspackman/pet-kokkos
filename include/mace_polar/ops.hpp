@@ -59,13 +59,19 @@ void gate_bwd(IrrepTensor& d_in, const IrrepTensor& d_out, const IrrepTensor& in
               const GateSpec& g);
 
 // --- SparseUvuTensorProduct (Dot: l x l -> 0, Scale: l x 0 -> l) -------------
+struct SparseUvuCache {
+  std::vector<View2D> tmp;  // cached wx2 (Dot) or mixed (Scale) per path
+};
+
 void sparse_uvu_tp_fwd(Workspace& ws, const std::string& pfx, IrrepTensor& out,
-                       const IrrepTensor& in1, const IrrepTensor& in2, const SparseUvuTP& tp);
+                       const IrrepTensor& in1, const IrrepTensor& in2, const SparseUvuTP& tp,
+                       SparseUvuCache* cache = nullptr);
 
 void sparse_uvu_tp_bwd(Workspace& ws, const std::string& pfx, IrrepTensor& d_in1,
                        IrrepTensor& d_in2, const IrrepTensor& d_out, const IrrepTensor& in1,
                        const IrrepTensor& in2, const SparseUvuTP& tp,
-                       bool acc_in1 = false, bool acc_in2 = false);
+                       bool acc_in1 = false, bool acc_in2 = false,
+                       const SparseUvuCache* cache = nullptr);
 
 // --- ReadoutBlock (Linear, NonLinear, NonLinearBias, GeneralNonLinearBias) ---
 struct ReadoutCache {

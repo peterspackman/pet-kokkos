@@ -32,9 +32,10 @@ struct KSpaceGeometry {
   // Cached per-k Gaussians and per-(k, atom) cos/sin tables (Workspace-backed)
   RView1D ed;                  // [n_k] exp(-0.5 * sig_d^2 * k^2)
   RView2D es;                  // [n_k, n_sig] exp(-0.5 * sig_r[s]^2 * k^2)
-  IView1D pair_offsets;        // [n_graphs + 1], graph b has (k_cnt[b] * a_cnt[b]) pairs
-  RView1D cos_kr;              // [total_pairs]
-  RView1D sin_kr;              // [total_pairs]
+  std::vector<int> pair_offsets_host;  // [n_graphs + 1]
+  IView1D pair_offsets;                // [n_graphs + 1], graph b has (k_cnt[b] * a_cnt[b]) pairs
+  RView1D cos_kr;                      // [total_pairs]
+  RView1D sin_kr;                      // [total_pairs]
 };
 
 KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const PolarParams& p);

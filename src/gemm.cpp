@@ -209,6 +209,10 @@ void gemm(View2D C, View2D A, View2D B, Net alpha, Net beta, bool transA, bool t
   gemm_dispatch<Net>(C, A, B, alpha, beta, transA, transB);
 }
 
+void gemm_real(RView2D C, RView2D A, RView2D B, Real alpha, Real beta, bool transA, bool transB) {
+  gemm_dispatch<Real>(C, A, B, alpha, beta, transA, transB);
+}
+
 void add_bias_rows(View2D Y, View1D b) {
   const int M = static_cast<int>(Y.extent(0));
   const int C = static_cast<int>(Y.extent(1));

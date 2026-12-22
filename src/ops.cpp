@@ -659,9 +659,11 @@ void gate_bwd(IrrepTensor& d_in, const IrrepTensor& d_out, const IrrepTensor& in
 // --- SparseUvuTensorProduct --------------------------------------------------
 
 void sparse_uvu_tp_fwd(Workspace& ws, const std::string& pfx, IrrepTensor& out,
-                       const IrrepTensor& in1, const IrrepTensor& in2, const SparseUvuTP& tp) {
+                       const IrrepTensor& in1, const IrrepTensor& in2, const SparseUvuTP& tp,
+                       SparseUvuCache* cache) {
   const int N = in1.n_nodes;
   for (auto& g : out.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
+  if (cache) cache->tmp.assign(tp.paths.size(), View2D());
   if (N == 0) return;
 
   for (std::size_t pi = 0; pi < tp.paths.size(); ++pi) {
@@ -669,9 +671,9 @@ void sparse_uvu_tp_fwd(Workspace& ws, const std::string& pfx, IrrepTensor& out,
     const int dim = 2 * p.l + 1;
     const int mul1 = p.mul1;
     if (p.mode == SparseUvuPath::Mode::Dot) {
-      // weighted_x2[n*dim+m, u] = sum_v W[u, v] * in2[n*dim+m, v]
       View2D wx2 = ws.n2(pfx + ".dot_tmp" + std::to_string(pi), N * dim, mul1);
       linear_fwd(wx2, in2.groups[p.i_in2], p.weight, Net(0));
+      if (cache) cache->tmp[pi] = wx2;
       auto x1 = in1.groups[p.i_in1];
       auto y = out.groups[p.i_out];
       Kokkos::parallel_for(
@@ -683,9 +685,9 @@ void sparse_uvu_tp_fwd(Workspace& ws, const std::string& pfx, IrrepTensor& out,
             y(n, u) += acc;
           });
     } else {
-      // Scale: mixed[n, u] = sum_v W[u, v] * in2[n, v]; out[n*dim+m, u] += in1[n*dim+m, u] * mixed[n, u]
       View2D mixed = ws.n2(pfx + ".sc_tmp" + std::to_string(pi), N, mul1);
       linear_fwd(mixed, in2.groups[p.i_in2], p.weight, Net(0));
+      if (cache) cache->tmp[pi] = mixed;
       auto x1 = in1.groups[p.i_in1];
       auto y = out.groups[p.i_out];
       Kokkos::parallel_for(
@@ -701,7 +703,8 @@ void sparse_uvu_tp_fwd(Workspace& ws, const std::string& pfx, IrrepTensor& out,
 
 void sparse_uvu_tp_bwd(Workspace& ws, const std::string& pfx, IrrepTensor& d_in1,
                        IrrepTensor& d_in2, const IrrepTensor& d_out, const IrrepTensor& in1,
-                       const IrrepTensor& in2, const SparseUvuTP& tp, bool acc_in1, bool acc_in2) {
+                       const IrrepTensor& in2, const SparseUvuTP& tp, bool acc_in1, bool acc_in2,
+                       const SparseUvuCache* cache) {
   const int N = in1.n_nodes;
   if (!acc_in1) {
     for (auto& g : d_in1.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
@@ -715,15 +718,16 @@ void sparse_uvu_tp_bwd(Workspace& ws, const std::string& pfx, IrrepTensor& d_in1
     const auto& p = tp.paths[pi];
     const int dim = 2 * p.l + 1;
     const int mul1 = p.mul1;
+    const bool has_cached = (cache != nullptr && pi < cache->tmp.size() && cache->tmp[pi].extent(0) > 0);
     if (p.mode == SparseUvuPath::Mode::Dot) {
-      // Forward: wx2 = in2 @ W^T; y[n, u] += sum_m in1[n*dim+m, u] * wx2[n*dim+m, u]
-      // Backward:
-      //   d_in1[n*dim+m, u] += d_y[n, u] * wx2[n*dim+m, u]
-      //   d_wx2[n*dim+m, u]  = d_y[n, u] * in1[n*dim+m, u]
-      //   d_in2 += d_wx2 @ W
-      View2D wx2 = ws.n2(pfx + ".bdot_wx2_" + std::to_string(pi), N * dim, mul1);
+      View2D wx2;
+      if (has_cached) {
+        wx2 = cache->tmp[pi];
+      } else {
+        wx2 = ws.n2(pfx + ".bdot_wx2_" + std::to_string(pi), N * dim, mul1);
+        linear_fwd(wx2, in2.groups[p.i_in2], p.weight, Net(0));
+      }
       View2D dwx2 = ws.n2(pfx + ".bdot_dwx2_" + std::to_string(pi), N * dim, mul1);
-      linear_fwd(wx2, in2.groups[p.i_in2], p.weight, Net(0));
       auto x1 = in1.groups[p.i_in1];
       auto dx1 = d_in1.groups[p.i_in1];
       auto dy = d_out.groups[p.i_out];
@@ -738,14 +742,14 @@ void sparse_uvu_tp_bwd(Workspace& ws, const std::string& pfx, IrrepTensor& d_in1
           });
       linear_bwd_x(d_in2.groups[p.i_in2], dwx2, p.weight, Net(1));
     } else {
-      // Forward: mixed = in2 @ W^T; y[n*dim+m, u] += in1[n*dim+m, u] * mixed[n, u]
-      // Backward:
-      //   d_in1[n*dim+m, u] += d_y[n*dim+m, u] * mixed[n, u]
-      //   d_mixed[n, u]      = sum_m d_y[n*dim+m, u] * in1[n*dim+m, u]
-      //   d_in2 += d_mixed @ W
-      View2D mixed = ws.n2(pfx + ".bsc_m_" + std::to_string(pi), N, mul1);
+      View2D mixed;
+      if (has_cached) {
+        mixed = cache->tmp[pi];
+      } else {
+        mixed = ws.n2(pfx + ".bsc_m_" + std::to_string(pi), N, mul1);
+        linear_fwd(mixed, in2.groups[p.i_in2], p.weight, Net(0));
+      }
       View2D dmixed = ws.n2(pfx + ".bsc_dm_" + std::to_string(pi), N, mul1);
-      linear_fwd(mixed, in2.groups[p.i_in2], p.weight, Net(0));
       auto x1 = in1.groups[p.i_in1];
       auto dx1 = d_in1.groups[p.i_in1];
       auto dy = d_out.groups[p.i_out];

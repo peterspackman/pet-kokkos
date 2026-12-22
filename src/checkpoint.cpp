@@ -442,7 +442,7 @@ void align_conv_tp_output(ConvTP& tp, const IrrepsSpec& target, const std::strin
       {0, 0, 0}, {1, 1, 0}, {0, 1, 1}, {1, 0, 1}, {1, 2, 1},
       {0, 2, 2}, {1, 1, 2}, {1, 3, 2}, {0, 3, 3}, {1, 2, 3},
   };
-  static constexpr int kL1NTrip[10] = {1, 3, 3, 3, 15, 5, 9, 21, 7, 15};
+  static constexpr int kL1NTrip[10] = {1, 3, 3, 3, 11, 5, 11, 21, 7, 21};
   static constexpr int kL1M0[10][3] = {
       {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 2},
       {0, 0, 0}, {0, 0, 2}, {0, 0, 4}, {0, 0, 0}, {0, 0, 4},
@@ -503,7 +503,7 @@ void align_conv_tp_output(ConvTP& tp, const IrrepsSpec& target, const std::strin
       {0, 3, 3}, {1, 2, 3}, {2, 1, 3}, {2, 3, 3},
   };
   static constexpr int kL2NTrip[17] = {
-      1, 3, 5, 3, 3, 15, 15, 21, 5, 9, 21, 5, 21, 7, 15, 15, 33,
+      1, 3, 5, 3, 3, 11, 11, 21, 5, 11, 21, 5, 25, 7, 21, 21, 41,
   };
   static constexpr double kL2Ref0[17] = {
       1.0,
@@ -792,10 +792,11 @@ RadialSpline build_pair_radial_spline_impl(const Model& m, const RadialMLP& mlp,
   };
 
   std::vector<double> coeff_h(std::size_t(4) * n_pairs * K * W);
-  std::vector<std::vector<double>> vals(K + 1), derivs(K + 1);
   for (int p = 0; p < n_pairs; ++p) {
     const int Zu = z_pairs[p].first;
     const int Zv = z_pairs[p].second;
+    std::vector<std::vector<double>> vals(K + 1), derivs(K + 1);
+#pragma omp parallel for schedule(static)
     for (int k = 0; k <= K; ++k) {
       if (use_sqrt_grid) {
         const double uk = (k == K) ? 1.0 : (static_cast<double>(k) * h);
@@ -808,6 +809,7 @@ RadialSpline build_pair_radial_spline_impl(const Model& m, const RadialMLP& mlp,
         eval_knot(rk, Zu, Zv, vals[k], derivs[k]);
       }
     }
+#pragma omp parallel for schedule(static)
     for (int k = 0; k < K; ++k) {
       const auto& y0 = vals[k];
       const auto& y1 = vals[k + 1];
@@ -1234,6 +1236,313 @@ RadialSpline build_pair_radial_spline(const Model& m, const RadialMLP& mlp,
                                       const std::vector<std::pair<int, int>>& z_pairs,
                                       bool is_density_tanh_sq, const std::string& label) {
   return build_pair_radial_spline_impl(m, mlp, z_pairs, is_density_tanh_sq, label);
+}
+
+RadialSpline build_factored_pair_radial_spline(const Model& m, const FactoredEdgeMLP& mlp,
+                                               const std::vector<std::pair<int, int>>& sp_pairs,
+                                               bool is_density_tanh_sq, const std::string& label) {
+  RadialSpline sp;
+  const char* env_spl = std::getenv("MACE_POLAR_RADIAL_SPLINE");
+  if (env_spl && env_spl[0] == '0') return sp;
+  if (sp_pairs.empty()) return sp;
+
+  const bool use_sqrt_grid = (m.distance_transform != Model::DistanceTransform::None);
+#if defined(MACE_POLAR_FP64)
+  int K = 2048;
+#else
+  int K = use_sqrt_grid ? 512 : 256;
+#endif
+  if (const char* env_k = std::getenv("MACE_POLAR_SPLINE_K")) {
+    const int kv = std::atoi(env_k);
+    if (kv >= 32 && kv <= 8192) K = kv;
+  }
+
+  const int n_pairs = static_cast<int>(sp_pairs.size());
+  const int H = mlp.hidden0;
+  const int W = mlp.out_dim;
+  const int nb = m.num_bessel;
+  const double r_max = m.r_max;
+  const double h = use_sqrt_grid ? (1.0 / static_cast<double>(K)) : (r_max / static_cast<double>(K));
+
+  auto h_bw = Kokkos::create_mirror_view_and_copy(HostSpace(), m.bessel_weights);
+  auto h_wb = Kokkos::create_mirror_view_and_copy(HostSpace(), mlp.w_bessel);
+  auto h_st = Kokkos::create_mirror_view_and_copy(HostSpace(), mlp.src_table);
+  auto h_dt = Kokkos::create_mirror_view_and_copy(HostSpace(), mlp.dst_table);
+  auto h_b0 = Kokkos::create_mirror_view_and_copy(HostSpace(), mlp.bias0);
+
+  struct HostLayer {
+    MLPLayer::Type type;
+    int in_dim = 0, out_dim = 0;
+    bool has_bias = false;
+    double act_cst = 1.0, eps = 1e-5;
+    std::vector<double> w, b, gamma;
+  };
+  std::vector<HostLayer> hlayers;
+  hlayers.reserve(mlp.tail.size());
+  for (const auto& l : mlp.tail) {
+    HostLayer hl;
+    hl.type = l.type;
+    hl.in_dim = l.in_dim;
+    hl.out_dim = l.out_dim;
+    hl.has_bias = l.has_bias;
+    hl.act_cst = l.act_cst;
+    hl.eps = l.eps;
+    if (l.type == MLPLayer::Type::Linear) {
+      auto hw = Kokkos::create_mirror_view_and_copy(HostSpace(), l.weight);
+      hl.w.resize(std::size_t(l.out_dim) * l.in_dim);
+      for (int o = 0; o < l.out_dim; ++o)
+        for (int i = 0; i < l.in_dim; ++i) hl.w[std::size_t(o) * l.in_dim + i] = hw(o, i);
+      if (l.has_bias) {
+        auto hb = Kokkos::create_mirror_view_and_copy(HostSpace(), l.bias);
+        hl.b.resize(l.out_dim);
+        for (int o = 0; o < l.out_dim; ++o) hl.b[o] = hb(o);
+      }
+    } else if (l.type == MLPLayer::Type::LayerNorm) {
+      auto hg = Kokkos::create_mirror_view_and_copy(HostSpace(), l.gamma);
+      auto hb = Kokkos::create_mirror_view_and_copy(HostSpace(), l.bias);
+      hl.gamma.resize(l.out_dim);
+      hl.b.resize(l.out_dim);
+      for (int o = 0; o < l.out_dim; ++o) {
+        hl.gamma[o] = hg(o);
+        hl.b[o] = hb(o);
+      }
+    }
+    hlayers.push_back(std::move(hl));
+  }
+
+  auto eval_knot = [&](double r, int sp_src, int sp_dst, std::vector<double>& y_out,
+                       std::vector<double>& dy_out) {
+    double env = 0.0, denv = 0.0;
+    if (r < r_max) {
+      const double u = r / r_max;
+      const double p1 = static_cast<double>(m.cutoff_p);
+      const double upm1 = (u == 0.0) ? ((m.cutoff_p == 1) ? 1.0 : 0.0) : std::pow(u, m.cutoff_p - 1);
+      const double up = upm1 * u;
+      env = 1.0 - 0.5 * (p1 + 1.0) * (p1 + 2.0) * up +
+            p1 * (p1 + 2.0) * up * u -
+            0.5 * p1 * (p1 + 1.0) * up * u * u;
+      const double omu = 1.0 - u;
+      denv = -0.5 * p1 * (p1 + 1.0) * (p1 + 2.0) * upm1 * omu * omu / r_max;
+    }
+
+    const int Zu = m.atomic_numbers[sp_src];
+    const int Zv = m.atomic_numbers[sp_dst];
+    double xv = r, dx_dr = 1.0;
+    if (m.distance_transform == Model::DistanceTransform::Agnesi) {
+      const double r0 = 0.5 * (m.dt_covalent_radii_h[Zu] + m.dt_covalent_radii_h[Zv]);
+      const double t = std::max(r / r0, 1e-6);
+      const double tq = std::pow(t, m.dt_q);
+      const double tqp = std::pow(t, m.dt_q - m.dt_p);
+      const double denom = 1.0 + tqp;
+      const double f = m.dt_a * tq / denom;
+      xv = 1.0 / (1.0 + f);
+      const double df_dt = m.dt_a * (tq / t) * (m.dt_q + m.dt_p * tqp) / (denom * denom);
+      dx_dr = -(xv * xv) * df_dt / r0;
+    } else if (m.distance_transform == Model::DistanceTransform::Soft) {
+      const double r0 = m.dt_covalent_radii_h[Zu] + m.dt_covalent_radii_h[Zv];
+      const double p0 = 0.75 * r0;
+      const double p1 = (4.0 / 3.0) * r0;
+      const double mid = 0.5 * (p0 + p1);
+      const double al = m.dt_alpha / (p1 - p0);
+      const double th = std::tanh(al * (r - mid));
+      const double s = 0.5 * (1.0 + th);
+      const double ds_dr = 0.5 * al * (1.0 - th * th);
+      xv = p0 + (r - p0) * s;
+      dx_dr = s + (r - p0) * ds_dr;
+    }
+
+    std::vector<double> bvec(nb), dbvec(nb);
+    if (m.radial_type == Model::RadialType::Bessel) {
+      for (int k = 0; k < nb; ++k) {
+        const double w = h_bw(k);
+        double bv, dbv;
+        if (xv < 1e-8) {
+          bv = m.bessel_prefactor * (w - (w * w * w * xv * xv) / 6.0);
+          dbv = m.bessel_prefactor * (-w * w * w * xv / 3.0) * dx_dr;
+        } else {
+          const double s = std::sin(w * xv);
+          const double c = std::cos(w * xv);
+          bv = m.bessel_prefactor * s / xv;
+          dbv = m.bessel_prefactor * (w * c * xv - s) / (xv * xv) * dx_dr;
+        }
+        if (m.apply_cutoff) {
+          bvec[k] = bv * env;
+          dbvec[k] = dbv * env + bv * denv;
+        } else {
+          bvec[k] = bv;
+          dbvec[k] = dbv;
+        }
+      }
+    } else if (m.radial_type == Model::RadialType::Gaussian) {
+      for (int k = 0; k < nb; ++k) {
+        const double d = xv - h_bw(k);
+        const double bv = std::exp(m.gaussian_coeff * d * d);
+        const double dbv = bv * (2.0 * m.gaussian_coeff * d) * dx_dr;
+        if (m.apply_cutoff) {
+          bvec[k] = bv * env;
+          dbvec[k] = dbv * env + bv * denv;
+        } else {
+          bvec[k] = bv;
+          dbvec[k] = dbv;
+        }
+      }
+    } else {
+      double t2 = 1.0, dt2 = 0.0;
+      double t1 = xv, dt1 = 1.0;
+      for (int k = 0; k < nb; ++k) {
+        double bv, db_dx;
+        if (k == 0) {
+          bv = t1; db_dx = dt1;
+        } else {
+          bv = 2.0 * xv * t1 - t2;
+          db_dx = 2.0 * t1 + 2.0 * xv * dt1 - dt2;
+          t2 = t1; dt2 = dt1; t1 = bv; dt1 = db_dx;
+        }
+        const double dbv = db_dx * dx_dr;
+        if (m.apply_cutoff) {
+          bvec[k] = bv * env;
+          dbvec[k] = dbv * env + bv * denv;
+        } else {
+          bvec[k] = bv;
+          dbvec[k] = dbv;
+        }
+      }
+    }
+
+    // Layer 0: h0 = bvec @ W_bessel^T + src_table[sp_src] + dst_table[sp_dst] + bias0
+    std::vector<double> x(H), dx(H);
+    for (int o = 0; o < H; ++o) {
+      double acc = static_cast<double>(h_st(sp_src, o)) +
+                   static_cast<double>(h_dt(sp_dst, o)) +
+                   static_cast<double>(h_b0(o));
+      double dacc = 0.0;
+      for (int k = 0; k < nb; ++k) {
+        const double w = static_cast<double>(h_wb(o, k));
+        acc += w * bvec[k];
+        dacc += w * dbvec[k];
+      }
+      x[o] = acc;
+      dx[o] = dacc;
+    }
+
+    for (const auto& hl : hlayers) {
+      if (hl.type == MLPLayer::Type::Linear) {
+        std::vector<double> nx(hl.out_dim, 0.0), ndx(hl.out_dim, 0.0);
+        for (int o = 0; o < hl.out_dim; ++o) {
+          const double* row = hl.w.data() + std::size_t(o) * hl.in_dim;
+          double acc = hl.has_bias ? hl.b[o] : 0.0;
+          double dacc = 0.0;
+          for (int i = 0; i < hl.in_dim; ++i) {
+            acc += row[i] * x[i];
+            dacc += row[i] * dx[i];
+          }
+          nx[o] = acc;
+          ndx[o] = dacc;
+        }
+        x.swap(nx);
+        dx.swap(ndx);
+      } else if (hl.type == MLPLayer::Type::SiLU) {
+        for (std::size_t i = 0; i < x.size(); ++i) {
+          const double v = x[i];
+          const double sig = 1.0 / (1.0 + std::exp(-v));
+          const double dsilu = sig * (1.0 + v * (1.0 - sig));
+          x[i] = hl.act_cst * v * sig;
+          dx[i] = hl.act_cst * dsilu * dx[i];
+        }
+      } else if (hl.type == MLPLayer::Type::LayerNorm) {
+        const int D = hl.out_dim;
+        double mean = 0.0, dmean = 0.0;
+        for (int i = 0; i < D; ++i) { mean += x[i]; dmean += dx[i]; }
+        mean /= D; dmean /= D;
+        double var = 0.0, dvar = 0.0;
+        for (int i = 0; i < D; ++i) {
+          const double c = x[i] - mean;
+          const double dc = dx[i] - dmean;
+          var += c * c;
+          dvar += 2.0 * c * dc;
+        }
+        var /= D; dvar /= D;
+        const double invs = 1.0 / std::sqrt(var + hl.eps);
+        const double dinvs = -0.5 * dvar * invs * invs * invs;
+        for (int i = 0; i < D; ++i) {
+          const double c = x[i] - mean;
+          const double dc = dx[i] - dmean;
+          const double xhat = c * invs;
+          const double dxhat = dc * invs + c * dinvs;
+          x[i] = xhat * hl.gamma[i] + hl.b[i];
+          dx[i] = dxhat * hl.gamma[i];
+        }
+      }
+    }
+
+    y_out.resize(W);
+    dy_out.resize(W);
+    for (int w = 0; w < W; ++w) {
+      double yv = x[w];
+      double dyv = dx[w];
+      if (is_density_tanh_sq) {
+        const double th = std::tanh(yv * yv);
+        const double dth = (1.0 - th * th) * 2.0 * yv * dyv;
+        yv = th;
+        dyv = dth;
+      }
+      if (!m.apply_cutoff) {
+        y_out[w] = yv * env;
+        dy_out[w] = dyv * env + yv * denv;
+      } else {
+        y_out[w] = yv;
+        dy_out[w] = dyv;
+      }
+    }
+  };
+
+  std::vector<double> coeff_h(std::size_t(4) * n_pairs * K * W);
+  for (int p = 0; p < n_pairs; ++p) {
+    const int sp_src = sp_pairs[p].first;
+    const int sp_dst = sp_pairs[p].second;
+    std::vector<std::vector<double>> vals(K + 1), derivs(K + 1);
+#pragma omp parallel for schedule(static)
+    for (int k = 0; k <= K; ++k) {
+      if (use_sqrt_grid) {
+        const double uk = (k == K) ? 1.0 : (static_cast<double>(k) * h);
+        const double rk = r_max * uk * uk;
+        eval_knot(rk, sp_src, sp_dst, vals[k], derivs[k]);
+        const double dr_du = 2.0 * r_max * uk;
+        for (int w = 0; w < W; ++w) derivs[k][w] *= dr_du;
+      } else {
+        const double rk = (k == K) ? r_max : (k * h);
+        eval_knot(rk, sp_src, sp_dst, vals[k], derivs[k]);
+      }
+    }
+#pragma omp parallel for schedule(static)
+    for (int k = 0; k < K; ++k) {
+      const auto& y0 = vals[k];
+      const auto& y1 = vals[k + 1];
+      const auto& d0 = derivs[k];
+      const auto& d1 = derivs[k + 1];
+      const std::size_t row_base = std::size_t(p * K + k) * W;
+      for (int w = 0; w < W; ++w) {
+        const double m0 = h * d0[w];
+        const double m1 = h * d1[w];
+        const double dy = y1[w] - y0[w];
+        double* dst = coeff_h.data() + (row_base + w) * 4;
+        dst[0] = y0[w];
+        dst[1] = m0;
+        dst[2] = 3.0 * dy - 2.0 * m0 - m1;
+        dst[3] = -2.0 * dy + m0 + m1;
+      }
+    }
+  }
+
+  sp.enabled = true;
+  sp.sqrt_grid = use_sqrt_grid;
+  sp.n_pairs = n_pairs;
+  sp.K = K;
+  sp.W = W;
+  sp.r_max = r_max;
+  sp.inv_h = use_sqrt_grid ? static_cast<double>(K) : (static_cast<double>(K) / r_max);
+  sp.coeff = upload_net2(label + ".spline", coeff_h, n_pairs * K * W, 4);
+  return sp;
 }
 
 }  // namespace mace_polar
