@@ -69,14 +69,34 @@ struct EquivLinear {
   std::vector<BiasInstr> biases;
 };
 
+struct SpeciesLinearInstr {
+  int i_in = 0;
+  int i_out = 0;
+  int l = 0;
+  int mul_in = 0;
+  int mul_out = 0;
+  int num_elements = 0;
+  View2D weight;    // [num_elements * mul_out, mul_in] (coalesced for bwd along mul_in)
+  View2D weight_t;  // [num_elements * mul_in, mul_out] (coalesced for fwd along mul_out)
+};
+
+struct SpeciesEquivLinear {
+  IrrepsSpec in;
+  IrrepsSpec out;
+  int num_elements = 0;
+  std::vector<SpeciesLinearInstr> instrs;
+};
+
 struct MLPLayer {
   enum class Type { Linear, LayerNorm, SiLU };
   Type type = Type::Linear;
   int in_dim = 0;
   int out_dim = 0;
+  bool has_bias = true;
+  double act_cst = 1.0;
   double eps = 1e-5;
   View2D weight;  // Linear: [out, in]
-  View1D bias;    // Linear: [out], LayerNorm: [dim]
+  View1D bias;    // Linear: [out] (if has_bias), LayerNorm: [dim]
   View1D gamma;   // LayerNorm: [dim]
 };
 
@@ -114,6 +134,7 @@ struct ConvTPInstr {
   int i_in1 = 0;
   int i_in2 = 0;
   int i_out = 0;
+  int out_col_offset = 0;
   int l1 = 0;
   int l2 = 0;
   int l3 = 0;
@@ -128,26 +149,58 @@ struct ConvTP {
   IrrepsSpec in2;
   IrrepsSpec out;
   int weight_numel = 0;
+  bool uniform_mul = false;
+  int common_mul = 0;
+  bool is_canonical_l1 = false;
+  double l1_pw_scale[10] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  bool is_canonical_l2 = false;
+  double l2_pw_scale[17] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
   std::vector<ConvTPInstr> instrs;
   // Flattened device CG table across all instructions
   IView1D cg_m1;
   IView1D cg_m2;
   IView1D cg_m3;
   View1D cg_val;
+  // Per-instruction device metadata for fused multi-instruction kernels
+  IView1D d_i_in1;
+  IView1D d_l1;
+  IView1D d_l2;
+  IView1D d_i_out;
+  IView1D d_l3;
+  IView1D d_out_col_off;
+  IView1D d_w_off;
+  IView1D d_cg_begin;
+  IView1D d_cg_end;
 };
 
-// Pre-contracted symmetric contraction (agnostic product: num_elements == 1).
+// 1D clamped cubic Hermite spline for radial conv_tp_weights(r) or edge_density(r) on [0, r_max].
+// coeff has shape [n_pairs * K * W, 4] where row ((pair * K + k) * W + col) holds (c0, c1, c2, c3)
+// contiguously (16-byte aligned float4 in FP32/mixed for single LDG.E.128 vector loads).
+struct RadialSpline {
+  bool enabled = false;
+  int n_pairs = 1;
+  int K = 0;
+  int W = 0;
+  double r_max = 0.0;
+  double inv_h = 0.0;
+  View2D coeff;
+};
+
+// Pre-contracted symmetric contraction (agnostic when num_elements == 1,
+// species-indexed when num_elements > 1).
 // Each order nu in {1, 2, 3} has T terms:
-//   term t specifies output component m = term_m[t], input angular indices
-//   (i0[, i1[, i2]]) in 0..num_ell-1, and effective weight w_eff[t, c].
-struct SymOrderAgnostic {
+//   term t specifies output component m = m[t], input angular indices
+//   (i0[, i1[, i2]]) in 0..num_ell-1, and effective weight w_eff[s * n_terms + t, c].
+struct SymOrder {
   int nu = 0;
   int n_terms = 0;
+  int num_elements = 1;
   IView1D m;
   IView1D i0;
   IView1D i1;
   IView1D i2;
-  View2D w_eff;  // [n_terms, C]
+  IView1D packed;  // m | (i0 << 8) | (i1 << 16) | (i2 << 24)
+  View2D w_eff;  // [num_elements * n_terms, C]
 };
 
 struct SymContractionOut {
@@ -156,7 +209,7 @@ struct SymContractionOut {
   int num_ell = 16;
   int num_features = 0;
   int correlation = 3;
-  std::vector<SymOrderAgnostic> orders;  // nu = 1..correlation
+  std::vector<SymOrder> orders;  // nu = 1..correlation
 };
 
 struct ProductBasisBlock {
@@ -200,16 +253,33 @@ struct SparseUvuTP {
 };
 
 struct InteractionLayer {
+  enum class Kind {
+    Agnostic,
+    AgnosticResidual,
+    AgnosticDensity,
+    AgnosticDensityResidual,
+    AgnosticResidualNonLinear,
+  };
+  Kind kind = Kind::AgnosticResidualNonLinear;
   double avg_num_neighbors = 1.0;
   double alpha = 20.0;
   double beta = 0.0;
 
+  bool has_factored_edge_mlp = true;
+  bool has_density = true;
+  bool has_gate = true;
+  bool has_species_skip_tp = false;
+
   EquivLinear linear_up;
   EquivLinear skip_tp;
+  SpeciesEquivLinear species_skip_tp;
   EquivLinear linear_res;
   ConvTP conv_tp;
   FactoredEdgeMLP conv_tp_weights;
+  RadialMLP plain_tp_weights;
+  RadialSpline tp_w_spline;
   FactoredEdgeMLP density_fn;
+  RadialMLP plain_density_fn;
   EquivLinear linear_1;
   GateSpec gate;
   EquivLinear linear_2;
@@ -217,6 +287,7 @@ struct InteractionLayer {
   ProductBasisBlock product;
   ReadoutBlock readout;
 
+  bool has_lr_source = false;
   bool lr_zero_charges = false;
   EquivLinear lr_source;
 };
@@ -276,26 +347,54 @@ struct PolarParams {
   LocalElectronReadout local_electron_energy;
 };
 
+struct ZBLParams {
+  bool enabled = false;
+  int p = 6;
+  double c[4] = {0.1818, 0.5099, 0.2802, 0.02817};
+  double a_exp = 0.300;
+  double a_prefactor = 0.4543;
+  RView1D covalent_radii;
+};
+
 struct Model {
+  enum class RadialType { Bessel, Gaussian, Chebyshev };
+  enum class DistanceTransform { None, Agnesi, Soft };
+
+  bool has_polar = true;
   double r_max = 6.0;
   std::vector<int> atomic_numbers;
+  IView1D atomic_numbers_dev;
   std::vector<int> z_to_species;  // Z -> species index, -1 if unsupported
   int num_elements = 0;
   int num_interactions = 0;
   int sh_lmax = 3;
   double scale = 1.0;
   double shift = 0.0;
+  RView1D scale_per_species;
+  RView1D shift_per_species;
 
   // Atomic energies [num_elements]
   std::vector<double> atomic_energies_h;
   RView1D atomic_energies;
 
-  // Radial basis
+  // Radial basis & optional distance transform
+  RadialType radial_type = RadialType::Bessel;
   int num_bessel = 8;
   double bessel_prefactor = 0.0;
+  double gaussian_coeff = 0.0;
   int cutoff_p = 5;
   bool apply_cutoff = false;
   RView1D bessel_weights;
+
+  DistanceTransform distance_transform = DistanceTransform::None;
+  double dt_a = 1.0;
+  double dt_q = 1.0;
+  double dt_p = 1.0;
+  double dt_alpha = 1.0;
+  RView1D dt_covalent_radii;
+  std::vector<double> dt_covalent_radii_h;
+
+  ZBLParams zbl;
 
   // Node embedding lookup table [num_elements, C0]
   int node_emb_dim = 0;
@@ -307,5 +406,12 @@ struct Model {
 
 // Load a converted model (<model>.json + <model>.safetensors) onto MemSpace.
 Model load_model(const std::string& json_path, const std::string& safetensors_path);
+
+// Build a pair-indexed 1D cubic Hermite spline for a given list of symmetric (Zu, Zv) pairs
+// (used on-the-fly for AgnesiTransform / SoftTransform models like MACE-OMAT-0).
+// If is_density_tanh_sq == true, splines tanh(mlp(r)^2) * (post_cut ? env(r) : 1).
+RadialSpline build_pair_radial_spline(const Model& m, const RadialMLP& mlp,
+                                      const std::vector<std::pair<int, int>>& z_pairs,
+                                      bool is_density_tanh_sq, const std::string& label);
 
 }  // namespace mace_polar

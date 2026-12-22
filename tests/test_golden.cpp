@@ -70,14 +70,11 @@ int main(int argc, char** argv) {
     const auto res = calc.compute(sys, true);
 
     const double ref_e = c.at("energy").get<double>();
-    const double ref_inter = c.at("interaction_energy").get<double>();
-    const double ref_el = c.at("electrostatic_energy").get<double>();
-    const double ref_loc = c.at("electron_energy").get<double>();
-
+    const bool has_polar = c.contains("charges");
     const double err_e = std::fabs(res.energy[0] - ref_e);
-    const double err_inter = std::fabs(res.interaction_energy[0] - ref_inter);
-    const double err_el = std::fabs(res.electrostatic_energy[0] - ref_el);
-    const double err_loc = std::fabs(res.electron_energy[0] - ref_loc);
+    const double err_inter = has_polar ? std::fabs(res.interaction_energy[0] - c.at("interaction_energy").get<double>()) : 0.0;
+    const double err_el = has_polar ? std::fabs(res.electrostatic_energy[0] - c.at("electrostatic_energy").get<double>()) : 0.0;
+    const double err_loc = has_polar ? std::fabs(res.electron_energy[0] - c.at("electron_energy").get<double>()) : 0.0;
 
     double err_f = 0.0;
     for (int i = 0; i < sys.n_atoms; ++i) {
@@ -94,15 +91,16 @@ int main(int argc, char** argv) {
     }
 
     double err_q = 0.0;
-    for (int i = 0; i < sys.n_atoms; ++i) {
-      const double rq = c.at("charges").at(i).get<double>();
-      err_q = std::max(err_q, std::fabs(res.charges[i] - rq));
-    }
-
     double err_dip = 0.0;
-    for (int d = 0; d < 3; ++d) {
-      const double rd = c.at("dipole").at(d).get<double>();
-      err_dip = std::max(err_dip, std::fabs(res.dipole[d] - rd));
+    if (has_polar) {
+      for (int i = 0; i < sys.n_atoms; ++i) {
+        const double rq = c.at("charges").at(i).get<double>();
+        err_q = std::max(err_q, std::fabs(res.charges[i] - rq));
+      }
+      for (int d = 0; d < 3; ++d) {
+        const double rd = c.at("dipole").at(d).get<double>();
+        err_dip = std::max(err_dip, std::fabs(res.dipole[d] - rd));
+      }
     }
 
     const bool ok = (err_e <= tol_e && err_f <= tol_f && err_s <= tol_s && err_q <= tol_q &&

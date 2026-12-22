@@ -103,32 +103,32 @@ class Workspace {
  public:
   View2D n2(const std::string& k, int r, int c, bool zero = false) {
     auto v = get<View2D>(k, r, c);
-    if (zero) Kokkos::deep_copy(v, Net(0));
+    if (zero) Kokkos::deep_copy(ExecSpace(), v, Net(0));
     return v;
   }
   View1D n1(const std::string& k, int n, bool zero = false) {
     auto v = get<View1D>(k, n);
-    if (zero) Kokkos::deep_copy(v, Net(0));
+    if (zero) Kokkos::deep_copy(ExecSpace(), v, Net(0));
     return v;
   }
   RView2D r2(const std::string& k, int r, int c, bool zero = false) {
     auto v = get<RView2D>(k, r, c);
-    if (zero) Kokkos::deep_copy(v, Real(0));
+    if (zero) Kokkos::deep_copy(ExecSpace(), v, Real(0));
     return v;
   }
   RView1D r1(const std::string& k, int n, bool zero = false) {
     auto v = get<RView1D>(k, n);
-    if (zero) Kokkos::deep_copy(v, Real(0));
+    if (zero) Kokkos::deep_copy(ExecSpace(), v, Real(0));
     return v;
   }
   IView2D i2(const std::string& k, int r, int c, bool zero = false) {
     auto v = get<IView2D>(k, r, c);
-    if (zero) Kokkos::deep_copy(v, 0);
+    if (zero) Kokkos::deep_copy(ExecSpace(), v, 0);
     return v;
   }
   IView1D i1(const std::string& k, int n, bool zero = false) {
     auto v = get<IView1D>(k, n);
-    if (zero) Kokkos::deep_copy(v, 0);
+    if (zero) Kokkos::deep_copy(ExecSpace(), v, 0);
     return v;
   }
 

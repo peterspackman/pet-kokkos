@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 
@@ -53,6 +54,43 @@ EquivLinear parse_linear(const json& j, const SafeTensors& st, const std::string
   return lin;
 }
 
+SpeciesEquivLinear parse_species_linear(const json& j, const SafeTensors& st,
+                                        const std::string& label) {
+  SpeciesEquivLinear lin;
+  lin.in = parse_irreps(j.at("irreps_in"));
+  lin.out = parse_irreps(j.at("irreps_out"));
+  lin.num_elements = j.at("num_elements").get<int>();
+  for (std::size_t idx = 0; idx < j.at("instructions").size(); ++idx) {
+    const auto& ins_j = j.at("instructions")[idx];
+    SpeciesLinearInstr ins;
+    ins.i_in = ins_j.at("i_in").get<int>();
+    ins.i_out = ins_j.at("i_out").get<int>();
+    ins.l = ins_j.at("l").get<int>();
+    ins.mul_in = ins_j.at("mul_in").get<int>();
+    ins.mul_out = ins_j.at("mul_out").get<int>();
+    ins.num_elements = ins_j.at("num_elements").get<int>();
+    const auto& wt = st.at(ins_j.at("weight").get<std::string>());  // [E, mul_out, mul_in]
+    const int E = ins.num_elements;
+    const int mo = ins.mul_out;
+    const int mi = ins.mul_in;
+    // weight: [E * mul_out, mul_in] (coalesced along mul_in for backward)
+    ins.weight = upload_net2(label + ".sw" + std::to_string(idx), wt.data, E * mo, mi);
+    // weight_t: [E * mul_in, mul_out] (coalesced along mul_out for forward)
+    std::vector<double> wt_t(std::size_t(E) * mi * mo);
+    for (int s = 0; s < E; ++s) {
+      for (int o = 0; o < mo; ++o) {
+        for (int i = 0; i < mi; ++i) {
+          wt_t[(std::size_t(s) * mi + i) * mo + o] =
+              wt.data[(std::size_t(s) * mo + o) * mi + i];
+        }
+      }
+    }
+    ins.weight_t = upload_net2(label + ".swt" + std::to_string(idx), wt_t, E * mi, mo);
+    lin.instrs.push_back(std::move(ins));
+  }
+  return lin;
+}
+
 // Extract a [num_elements, C] lookup table from an EquivLinear mapping [num_elements x 0e] -> [C x 0e].
 std::vector<double> extract_species_table_host(const json& j, const SafeTensors& st,
                                                int num_elements, int& out_dim) {
@@ -87,10 +125,13 @@ RadialMLP parse_radial_mlp(const json& j, const SafeTensors& st, const std::stri
       layer.type = MLPLayer::Type::Linear;
       layer.in_dim = lj.at("in").get<int>();
       layer.out_dim = lj.at("out").get<int>();
+      layer.has_bias = lj.value("has_bias", lj.contains("bias"));
       const auto& wt = st.at(lj.at("weight").get<std::string>());
-      const auto& bt = st.at(lj.at("bias").get<std::string>());
       layer.weight = upload_net2(label + ".w" + std::to_string(i), wt.data, layer.out_dim, layer.in_dim);
-      layer.bias = upload_net1(label + ".b" + std::to_string(i), bt.data);
+      if (layer.has_bias) {
+        const auto& bt = st.at(lj.at("bias").get<std::string>());
+        layer.bias = upload_net1(label + ".b" + std::to_string(i), bt.data);
+      }
       if (mlp.in_dim == 0) mlp.in_dim = layer.in_dim;
       mlp.out_dim = layer.out_dim;
     } else if (t == "layer_norm") {
@@ -103,6 +144,7 @@ RadialMLP parse_radial_mlp(const json& j, const SafeTensors& st, const std::stri
       layer.bias = upload_net1(label + ".ln_b" + std::to_string(i), bt.data);
     } else if (t == "silu") {
       layer.type = MLPLayer::Type::SiLU;
+      layer.act_cst = lj.value("cst", 1.0);
     } else {
       throw std::runtime_error("Unknown RadialMLP layer type: " + t);
     }
@@ -239,14 +281,483 @@ ConvTP parse_conv_tp(const json& j, const std::string& label) {
   return tp;
 }
 
+// Merge adjacent identical (l, p) input groups of an EquivLinear so its input irreps
+// are simplified (e.g. PolarMACE L1 linear_1: 10 groups -> 4 groups, turning 10 small
+// GEMMs into 4 big GEMMs and guaranteeing <= 4 output groups for fused conv_tp!).
+void simplify_linear_in(EquivLinear& lin, const std::string& label) {
+  const int G_old = lin.in.num_groups();
+  if (G_old <= 1) return;
+  IrrepsSpec new_in;
+  std::vector<int> map_g(G_old, 0);
+  std::vector<int> map_off(G_old, 0);
+  for (int g = 0; g < G_old; ++g) {
+    const auto& src = lin.in.groups[g];
+    if (!new_in.groups.empty() && new_in.groups.back().l == src.l &&
+        new_in.groups.back().p == src.p) {
+      map_g[g] = static_cast<int>(new_in.groups.size()) - 1;
+      map_off[g] = new_in.groups.back().mul;
+      new_in.groups.back().mul += src.mul;
+    } else {
+      map_g[g] = static_cast<int>(new_in.groups.size());
+      map_off[g] = 0;
+      new_in.groups.push_back(src);
+    }
+  }
+  if (new_in.num_groups() == G_old) return;
+
+  const int G_new = new_in.num_groups();
+  const int G_out = lin.out.num_groups();
+  std::vector<LinearInstr> new_instrs;
+  for (int og = 0; og < G_out; ++og) {
+    for (int ng = 0; ng < G_new; ++ng) {
+      std::vector<const LinearInstr*> matches;
+      for (const auto& ins : lin.instrs) {
+        if (ins.i_out == og && map_g[ins.i_in] == ng) matches.push_back(&ins);
+      }
+      if (matches.empty()) continue;
+      const int mul_out = lin.out.groups[og].mul;
+      const int mul_in = new_in.groups[ng].mul;
+      std::vector<double> w_merged(std::size_t(mul_out) * mul_in, 0.0);
+      for (const auto* ins : matches) {
+        auto h_w = Kokkos::create_mirror_view_and_copy(HostSpace(), ins->weight);
+        const int off = map_off[ins->i_in];
+        for (int o = 0; o < mul_out; ++o) {
+          for (int i = 0; i < ins->mul_in; ++i) {
+            w_merged[std::size_t(o) * mul_in + off + i] += static_cast<double>(h_w(o, i));
+          }
+        }
+      }
+      LinearInstr merged;
+      merged.i_in = ng;
+      merged.i_out = og;
+      merged.l = new_in.groups[ng].l;
+      merged.mul_in = mul_in;
+      merged.mul_out = mul_out;
+      merged.weight = upload_net2(label + ".mw_" + std::to_string(og) + "_" + std::to_string(ng),
+                                  w_merged, mul_out, mul_in);
+      new_instrs.push_back(std::move(merged));
+    }
+  }
+  lin.in = std::move(new_in);
+  lin.instrs = std::move(new_instrs);
+}
+
+// Align conv_tp output groups to linear_1.in when linear_1 simplified adjacent identical irreps
+// (e.g. [128x0e, 128x0e, 128x1o, 128x1o, 128x1o, ...] -> [256x0e, 384x1o, ...]),
+// and upload compact device per-instruction arrays for fused multi-instruction kernels.
+void align_conv_tp_output(ConvTP& tp, const IrrepsSpec& target, const std::string& label) {
+  const int G_tp = tp.out.num_groups();
+  const int G_tgt = target.num_groups();
+  std::vector<int> map_g(G_tp, 0);
+  std::vector<int> map_off(G_tp, 0);
+  int tg = 0;
+  int cur_off = 0;
+  for (int g = 0; g < G_tp; ++g) {
+    const auto& src_g = tp.out.groups[g];
+    if (tg >= G_tgt) throw std::runtime_error("align_conv_tp_output: target irreps too short");
+    const auto& dst_g = target.groups[tg];
+    if (src_g.l != dst_g.l || src_g.p != dst_g.p || cur_off + src_g.mul > dst_g.mul)
+      throw std::runtime_error("align_conv_tp_output: incompatible conv_tp.out vs linear_1.in");
+    map_g[g] = tg;
+    map_off[g] = cur_off;
+    cur_off += src_g.mul;
+    if (cur_off == dst_g.mul) {
+      ++tg;
+      cur_off = 0;
+    }
+  }
+  if (tg != G_tgt || cur_off != 0)
+    throw std::runtime_error("align_conv_tp_output: target irreps total dim mismatch");
+  for (auto& ins : tp.instrs) {
+    ins.out_col_offset = map_off[ins.i_out];
+    ins.i_out = map_g[ins.i_out];
+  }
+  tp.out = target;
+
+  // Populate device per-instruction metadata
+  const int n_ins = static_cast<int>(tp.instrs.size());
+  tp.uniform_mul = (n_ins > 0);
+  tp.common_mul = (n_ins > 0) ? tp.instrs[0].mul : 0;
+  std::vector<int> v_in1(n_ins), v_l1(n_ins), v_l2(n_ins), v_iout(n_ins), v_l3(n_ins);
+  std::vector<int> v_col(n_ins), v_woff(n_ins), v_cgb(n_ins), v_cge(n_ins);
+  for (int i = 0; i < n_ins; ++i) {
+    const auto& ins = tp.instrs[i];
+    if (ins.mul != tp.common_mul) tp.uniform_mul = false;
+    v_in1[i] = ins.i_in1;
+    v_l1[i] = ins.l1;
+    v_l2[i] = ins.l2;
+    v_iout[i] = ins.i_out;
+    v_l3[i] = ins.l3;
+    v_col[i] = ins.out_col_offset;
+    v_woff[i] = ins.w_offset;
+    v_cgb[i] = ins.cg_begin;
+    v_cge[i] = ins.cg_end;
+  }
+  tp.d_i_in1 = upload_int1(label + ".in1", v_in1);
+  tp.d_l1 = upload_int1(label + ".l1", v_l1);
+  tp.d_l2 = upload_int1(label + ".l2", v_l2);
+  tp.d_i_out = upload_int1(label + ".iout", v_iout);
+  tp.d_l3 = upload_int1(label + ".l3", v_l3);
+  tp.d_out_col_off = upload_int1(label + ".col", v_col);
+  tp.d_w_off = upload_int1(label + ".wo", v_woff);
+  tp.d_cg_begin = upload_int1(label + ".cgb", v_cgb);
+  tp.d_cg_end = upload_int1(label + ".cge", v_cge);
+
+  // Detect canonical 10-path L=1 MACE conv_tp (l1 in {0,1}, l2 in {0..3}, l3 in {0..3})
+  static constexpr int kL1Pairs[10][3] = {
+      {0, 0, 0}, {1, 1, 0}, {0, 1, 1}, {1, 0, 1}, {1, 2, 1},
+      {0, 2, 2}, {1, 1, 2}, {1, 3, 2}, {0, 3, 3}, {1, 2, 3},
+  };
+  // Reference first nonzero triplet (m1=0, m2, m3) value in wigner_3j(l1,l2,l3)*sqrt(2*l3+1)
+  static constexpr double kL1Ref0[10] = {
+      1.0,
+      0.57735026918962573,   // (1,1->0): (0,0,0) = 1/sqrt(3)
+      1.0,                   // (0,1->1): (0,0,0) = 1
+      1.0,                   // (1,0->1): (0,0,0) = 1
+      0.54772255750516611,   // (1,2->1): (0,0,2) = sqrt(3/10)
+      1.0,                   // (0,2->2): (0,0,0) = 1
+      -0.40824829046386302,  // (1,1->2): (0,0,2) = -sqrt(1/6)
+      0.59761430466719678,   // (1,3->2): (0,0,4) = sqrt(5/14)
+      1.0,                   // (0,3->3): (0,0,0) = 1
+      -0.18257418583505536,  // (1,2->3): (0,0,4) = -sqrt(1/30)
+  };
+  if (n_ins == 10 && tp.uniform_mul && tp.in1.num_groups() == 2 && tp.out.num_groups() == 4) {
+    bool match = true;
+    auto h_cg = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_val);
+    for (int i = 0; i < 10; ++i) {
+      const auto& ins = tp.instrs[i];
+      if (ins.l1 != kL1Pairs[i][0] || ins.l2 != kL1Pairs[i][1] || ins.l3 != kL1Pairs[i][2] ||
+          ins.i_in1 != ins.l1 || ins.i_out != ins.l3 || ins.cg_end <= ins.cg_begin) {
+        match = false;
+        break;
+      }
+      tp.l1_pw_scale[i] = static_cast<double>(h_cg(ins.cg_begin)) / kL1Ref0[i];
+    }
+    tp.is_canonical_l1 = match;
+  }
+
+  // Detect canonical 17-path L=2 MACE conv_tp (OFF23-large, Polar-1-L, etc.)
+  static constexpr int kL2Pairs[17][3] = {
+      {0, 0, 0}, {1, 1, 0}, {2, 2, 0},
+      {0, 1, 1}, {1, 0, 1}, {1, 2, 1}, {2, 1, 1}, {2, 3, 1},
+      {0, 2, 2}, {1, 1, 2}, {1, 3, 2}, {2, 0, 2}, {2, 2, 2},
+      {0, 3, 3}, {1, 2, 3}, {2, 1, 3}, {2, 3, 3},
+  };
+  static constexpr double kL2Ref0[17] = {
+      1.0,
+      0.57735026918962573,
+      0.44721359549995793,
+      1.0,
+      1.0,
+      0.54772255750516611,
+      0.54772255750516611,
+      0.46291004988627572,
+      1.0,
+      -0.40824829046386302,
+      0.59761430466719678,
+      1.0,
+      -0.53452248382484879,
+      1.0,
+      -0.18257418583505536,
+      -0.18257418583505536,
+      -0.28867513459481287,
+  };
+  if (n_ins == 17 && tp.uniform_mul && tp.in1.num_groups() == 3 && tp.out.num_groups() == 4) {
+    bool match = true;
+    auto h_cg = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_val);
+    for (int i = 0; i < 17; ++i) {
+      const auto& ins = tp.instrs[i];
+      if (ins.l1 != kL2Pairs[i][0] || ins.l2 != kL2Pairs[i][1] || ins.l3 != kL2Pairs[i][2] ||
+          ins.i_in1 != ins.l1 || ins.i_out != ins.l3 || ins.cg_end <= ins.cg_begin) {
+        match = false;
+        break;
+      }
+      tp.l2_pw_scale[i] = static_cast<double>(h_cg(ins.cg_begin)) / kL2Ref0[i];
+    }
+    tp.is_canonical_l2 = match;
+  }
+}
+
+// Build exact 1D clamped cubic Hermite spline of R(r) = plain_tp_weights(radial_basis(x(r)))
+// (or tanh(density_fn(r)^2) when is_density_tanh_sq == true) on [0, r_max] for each symmetric (Zu, Zv) pair.
+RadialSpline build_pair_radial_spline_impl(const Model& m, const RadialMLP& mlp,
+                                           const std::vector<std::pair<int, int>>& z_pairs,
+                                           bool is_density_tanh_sq, const std::string& label) {
+  RadialSpline sp;
+  const char* env_spl = std::getenv("MACE_POLAR_RADIAL_SPLINE");
+  if (env_spl && env_spl[0] == '0') return sp;
+  if (z_pairs.empty()) return sp;
+
+#if defined(MACE_POLAR_FP64)
+  int K = 2048;
+#else
+  int K = 256;
+#endif
+  if (const char* env_k = std::getenv("MACE_POLAR_SPLINE_K")) {
+    const int kv = std::atoi(env_k);
+    if (kv >= 32 && kv <= 8192) K = kv;
+  }
+
+  const int n_pairs = static_cast<int>(z_pairs.size());
+  const int W = mlp.out_dim;
+  const int nb = m.num_bessel;
+  const double r_max = m.r_max;
+  const double h = r_max / static_cast<double>(K);
+
+  auto h_bw = Kokkos::create_mirror_view_and_copy(HostSpace(), m.bessel_weights);
+  struct HostLayer {
+    MLPLayer::Type type;
+    int in_dim = 0, out_dim = 0;
+    bool has_bias = false;
+    double act_cst = 1.0, eps = 1e-5;
+    std::vector<double> w, b, gamma;
+  };
+  std::vector<HostLayer> hlayers;
+  hlayers.reserve(mlp.layers.size());
+  for (const auto& l : mlp.layers) {
+    HostLayer hl;
+    hl.type = l.type;
+    hl.in_dim = l.in_dim;
+    hl.out_dim = l.out_dim;
+    hl.has_bias = l.has_bias;
+    hl.act_cst = l.act_cst;
+    hl.eps = l.eps;
+    if (l.type == MLPLayer::Type::Linear) {
+      auto hw = Kokkos::create_mirror_view_and_copy(HostSpace(), l.weight);
+      hl.w.resize(std::size_t(l.out_dim) * l.in_dim);
+      for (int o = 0; o < l.out_dim; ++o)
+        for (int i = 0; i < l.in_dim; ++i)
+          hl.w[std::size_t(o) * l.in_dim + i] = static_cast<double>(hw(o, i));
+      if (l.has_bias) {
+        auto hb = Kokkos::create_mirror_view_and_copy(HostSpace(), l.bias);
+        hl.b.resize(l.out_dim);
+        for (int o = 0; o < l.out_dim; ++o) hl.b[o] = static_cast<double>(hb(o));
+      }
+    } else if (l.type == MLPLayer::Type::LayerNorm) {
+      auto hg = Kokkos::create_mirror_view_and_copy(HostSpace(), l.gamma);
+      auto hb = Kokkos::create_mirror_view_and_copy(HostSpace(), l.bias);
+      hl.gamma.resize(l.out_dim);
+      hl.b.resize(l.out_dim);
+      for (int o = 0; o < l.out_dim; ++o) {
+        hl.gamma[o] = static_cast<double>(hg(o));
+        hl.b[o] = static_cast<double>(hb(o));
+      }
+    }
+    hlayers.push_back(std::move(hl));
+  }
+
+  auto eval_knot = [&](double r, int Zu, int Zv, std::vector<double>& y_out,
+                       std::vector<double>& dy_out) {
+    double env = 0.0, denv = 0.0;
+    if (r < r_max) {
+      const double u = r / r_max;
+      const double p1 = static_cast<double>(m.cutoff_p);
+      const double upm1 = (u == 0.0) ? ((m.cutoff_p == 1) ? 1.0 : 0.0) : std::pow(u, m.cutoff_p - 1);
+      const double up = upm1 * u;
+      env = 1.0 - 0.5 * (p1 + 1.0) * (p1 + 2.0) * up +
+            p1 * (p1 + 2.0) * up * u -
+            0.5 * p1 * (p1 + 1.0) * up * u * u;
+      const double omu = 1.0 - u;
+      denv = -0.5 * p1 * (p1 + 1.0) * (p1 + 2.0) * upm1 * omu * omu / r_max;
+    }
+
+    double xv = r, dx_dr = 1.0;
+    if (m.distance_transform == Model::DistanceTransform::Agnesi) {
+      const double r0 = 0.5 * (m.dt_covalent_radii_h[Zu] + m.dt_covalent_radii_h[Zv]);
+      const double t = std::max(r / r0, 1e-6);
+      const double tq = std::pow(t, m.dt_q);
+      const double tqp = std::pow(t, m.dt_q - m.dt_p);
+      const double denom = 1.0 + tqp;
+      const double f = m.dt_a * tq / denom;
+      xv = 1.0 / (1.0 + f);
+      const double df_dt = m.dt_a * (tq / t) * (m.dt_q + m.dt_p * tqp) / (denom * denom);
+      dx_dr = -(xv * xv) * df_dt / r0;
+    } else if (m.distance_transform == Model::DistanceTransform::Soft) {
+      const double r0 = m.dt_covalent_radii_h[Zu] + m.dt_covalent_radii_h[Zv];
+      const double p0 = 0.75 * r0;
+      const double p1 = (4.0 / 3.0) * r0;
+      const double mid = 0.5 * (p0 + p1);
+      const double al = m.dt_alpha / (p1 - p0);
+      const double th = std::tanh(al * (r - mid));
+      const double s = 0.5 * (1.0 + th);
+      const double ds_dr = 0.5 * al * (1.0 - th * th);
+      xv = p0 + (r - p0) * s;
+      dx_dr = s + (r - p0) * ds_dr;
+    }
+
+    std::vector<double> x(nb), dx(nb);
+    if (m.radial_type == Model::RadialType::Bessel) {
+      for (int k = 0; k < nb; ++k) {
+        const double w = h_bw(k);
+        double bv, dbv;
+        if (xv < 1e-8) {
+          bv = m.bessel_prefactor * (w - (w * w * w * xv * xv) / 6.0);
+          dbv = m.bessel_prefactor * (-w * w * w * xv / 3.0) * dx_dr;
+        } else {
+          const double s = std::sin(w * xv);
+          const double c = std::cos(w * xv);
+          bv = m.bessel_prefactor * s / xv;
+          dbv = m.bessel_prefactor * (w * c * xv - s) / (xv * xv) * dx_dr;
+        }
+        if (m.apply_cutoff) {
+          x[k] = bv * env;
+          dx[k] = dbv * env + bv * denv;
+        } else {
+          x[k] = bv;
+          dx[k] = dbv;
+        }
+      }
+    } else if (m.radial_type == Model::RadialType::Gaussian) {
+      for (int k = 0; k < nb; ++k) {
+        const double d = xv - h_bw(k);
+        const double bv = std::exp(m.gaussian_coeff * d * d);
+        const double dbv = bv * (2.0 * m.gaussian_coeff * d) * dx_dr;
+        if (m.apply_cutoff) {
+          x[k] = bv * env;
+          dx[k] = dbv * env + bv * denv;
+        } else {
+          x[k] = bv;
+          dx[k] = dbv;
+        }
+      }
+    } else {
+      double t2 = 1.0, dt2 = 0.0;
+      double t1 = xv, dt1 = 1.0;
+      for (int k = 0; k < nb; ++k) {
+        double bv, db_dx;
+        if (k == 0) {
+          bv = t1; db_dx = dt1;
+        } else {
+          bv = 2.0 * xv * t1 - t2;
+          db_dx = 2.0 * t1 + 2.0 * xv * dt1 - dt2;
+          t2 = t1; dt2 = dt1; t1 = bv; dt1 = db_dx;
+        }
+        const double dbv = db_dx * dx_dr;
+        if (m.apply_cutoff) {
+          x[k] = bv * env;
+          dx[k] = dbv * env + bv * denv;
+        } else {
+          x[k] = bv;
+          dx[k] = dbv;
+        }
+      }
+    }
+
+    for (const auto& hl : hlayers) {
+      if (hl.type == MLPLayer::Type::Linear) {
+        std::vector<double> nx(hl.out_dim, 0.0), ndx(hl.out_dim, 0.0);
+        for (int o = 0; o < hl.out_dim; ++o) {
+          const double* row = hl.w.data() + std::size_t(o) * hl.in_dim;
+          double sv = hl.has_bias ? hl.b[o] : 0.0;
+          double sd = 0.0;
+          for (int i = 0; i < hl.in_dim; ++i) {
+            sv += row[i] * x[i];
+            sd += row[i] * dx[i];
+          }
+          nx[o] = sv;
+          ndx[o] = sd;
+        }
+        x.swap(nx);
+        dx.swap(ndx);
+      } else if (hl.type == MLPLayer::Type::SiLU) {
+        for (std::size_t i = 0; i < x.size(); ++i) {
+          const double v = x[i];
+          const double sig = 1.0 / (1.0 + std::exp(-v));
+          const double dsilu = sig * (1.0 + v * (1.0 - sig));
+          x[i] = hl.act_cst * v * sig;
+          dx[i] = hl.act_cst * dsilu * dx[i];
+        }
+      } else if (hl.type == MLPLayer::Type::LayerNorm) {
+        const int D = hl.out_dim;
+        double mean = 0.0, dmean = 0.0;
+        for (int i = 0; i < D; ++i) { mean += x[i]; dmean += dx[i]; }
+        mean /= D; dmean /= D;
+        double var = 0.0, dvar = 0.0;
+        for (int i = 0; i < D; ++i) {
+          const double c = x[i] - mean;
+          const double dc = dx[i] - dmean;
+          var += c * c;
+          dvar += 2.0 * c * dc;
+        }
+        var /= D; dvar /= D;
+        const double invs = 1.0 / std::sqrt(var + hl.eps);
+        const double dinvs = -0.5 * dvar * invs * invs * invs;
+        for (int i = 0; i < D; ++i) {
+          const double c = x[i] - mean;
+          const double dc = dx[i] - dmean;
+          const double xhat = c * invs;
+          const double dxhat = dc * invs + c * dinvs;
+          x[i] = xhat * hl.gamma[i] + hl.b[i];
+          dx[i] = dxhat * hl.gamma[i];
+        }
+      }
+    }
+
+    y_out.resize(W);
+    dy_out.resize(W);
+    for (int w = 0; w < W; ++w) {
+      double yv = x[w];
+      double dyv = dx[w];
+      if (is_density_tanh_sq) {
+        const double th = std::tanh(yv * yv);
+        const double dth = (1.0 - th * th) * 2.0 * yv * dyv;
+        yv = th;
+        dyv = dth;
+      }
+      if (!m.apply_cutoff) {
+        y_out[w] = yv * env;
+        dy_out[w] = dyv * env + yv * denv;
+      } else {
+        y_out[w] = yv;
+        dy_out[w] = dyv;
+      }
+    }
+  };
+
+  std::vector<double> coeff_h(std::size_t(4) * n_pairs * K * W);
+  std::vector<std::vector<double>> vals(K + 1), derivs(K + 1);
+  for (int p = 0; p < n_pairs; ++p) {
+    const int Zu = z_pairs[p].first;
+    const int Zv = z_pairs[p].second;
+    for (int k = 0; k <= K; ++k) {
+      const double rk = (k == K) ? r_max : (k * h);
+      eval_knot(rk, Zu, Zv, vals[k], derivs[k]);
+    }
+    for (int k = 0; k < K; ++k) {
+      const auto& y0 = vals[k];
+      const auto& y1 = vals[k + 1];
+      const auto& d0 = derivs[k];
+      const auto& d1 = derivs[k + 1];
+      const std::size_t row_base = std::size_t(p * K + k) * W;
+      for (int w = 0; w < W; ++w) {
+        const double m0 = h * d0[w];
+        const double m1 = h * d1[w];
+        const double dy = y1[w] - y0[w];
+        double* dst = coeff_h.data() + (row_base + w) * 4;
+        dst[0] = y0[w];
+        dst[1] = m0;
+        dst[2] = 3.0 * dy - 2.0 * m0 - m1;
+        dst[3] = -2.0 * dy + m0 + m1;
+      }
+    }
+  }
+
+  sp.enabled = true;
+  sp.n_pairs = n_pairs;
+  sp.K = K;
+  sp.W = W;
+  sp.r_max = r_max;
+  sp.inv_h = static_cast<double>(K) / r_max;
+  sp.coeff = upload_net2(label + ".spline", coeff_h, n_pairs * K * W, 4);
+  return sp;
+}
+
 ProductBasisBlock parse_product(const json& j, const SafeTensors& st, const std::string& label) {
   ProductBasisBlock pb;
   pb.use_agnostic_product = j.at("use_agnostic_product").get<bool>();
   pb.use_sc = j.at("use_sc").get<bool>();
   pb.irreps_in = parse_irreps(j.at("irreps_in"));
   pb.irreps_out = parse_irreps(j.at("irreps_out"));
-  if (!pb.use_agnostic_product)
-    throw std::runtime_error("Non-agnostic SymmetricContraction not yet implemented");
 
   for (const auto& cj : j.at("contractions")) {
     SymContractionOut sc;
@@ -258,15 +769,17 @@ ProductBasisBlock parse_product(const json& j, const SafeTensors& st, const std:
     const int C = sc.num_features;
 
     for (const auto& oj : cj.at("orders")) {
-      SymOrderAgnostic ord;
+      SymOrder ord;
       ord.nu = oj.at("nu").get<int>();
       const int K = oj.at("num_params").get<int>();
-      const auto& wt = st.at(oj.at("weight").get<std::string>());  // [1, K, C]
+      const auto& wt = st.at(oj.at("weight").get<std::string>());  // [E, K, C]
+      const int E = oj.value("num_elements", static_cast<int>(wt.dim(0)));
+      ord.num_elements = E;
       const auto& terms = oj.at("terms");
       ord.n_terms = static_cast<int>(terms.size());
 
       std::vector<int> vm(ord.n_terms), vi0(ord.n_terms), vi1(ord.n_terms, 0), vi2(ord.n_terms, 0);
-      std::vector<double> weff(std::size_t(ord.n_terms) * C, 0.0);
+      std::vector<double> weff(std::size_t(E) * ord.n_terms * C, 0.0);
 
       for (int t = 0; t < ord.n_terms; ++t) {
         const auto& tj = terms[t];
@@ -277,14 +790,22 @@ ProductBasisBlock parse_product(const json& j, const SafeTensors& st, const std:
         if (ord.nu >= 3) vi2[t] = idxs.at(2).get<int>();
         const auto& ks = tj.at("k");
         const auto& us = tj.at("u");
-        for (std::size_t j_k = 0; j_k < ks.size(); ++j_k) {
-          const int k = ks[j_k].get<int>();
-          const double u = us[j_k].get<double>();
-          const double* wrow = wt.data.data() + std::size_t(k) * C;
-          double* dst = weff.data() + std::size_t(t) * C;
-          for (int c = 0; c < C; ++c) dst[c] += u * wrow[c];
+        for (int s = 0; s < E; ++s) {
+          double* dst = weff.data() + (std::size_t(s) * ord.n_terms + t) * C;
+          const double* w_species = wt.data.data() + std::size_t(s) * K * C;
+          for (std::size_t j_k = 0; j_k < ks.size(); ++j_k) {
+            const int k = ks[j_k].get<int>();
+            const double u = us[j_k].get<double>();
+            const double* wrow = w_species + std::size_t(k) * C;
+            for (int c = 0; c < C; ++c) dst[c] += u * wrow[c];
+          }
         }
-        (void)K;
+      }
+
+      std::vector<int> vpk(ord.n_terms);
+      for (int t = 0; t < ord.n_terms; ++t) {
+        vpk[t] = (vm[t] & 0xFF) | ((vi0[t] & 0xFF) << 8) | ((vi1[t] & 0xFF) << 16) |
+                 ((vi2[t] & 0xFF) << 24);
       }
 
       const std::string pfx = label + ".l" + std::to_string(sc.l_out) + ".nu" + std::to_string(ord.nu);
@@ -292,7 +813,8 @@ ProductBasisBlock parse_product(const json& j, const SafeTensors& st, const std:
       ord.i0 = upload_int1(pfx + ".i0", vi0);
       ord.i1 = upload_int1(pfx + ".i1", vi1);
       ord.i2 = upload_int1(pfx + ".i2", vi2);
-      ord.w_eff = upload_net2(pfx + ".w", weff, ord.n_terms, C);
+      ord.packed = upload_int1(pfx + ".pk", vpk);
+      ord.w_eff = upload_net2(pfx + ".w", weff, E * ord.n_terms, C);
       sc.orders.push_back(std::move(ord));
     }
     pb.contractions.push_back(std::move(sc));
@@ -362,8 +884,10 @@ Model load_model(const std::string& json_path, const std::string& safetensors_pa
   SafeTensors st(safetensors_path);
 
   Model m;
+  m.has_polar = j.value("has_polar", j.contains("polar"));
   m.r_max = j.at("r_max").get<double>();
   m.atomic_numbers = j.at("atomic_numbers").get<std::vector<int>>();
+  m.atomic_numbers_dev = upload_int1("mp:z", m.atomic_numbers);
   m.num_elements = static_cast<int>(m.atomic_numbers.size());
   int max_z = 0;
   for (int z : m.atomic_numbers) max_z = std::max(max_z, z);
@@ -372,8 +896,18 @@ Model load_model(const std::string& json_path, const std::string& safetensors_pa
 
   m.num_interactions = j.at("num_interactions").get<int>();
   m.sh_lmax = j.at("sh_lmax").get<int>();
-  m.scale = j.at("scale").get<double>();
-  m.shift = j.at("shift").get<double>();
+  m.scale = j.value("scale", 1.0);
+  m.shift = j.value("shift", 0.0);
+  if (j.contains("scale_per_species")) {
+    m.scale_per_species = upload_real1("mp:scale_sp", st.at(j.at("scale_per_species").get<std::string>()).data);
+  } else {
+    m.scale_per_species = upload_real1("mp:scale_sp", std::vector<double>(m.num_elements, m.scale));
+  }
+  if (j.contains("shift_per_species")) {
+    m.shift_per_species = upload_real1("mp:shift_sp", st.at(j.at("shift_per_species").get<std::string>()).data);
+  } else {
+    m.shift_per_species = upload_real1("mp:shift_sp", std::vector<double>(m.num_elements, m.shift));
+  }
 
   const auto& e0t = st.at("atomic_energies");
   m.atomic_energies_h = e0t.data;
@@ -381,10 +915,50 @@ Model load_model(const std::string& json_path, const std::string& safetensors_pa
 
   const auto& rj = j.at("radial");
   m.num_bessel = rj.at("num_bessel").get<int>();
-  m.bessel_prefactor = rj.at("bessel_prefactor").get<double>();
   m.cutoff_p = rj.at("cutoff_p").get<int>();
   m.apply_cutoff = rj.at("apply_cutoff").get<bool>();
+  const std::string rtype = rj.value("radial_type", "bessel");
+  if (rtype == "bessel") {
+    m.radial_type = Model::RadialType::Bessel;
+    m.bessel_prefactor = rj.at("bessel_prefactor").get<double>();
+  } else if (rtype == "gaussian") {
+    m.radial_type = Model::RadialType::Gaussian;
+    m.gaussian_coeff = rj.at("gaussian_coeff").get<double>();
+  } else if (rtype == "chebyshev") {
+    m.radial_type = Model::RadialType::Chebyshev;
+  } else {
+    throw std::runtime_error("Unknown radial_type: " + rtype);
+  }
   m.bessel_weights = upload_real1("mp:bessel_w", st.at(rj.at("bessel_weights").get<std::string>()).data);
+
+  const std::string dt_str = rj.value("distance_transform", "none");
+  if (dt_str == "none") {
+    m.distance_transform = Model::DistanceTransform::None;
+  } else if (dt_str == "agnesi") {
+    m.distance_transform = Model::DistanceTransform::Agnesi;
+    m.dt_a = rj.at("dt_a").get<double>();
+    m.dt_q = rj.at("dt_q").get<double>();
+    m.dt_p = rj.at("dt_p").get<double>();
+    m.dt_covalent_radii_h = st.at(rj.at("covalent_radii").get<std::string>()).data;
+    m.dt_covalent_radii = upload_real1("mp:dt_cov", m.dt_covalent_radii_h);
+  } else if (dt_str == "soft") {
+    m.distance_transform = Model::DistanceTransform::Soft;
+    m.dt_alpha = rj.at("dt_alpha").get<double>();
+    m.dt_covalent_radii_h = st.at(rj.at("covalent_radii").get<std::string>()).data;
+    m.dt_covalent_radii = upload_real1("mp:dt_cov", m.dt_covalent_radii_h);
+  } else {
+    throw std::runtime_error("Unknown distance_transform: " + dt_str);
+  }
+
+  if (j.contains("zbl") && j.at("zbl").value("enabled", false)) {
+    const auto& zj = j.at("zbl");
+    m.zbl.enabled = true;
+    m.zbl.p = zj.at("p").get<int>();
+    for (int k = 0; k < 4; ++k) m.zbl.c[k] = zj.at("c").at(k).get<double>();
+    m.zbl.a_exp = zj.at("a_exp").get<double>();
+    m.zbl.a_prefactor = zj.at("a_prefactor").get<double>();
+    m.zbl.covalent_radii = upload_real1("mp:zbl_cov", st.at(zj.at("covalent_radii").get<std::string>()).data);
+  }
 
   // Node embedding lookup table
   auto ne_tbl = extract_species_table_host(j.at("node_embedding"), st, m.num_elements, m.node_emb_dim);
@@ -396,38 +970,95 @@ Model load_model(const std::string& json_path, const std::string& safetensors_pa
     const auto& ij = lj.at("interaction");
     const std::string lp = "L" + std::to_string(i);
     InteractionLayer layer;
+    const std::string kind_str = ij.value("kind", "agnostic_residual_nonlinear");
+    if (kind_str == "agnostic_residual_nonlinear") {
+      layer.kind = InteractionLayer::Kind::AgnosticResidualNonLinear;
+      layer.has_factored_edge_mlp = true;
+      layer.has_density = true;
+      layer.has_gate = true;
+    } else if (kind_str == "agnostic") {
+      layer.kind = InteractionLayer::Kind::Agnostic;
+      layer.has_factored_edge_mlp = false;
+      layer.has_density = false;
+      layer.has_gate = false;
+    } else if (kind_str == "agnostic_residual") {
+      layer.kind = InteractionLayer::Kind::AgnosticResidual;
+      layer.has_factored_edge_mlp = false;
+      layer.has_density = false;
+      layer.has_gate = false;
+    } else if (kind_str == "agnostic_density") {
+      layer.kind = InteractionLayer::Kind::AgnosticDensity;
+      layer.has_factored_edge_mlp = false;
+      layer.has_density = true;
+      layer.has_gate = false;
+    } else if (kind_str == "agnostic_density_residual") {
+      layer.kind = InteractionLayer::Kind::AgnosticDensityResidual;
+      layer.has_factored_edge_mlp = false;
+      layer.has_density = true;
+      layer.has_gate = false;
+    } else {
+      throw std::runtime_error("Unknown interaction kind: " + kind_str);
+    }
+
     layer.avg_num_neighbors = ij.at("avg_num_neighbors").get<double>();
-    layer.alpha = ij.at("alpha").get<double>();
-    layer.beta = ij.at("beta").get<double>();
-
-    int emb_dim_s = 0, emb_dim_t = 0;
-    auto src_emb = extract_species_table_host(ij.at("source_embedding"), st, m.num_elements, emb_dim_s);
-    auto dst_emb = extract_species_table_host(ij.at("target_embedding"), st, m.num_elements, emb_dim_t);
-    if (emb_dim_s != emb_dim_t) throw std::runtime_error("source/target embedding dim mismatch");
-
     layer.linear_up = parse_linear(ij.at("linear_up"), st, lp + ".lin_up");
-    layer.skip_tp = parse_linear(ij.at("skip_tp"), st, lp + ".skip_tp");
-    layer.linear_res = parse_linear(ij.at("linear_res"), st, lp + ".lin_res");
     layer.conv_tp = parse_conv_tp(ij.at("conv_tp"), lp + ".conv_tp");
-    layer.conv_tp_weights = parse_factored_edge_mlp(
-        ij.at("conv_tp_weights"), st, src_emb, dst_emb, m.num_elements, emb_dim_s, m.num_bessel,
-        lp + ".tp_w");
-    layer.density_fn = parse_factored_edge_mlp(
-        ij.at("density_fn"), st, src_emb, dst_emb, m.num_elements, emb_dim_s, m.num_bessel,
-        lp + ".dens");
     layer.linear_1 = parse_linear(ij.at("linear_1"), st, lp + ".lin1");
-    layer.gate = parse_gate(ij.at("gate"));
-    layer.linear_2 = parse_linear(ij.at("linear_2"), st, lp + ".lin2");
+    simplify_linear_in(layer.linear_1, lp + ".lin1");
+    align_conv_tp_output(layer.conv_tp, layer.linear_1.in, lp + ".conv_tp");
+
+    const std::string skip_type = ij.value("skip_tp_type", "linear");
+    if (skip_type == "species_linear") {
+      layer.has_species_skip_tp = true;
+      layer.species_skip_tp = parse_species_linear(ij.at("skip_tp"), st, lp + ".skip_tp");
+    } else {
+      layer.has_species_skip_tp = false;
+      layer.skip_tp = parse_linear(ij.at("skip_tp"), st, lp + ".skip_tp");
+    }
+
+    if (layer.has_factored_edge_mlp) {
+      layer.alpha = ij.at("alpha").get<double>();
+      layer.beta = ij.at("beta").get<double>();
+      int emb_dim_s = 0, emb_dim_t = 0;
+      auto src_emb = extract_species_table_host(ij.at("source_embedding"), st, m.num_elements, emb_dim_s);
+      auto dst_emb = extract_species_table_host(ij.at("target_embedding"), st, m.num_elements, emb_dim_t);
+      if (emb_dim_s != emb_dim_t) throw std::runtime_error("source/target embedding dim mismatch");
+
+      layer.linear_res = parse_linear(ij.at("linear_res"), st, lp + ".lin_res");
+      layer.conv_tp_weights = parse_factored_edge_mlp(
+          ij.at("conv_tp_weights"), st, src_emb, dst_emb, m.num_elements, emb_dim_s, m.num_bessel,
+          lp + ".tp_w");
+      layer.density_fn = parse_factored_edge_mlp(
+          ij.at("density_fn"), st, src_emb, dst_emb, m.num_elements, emb_dim_s, m.num_bessel,
+          lp + ".dens");
+      layer.gate = parse_gate(ij.at("gate"));
+      layer.linear_2 = parse_linear(ij.at("linear_2"), st, lp + ".lin2");
+    } else {
+      layer.plain_tp_weights = parse_radial_mlp(ij.at("conv_tp_weights"), st, lp + ".tp_w");
+      if (m.distance_transform == Model::DistanceTransform::None) {
+        layer.tp_w_spline =
+            build_pair_radial_spline_impl(m, layer.plain_tp_weights, {{0, 0}}, false, lp + ".tp_w");
+      }
+      if (layer.has_density) {
+        layer.alpha = ij.value("alpha", 1.0);
+        layer.beta = ij.value("beta", 1.0);
+        layer.plain_density_fn = parse_radial_mlp(ij.at("density_fn"), st, lp + ".dens");
+      }
+    }
 
     layer.product = parse_product(lj.at("product"), st, lp + ".prod");
     layer.readout = parse_readout(lj.at("readout"), st, lp + ".ro");
-    layer.lr_zero_charges = lj.at("lr_source").at("zero_charges").get<bool>();
-    layer.lr_source = parse_linear(lj.at("lr_source").at("linear"), st, lp + ".lr_src");
+    if (lj.contains("lr_source")) {
+      layer.has_lr_source = true;
+      layer.lr_zero_charges = lj.at("lr_source").at("zero_charges").get<bool>();
+      layer.lr_source = parse_linear(lj.at("lr_source").at("linear"), st, lp + ".lr_src");
+    }
 
     m.layers.push_back(std::move(layer));
   }
 
-  // Polar parameters
+  // Polar parameters (only for PolarMACE checkpoints)
+  if (!m.has_polar) return m;
   const auto& pj = j.at("polar");
   auto& p = m.polar;
   p.kspace_cutoff_factor = pj.at("kspace_cutoff_factor").get<double>();
@@ -491,6 +1122,12 @@ Model load_model(const std::string& json_path, const std::string& safetensors_pa
   p.local_electron_energy.mlp = parse_radial_mlp(lej.at("mlp"), st, "polar.le.mlp");
 
   return m;
+}
+
+RadialSpline build_pair_radial_spline(const Model& m, const RadialMLP& mlp,
+                                      const std::vector<std::pair<int, int>>& z_pairs,
+                                      bool is_density_tanh_sq, const std::string& label) {
+  return build_pair_radial_spline_impl(m, mlp, z_pairs, is_density_tanh_sq, label);
 }
 
 }  // namespace mace_polar

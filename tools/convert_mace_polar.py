@@ -161,43 +161,184 @@ def export_linear(
 
 
 def export_radial_mlp(
-    module: Any, prefix: str, tensors: dict[str, np.ndarray], dtype: np.dtype
+    module: Any, prefix: str, tensors: dict[str, np.ndarray], dtype: np.dtype, verify: bool = True
 ) -> dict[str, Any]:
     layers_meta = []
-    for idx, layer in enumerate(module.net):
-        if isinstance(layer, torch.nn.Linear):
+    if hasattr(module, "net"):
+        # mace.modules.radial.RadialMLP (Linear -> LayerNorm -> SiLU)
+        for idx, layer in enumerate(module.net):
+            if isinstance(layer, torch.nn.Linear):
+                w_name = f"{prefix}.l{idx}.weight"
+                b_name = f"{prefix}.l{idx}.bias"
+                tensors[w_name] = layer.weight.detach().cpu().numpy().astype(dtype)
+                tensors[b_name] = layer.bias.detach().cpu().numpy().astype(dtype)
+                layers_meta.append(
+                    {
+                        "type": "linear",
+                        "in": int(layer.in_features),
+                        "out": int(layer.out_features),
+                        "weight": w_name,
+                        "bias": b_name,
+                        "has_bias": True,
+                    }
+                )
+            elif isinstance(layer, torch.nn.LayerNorm):
+                w_name = f"{prefix}.l{idx}.weight"
+                b_name = f"{prefix}.l{idx}.bias"
+                tensors[w_name] = layer.weight.detach().cpu().numpy().astype(dtype)
+                tensors[b_name] = layer.bias.detach().cpu().numpy().astype(dtype)
+                layers_meta.append(
+                    {
+                        "type": "layer_norm",
+                        "dim": int(layer.normalized_shape[0]),
+                        "eps": float(layer.eps),
+                        "weight": w_name,
+                        "bias": b_name,
+                    }
+                )
+            elif isinstance(layer, torch.nn.SiLU):
+                layers_meta.append({"type": "silu", "cst": 1.0})
+            else:
+                raise ValueError(f"Unsupported RadialMLP layer {type(layer)} in {prefix}")
+    else:
+        # e3nn.nn.FullyConnectedNet: weight [h_in, h_out], no bias, variance-scaled
+        in_dim0 = None
+        for idx, lay in enumerate(module):
+            w_raw = lay.weight.detach().cpu().to(torch.float64)  # [h_in, h_out]
+            h_in = int(lay.h_in)
+            h_out = int(lay.h_out)
+            if in_dim0 is None:
+                in_dim0 = h_in
+            var_in = float(lay.var_in)
+            var_out = float(lay.var_out)
             w_name = f"{prefix}.l{idx}.weight"
-            b_name = f"{prefix}.l{idx}.bias"
-            tensors[w_name] = layer.weight.detach().cpu().numpy().astype(dtype)
-            tensors[b_name] = layer.bias.detach().cpu().numpy().astype(dtype)
-            layers_meta.append(
-                {
-                    "type": "linear",
-                    "in": int(layer.in_features),
-                    "out": int(layer.out_features),
-                    "weight": w_name,
-                    "bias": b_name,
-                }
-            )
-        elif isinstance(layer, torch.nn.LayerNorm):
-            w_name = f"{prefix}.l{idx}.weight"
-            b_name = f"{prefix}.l{idx}.bias"
-            tensors[w_name] = layer.weight.detach().cpu().numpy().astype(dtype)
-            tensors[b_name] = layer.bias.detach().cpu().numpy().astype(dtype)
-            layers_meta.append(
-                {
-                    "type": "layer_norm",
-                    "dim": int(layer.normalized_shape[0]),
-                    "eps": float(layer.eps),
-                    "weight": w_name,
-                    "bias": b_name,
-                }
-            )
-        elif isinstance(layer, torch.nn.SiLU):
-            layers_meta.append({"type": "silu"})
-        else:
-            raise ValueError(f"Unsupported RadialMLP layer {type(layer)} in {prefix}")
+            if lay.act is not None:
+                w_eff = (w_raw / np.sqrt(h_in * var_in)).T  # [h_out, h_in]
+                act_cst = float(getattr(lay.act, "cst", 1.0)) * np.sqrt(var_out)
+                tensors[w_name] = w_eff.numpy().astype(dtype)
+                layers_meta.append(
+                    {
+                        "type": "linear",
+                        "in": h_in,
+                        "out": h_out,
+                        "weight": w_name,
+                        "has_bias": False,
+                    }
+                )
+                layers_meta.append({"type": "silu", "cst": act_cst})
+            else:
+                w_eff = (w_raw / np.sqrt(h_in * var_in / var_out)).T
+                tensors[w_name] = w_eff.numpy().astype(dtype)
+                layers_meta.append(
+                    {
+                        "type": "linear",
+                        "in": h_in,
+                        "out": h_out,
+                        "weight": w_name,
+                        "has_bias": False,
+                    }
+                )
+
+        if verify and in_dim0 is not None:
+            orig_dtype = next(iter(module.parameters())).dtype
+            x = torch.randn(4, in_dim0, dtype=orig_dtype)
+            with torch.no_grad():
+                y_ref = module(x).to(torch.float64)
+            y = x.to(torch.float64)
+            for lm in layers_meta:
+                if lm["type"] == "linear":
+                    W = torch.from_numpy(tensors[lm["weight"]].astype(np.float64))
+                    y = y @ W.T
+                    if lm.get("has_bias", False):
+                        b = torch.from_numpy(tensors[lm["bias"]].astype(np.float64))
+                        y = y + b
+                elif lm["type"] == "silu":
+                    y = torch.nn.functional.silu(y) * float(lm.get("cst", 1.0))
+            err = float((y_ref - y).abs().max().item())
+            tol = 1e-4 if orig_dtype == torch.float32 or dtype == np.float32 else 1e-12
+            if err > tol:
+                raise AssertionError(f"FullyConnectedNet verification failed for {prefix}: err={err}")
     return {"layers": layers_meta}
+
+
+def export_species_linear(
+    module: Any,
+    prefix: str,
+    tensors: dict[str, np.ndarray],
+    dtype: np.dtype,
+    verify: bool = True,
+) -> dict[str, Any]:
+    """Export FullyConnectedTensorProduct(irreps_in, num_elements x 0e -> irreps_out)
+    as a species-indexed equivariant linear: W[num_elements, mul_out, mul_in] per instruction.
+    """
+    irreps_in = o3.Irreps(module.irreps_in1)
+    irreps_attr = o3.Irreps(module.irreps_in2)
+    irreps_out = o3.Irreps(module.irreps_out)
+    assert len(irreps_attr) == 1 and irreps_attr[0].ir.l == 0
+    num_elements = int(irreps_attr[0].mul)
+
+    weight_flat = module.weight.detach().cpu().to(torch.float64)
+    instructions_meta = []
+    w_off = 0
+    for idx, ins in enumerate(module.instructions):
+        assert ins.connection_mode == "uvw"
+        m_in, ir_in = irreps_in[ins.i_in1]
+        m_attr, ir_attr = irreps_attr[ins.i_in2]
+        m_out, ir_out = irreps_out[ins.i_out]
+        assert ir_in == ir_out and ir_attr.l == 0 and m_attr == num_elements
+        n_w = m_in * num_elements * m_out
+        # e3nn FCTP weight layout: [m_in, m_attr, m_out] -> transpose to [num_elements, m_out, m_in]
+        # wigner_3j(l, 0, l) has diagonal 1/sqrt(2*l + 1), so fold path_weight / sqrt(2*l + 1).
+        w_blk = weight_flat[w_off : w_off + n_w].view(m_in, num_elements, m_out)
+        w_off += n_w
+        scale = float(ins.path_weight) / np.sqrt(float(ir_in.dim))
+        w_folded = (w_blk.permute(1, 2, 0).contiguous() * scale).numpy()
+        tname = f"{prefix}.sw_{idx}"
+        tensors[tname] = w_folded.astype(dtype)
+        instructions_meta.append(
+            {
+                "i_in": int(ins.i_in1),
+                "i_out": int(ins.i_out),
+                "l": int(ir_in.l),
+                "mul_in": int(m_in),
+                "mul_out": int(m_out),
+                "num_elements": num_elements,
+                "weight": tname,
+            }
+        )
+
+    if verify:
+        orig_dtype = next(iter(module.parameters()), module.weight).dtype
+        B = min(num_elements, 5)
+        x = torch.randn(B, irreps_in.dim, dtype=orig_dtype)
+        spec = torch.arange(B, dtype=torch.long)
+        attrs = torch.zeros(B, num_elements, dtype=orig_dtype)
+        attrs[torch.arange(B), spec] = 1.0
+        with torch.no_grad():
+            y_ref = module(x, attrs).to(torch.float64)
+        x64 = x.to(torch.float64)
+        y_chk = torch.zeros(B, irreps_out.dim, dtype=torch.float64)
+        in_slices = irreps_in.slices()
+        out_slices = irreps_out.slices()
+        for meta in instructions_meta:
+            m_in = meta["mul_in"]
+            m_out = meta["mul_out"]
+            d = 2 * meta["l"] + 1
+            W = torch.from_numpy(tensors[meta["weight"]].astype(np.float64))  # [E, m_out, m_in]
+            xin = x64[:, in_slices[meta["i_in"]]].view(B, m_in, d)
+            Ws = W[spec]  # [B, m_out, m_in]
+            y_chk[:, out_slices[meta["i_out"]]] += torch.einsum("boi,bim->bom", Ws, xin).reshape(B, -1)
+        err = float((y_ref - y_chk).abs().max().item())
+        tol = 1e-4 if orig_dtype == torch.float32 or dtype == np.float32 else 1e-12
+        if err > tol:
+            raise AssertionError(f"SpeciesLinear verification failed for {prefix}: err={err}")
+
+    return {
+        "irreps_in": irreps_to_list(irreps_in),
+        "irreps_out": irreps_to_list(irreps_out),
+        "num_elements": num_elements,
+        "instructions": instructions_meta,
+    }
 
 
 def export_gate(module: Any) -> dict[str, Any]:
@@ -419,20 +560,64 @@ def export_symmetric_contraction(
 
 
 def export_readout(
-    module: Any, prefix: str, tensors: dict[str, np.ndarray], dtype: np.dtype
+    module: Any,
+    prefix: str,
+    tensors: dict[str, np.ndarray],
+    dtype: np.dtype,
+    head_idx: int = 0,
+    num_heads: int = 1,
 ) -> dict[str, Any]:
+    def slice_head_linear(lin_meta: dict[str, Any]) -> dict[str, Any]:
+        if num_heads <= 1:
+            return lin_meta
+        # Select single output channel head_idx from [num_heads, mul_in]
+        assert len(lin_meta["irreps_out"]) == 1 and lin_meta["irreps_out"][0]["l"] == 0
+        assert lin_meta["irreps_out"][0]["mul"] == num_heads
+        lin_meta = json.loads(json.dumps(lin_meta))
+        lin_meta["irreps_out"][0]["mul"] = 1
+        lin_meta["dim_out"] = 1
+        for ins in lin_meta["instructions"]:
+            w = tensors[ins["weight"]]
+            tensors[ins["weight"]] = np.ascontiguousarray(w[head_idx : head_idx + 1, :])
+            ins["mul_out"] = 1
+        for bi in lin_meta.get("biases", []):
+            b = tensors[bi["bias"]]
+            tensors[bi["bias"]] = np.ascontiguousarray(b[head_idx : head_idx + 1])
+        return lin_meta
+
     cls_name = type(module).__name__
     if cls_name == "LinearReadoutBlock":
         return {
             "type": "linear",
-            "linear": export_linear(module.linear, f"{prefix}.linear", tensors, dtype),
+            "linear": slice_head_linear(export_linear(module.linear, f"{prefix}.linear", tensors, dtype)),
         }
     if cls_name in ("NonLinearReadoutBlock", "NonLinearBiasReadoutBlock"):
         act_cst = float(module.non_linearity.acts[0].cst)
+        l1 = export_linear(module.linear_1, f"{prefix}.linear_1", tensors, dtype)
+        l2 = slice_head_linear(export_linear(module.linear_2, f"{prefix}.linear_2", tensors, dtype))
+        if num_heads > 1:
+            # Slice multi-head hidden channels [head_idx * h : (head_idx + 1) * h]
+            assert len(l1["irreps_out"]) == 1
+            h_tot = l1["irreps_out"][0]["mul"]
+            assert h_tot % num_heads == 0
+            h_sub = h_tot // num_heads
+            s0, s1 = head_idx * h_sub, (head_idx + 1) * h_sub
+            l1["irreps_out"][0]["mul"] = h_sub
+            l1["dim_out"] = h_sub
+            for ins in l1["instructions"]:
+                tensors[ins["weight"]] = np.ascontiguousarray(tensors[ins["weight"]][s0:s1, :])
+                ins["mul_out"] = h_sub
+            for bi in l1.get("biases", []):
+                tensors[bi["bias"]] = np.ascontiguousarray(tensors[bi["bias"]][s0:s1])
+            l2["irreps_in"][0]["mul"] = h_sub
+            l2["dim_in"] = h_sub
+            for ins in l2["instructions"]:
+                tensors[ins["weight"]] = np.ascontiguousarray(tensors[ins["weight"]][:, s0:s1])
+                ins["mul_in"] = h_sub
         out: dict[str, Any] = {
             "type": "nonlinear_bias" if hasattr(module, "linear_mid") else "nonlinear",
-            "linear_1": export_linear(module.linear_1, f"{prefix}.linear_1", tensors, dtype),
-            "linear_2": export_linear(module.linear_2, f"{prefix}.linear_2", tensors, dtype),
+            "linear_1": l1,
+            "linear_2": l2,
             "act": "silu",
             "act_cst": act_cst,
         }
@@ -452,39 +637,111 @@ def export_readout(
     raise ValueError(f"Unsupported readout class: {cls_name}")
 
 
-def convert_model(model_path: Path, out_prefix: Path, fp64_weights: bool = False) -> None:
+def convert_model(
+    model_path: Path, out_prefix: Path, fp64_weights: bool = False, head: str | int = 0
+) -> None:
     model = torch.load(model_path, map_location="cpu", weights_only=False)
     model.eval()
     dtype = np.float64 if fp64_weights else np.float32
     tensors: dict[str, np.ndarray] = {}
 
+    heads = list(getattr(model, "heads", ["Default"]))
+    num_heads = len(heads)
+    if isinstance(head, str) and not head.isdigit():
+        if head not in heads:
+            raise ValueError(f"Head '{head}' not found in model heads {heads}")
+        head_idx = heads.index(head)
+    else:
+        head_idx = int(head)
+    if head_idx < 0 or head_idx >= num_heads:
+        raise ValueError(f"Head index {head_idx} out of range for {num_heads} heads")
+
     atomic_numbers = [int(z) for z in model.atomic_numbers.tolist()]
+    num_elements = len(atomic_numbers)
     atomic_energies = model.atomic_energies_fn.atomic_energies.detach().cpu().to(torch.float64).numpy()
     if atomic_energies.ndim == 2:
-        atomic_energies = atomic_energies[0]
+        atomic_energies = atomic_energies[head_idx]
     tensors["atomic_energies"] = atomic_energies.astype(np.float64)
 
-    # Radial basis
+    # Radial basis & optional distance transform
     rad = model.radial_embedding
-    bessel_weights = rad.bessel_fn.bessel_weights.detach().cpu().to(torch.float64).numpy()
-    tensors["radial.bessel_weights"] = bessel_weights.astype(np.float64)
+    bfn = rad.bessel_fn
+    bfn_cls = type(bfn).__name__
+    radial_meta: dict[str, Any] = {
+        "num_bessel": int(rad.out_dim),
+        "cutoff_p": int(rad.cutoff_fn.p.detach().cpu().item()),
+        "apply_cutoff": bool(getattr(rad, "apply_cutoff", True)),
+    }
+    if bfn_cls == "BesselBasis":
+        radial_meta["radial_type"] = "bessel"
+        radial_meta["bessel_prefactor"] = float(bfn.prefactor.detach().cpu().item())
+        tensors["radial.bessel_weights"] = bfn.bessel_weights.detach().cpu().to(torch.float64).numpy()
+        radial_meta["bessel_weights"] = "radial.bessel_weights"
+    elif bfn_cls == "GaussianBasis":
+        radial_meta["radial_type"] = "gaussian"
+        radial_meta["gaussian_coeff"] = float(bfn.coeff)
+        tensors["radial.bessel_weights"] = bfn.gaussian_weights.detach().cpu().to(torch.float64).numpy()
+        radial_meta["bessel_weights"] = "radial.bessel_weights"
+    elif bfn_cls == "ChebychevBasis":
+        radial_meta["radial_type"] = "chebyshev"
+        tensors["radial.bessel_weights"] = np.zeros(int(rad.out_dim), dtype=np.float64)
+        radial_meta["bessel_weights"] = "radial.bessel_weights"
+    else:
+        raise ValueError(f"Unsupported radial basis: {bfn_cls}")
+
+    if hasattr(rad, "distance_transform") and rad.distance_transform is not None:
+        dt = rad.distance_transform
+        dt_cls = type(dt).__name__
+        tensors["radial.covalent_radii"] = dt.covalent_radii.detach().cpu().to(torch.float64).numpy()
+        if dt_cls == "AgnesiTransform":
+            radial_meta["distance_transform"] = "agnesi"
+            radial_meta["dt_a"] = float(dt.a.detach().cpu().item())
+            radial_meta["dt_q"] = float(dt.q.detach().cpu().item())
+            radial_meta["dt_p"] = float(dt.p.detach().cpu().item())
+            radial_meta["covalent_radii"] = "radial.covalent_radii"
+        elif dt_cls == "SoftTransform":
+            radial_meta["distance_transform"] = "soft"
+            radial_meta["dt_alpha"] = float(dt.alpha.detach().cpu().item())
+            radial_meta["covalent_radii"] = "radial.covalent_radii"
+        else:
+            raise ValueError(f"Unsupported distance_transform: {dt_cls}")
+    else:
+        radial_meta["distance_transform"] = "none"
+
+    # Optional ZBL pair repulsion
+    has_zbl = bool(getattr(model, "pair_repulsion", False)) and hasattr(model, "pair_repulsion_fn")
+    zbl_meta: dict[str, Any] = {"enabled": has_zbl}
+    if has_zbl:
+        zfn = model.pair_repulsion_fn
+        tensors["zbl.covalent_radii"] = zfn.covalent_radii.detach().cpu().to(torch.float64).numpy()
+        zbl_meta.update(
+            {
+                "p": int(zfn.p.detach().cpu().item()),
+                "c": [float(x) for x in zfn.c.detach().cpu().to(torch.float64).tolist()],
+                "a_exp": float(zfn.a_exp.detach().cpu().item()),
+                "a_prefactor": float(zfn.a_prefactor.detach().cpu().item()),
+                "covalent_radii": "zbl.covalent_radii",
+            }
+        )
 
     # Node embedding
     node_emb_meta = export_linear(model.node_embedding.linear, "node_embedding", tensors, dtype)
 
-    # Interaction + Product + Readout + Spin-source layers
+    has_polar = hasattr(model, "coulomb_energy") and hasattr(model, "lr_source_maps")
+    lr_maps = list(model.lr_source_maps) if has_polar else [None] * len(model.interactions)
+
+    # Interaction + Product + Readout (+ optional lr_source) layers
     layers_meta = []
     for i, (inter, prod, ro, lr_src) in enumerate(
-        zip(model.interactions, model.products, model.readouts, model.lr_source_maps)
+        zip(model.interactions, model.products, model.readouts, lr_maps)
     ):
         cls_name = type(inter).__name__
-        if cls_name != "RealAgnosticResidualNonLinearInteractionBlock":
-            raise ValueError(f"Unsupported interaction block: {cls_name}")
-
         lp = f"layers.{i}"
-        layer_meta = {
-            "interaction": {
+
+        if cls_name == "RealAgnosticResidualNonLinearInteractionBlock":
+            inter_meta: dict[str, Any] = {
                 "type": cls_name,
+                "kind": "agnostic_residual_nonlinear",
                 "avg_num_neighbors": float(inter.avg_num_neighbors),
                 "alpha": float(inter.alpha.detach().cpu().item()),
                 "beta": float(inter.beta.detach().cpu().item()),
@@ -497,6 +754,7 @@ def convert_model(model_path: Path, out_prefix: Path, fp64_weights: bool = False
                 "linear_up": export_linear(
                     inter.linear_up, f"{lp}.inter.linear_up", tensors, dtype
                 ),
+                "skip_tp_type": "linear",
                 "skip_tp": export_linear(
                     inter.skip_tp, f"{lp}.inter.skip_tp", tensors, dtype
                 ),
@@ -517,96 +775,168 @@ def convert_model(model_path: Path, out_prefix: Path, fp64_weights: bool = False
                 "linear_2": export_linear(
                     inter.linear_2, f"{lp}.inter.linear_2", tensors, dtype
                 ),
-            },
+            }
+        elif cls_name in (
+            "RealAgnosticInteractionBlock",
+            "RealAgnosticResidualInteractionBlock",
+            "RealAgnosticDensityInteractionBlock",
+            "RealAgnosticDensityResidualInteractionBlock",
+        ):
+            kind_map = {
+                "RealAgnosticInteractionBlock": "agnostic",
+                "RealAgnosticResidualInteractionBlock": "agnostic_residual",
+                "RealAgnosticDensityInteractionBlock": "agnostic_density",
+                "RealAgnosticDensityResidualInteractionBlock": "agnostic_density_residual",
+            }
+            is_species_skip = type(inter.skip_tp).__name__ != "Linear"
+            inter_meta = {
+                "type": cls_name,
+                "kind": kind_map[cls_name],
+                "avg_num_neighbors": float(inter.avg_num_neighbors),
+                "linear_up": export_linear(
+                    inter.linear_up, f"{lp}.inter.linear_up", tensors, dtype
+                ),
+                "skip_tp_type": "species_linear" if is_species_skip else "linear",
+                "skip_tp": (
+                    export_species_linear(inter.skip_tp, f"{lp}.inter.skip_tp", tensors, dtype)
+                    if is_species_skip
+                    else export_linear(inter.skip_tp, f"{lp}.inter.skip_tp", tensors, dtype)
+                ),
+                "conv_tp": export_conv_tp(inter.conv_tp),
+                "conv_tp_weights": export_radial_mlp(
+                    inter.conv_tp_weights, f"{lp}.inter.conv_tp_weights", tensors, dtype
+                ),
+                "linear_1": export_linear(
+                    inter.linear, f"{lp}.inter.linear_1", tensors, dtype
+                ),
+            }
+            if hasattr(inter, "density_fn"):
+                inter_meta["alpha"] = 1.0
+                inter_meta["beta"] = 1.0
+                inter_meta["density_fn"] = export_radial_mlp(
+                    inter.density_fn, f"{lp}.inter.density_fn", tensors, dtype
+                )
+        else:
+            raise ValueError(f"Unsupported interaction block: {cls_name}")
+
+        layer_meta: dict[str, Any] = {
+            "interaction": inter_meta,
             "product": export_symmetric_contraction(prod, f"{lp}.prod", tensors, dtype),
-            "readout": export_readout(ro, f"{lp}.readout", tensors, dtype),
-            "lr_source": {
+            "readout": export_readout(ro, f"{lp}.readout", tensors, dtype, head_idx, num_heads),
+        }
+        if has_polar and lr_src is not None:
+            layer_meta["lr_source"] = {
                 "zero_charges": bool(lr_src.zero_charges),
                 "linear": export_linear(lr_src.linear, f"{lp}.lr_source", tensors, dtype),
-            },
-        }
+            }
         layers_meta.append(layer_meta)
 
-    # Polar components
-    mixer_meta = [
-        export_linear(lin, f"polar.mixer.{i}", tensors, dtype)
-        for i, lin in enumerate(model.layer_feature_mixer.linears)
-    ]
-    fukui_meta = export_readout(model.fukui_source_map, "polar.fukui_source_map", tensors, dtype)
+    # ScaleShift (optional; scalar or per-species / per-head)
+    if hasattr(model, "scale_shift") and model.scale_shift is not None:
+        sc_t = model.scale_shift.scale.detach().cpu().to(torch.float64)
+        sh_t = model.scale_shift.shift.detach().cpu().to(torch.float64)
+        if sc_t.ndim == 0 or sc_t.numel() == 1:
+            scale_arr = np.full(num_elements, float(sc_t.reshape(-1)[0].item()), dtype=np.float64)
+        elif sc_t.numel() == num_heads:
+            scale_arr = np.full(num_elements, float(sc_t.reshape(-1)[head_idx].item()), dtype=np.float64)
+        elif sc_t.numel() == num_elements:
+            scale_arr = sc_t.reshape(-1).numpy()
+        else:
+            scale_arr = sc_t[head_idx].reshape(-1).numpy()
+        if sh_t.ndim == 0 or sh_t.numel() == 1:
+            shift_arr = np.full(num_elements, float(sh_t.reshape(-1)[0].item()), dtype=np.float64)
+        elif sh_t.numel() == num_heads:
+            shift_arr = np.full(num_elements, float(sh_t.reshape(-1)[head_idx].item()), dtype=np.float64)
+        elif sh_t.numel() == num_elements:
+            shift_arr = sh_t.reshape(-1).numpy()
+        else:
+            shift_arr = sh_t[head_idx].reshape(-1).numpy()
+    else:
+        scale_arr = np.ones(num_elements, dtype=np.float64)
+        shift_arr = np.zeros(num_elements, dtype=np.float64)
 
-    field_updates_meta = []
-    for i, upd in enumerate(model.field_dependent_charges_maps):
-        up = f"polar.field_updates.{i}"
-        pe = upd.potential_embedding
-        field_updates_meta.append(
-            {
-                "potential_embedding": {
-                    "potential_linear": export_linear(
-                        pe.potential_linear, f"{up}.pe.potential", tensors, dtype
-                    ),
-                    "node_feats_linear": export_linear(
-                        pe.node_feats_linear, f"{up}.pe.node_feats", tensors, dtype
-                    ),
-                    "charge_embedding": export_linear(
-                        pe.charge_embedding, f"{up}.pe.charge", tensors, dtype
-                    ),
-                },
-                "source_embedding": export_linear(
-                    upd.source_embedding, f"{up}.source_embedding", tensors, dtype
-                ),
-                "dot_products": export_sparse_uvu_tp(
-                    upd.dot_products, f"{up}.dot_products", tensors, dtype
-                ),
-                "nonlinearity": export_radial_mlp(
-                    upd.nonlinearity, f"{up}.nonlinearity", tensors, dtype
-                ),
-                "tp_out": export_sparse_uvu_tp(upd.tp_out, f"{up}.tp_out", tensors, dtype),
-                "readout": export_readout(upd.readout, f"{up}.readout", tensors, dtype),
-            }
-        )
+    tensors["scale_per_species"] = scale_arr.astype(np.float64)
+    tensors["shift_per_species"] = shift_arr.astype(np.float64)
+    scale = float(scale_arr[0])
+    shift = float(shift_arr[0])
 
-    le = model.local_electron_energy
-    local_e_meta = {
-        "linear_up_q": export_linear(le.linear_up_q, "polar.local_e.linear_up_q", tensors, dtype),
-        "linear_up_v": export_linear(le.linear_up_v, "polar.local_e.linear_up_v", tensors, dtype),
-        "dot_products_q": export_sparse_uvu_tp(
-            le.dot_products_q, "polar.local_e.dot_products_q", tensors, dtype
-        ),
-        "dot_products_v": export_sparse_uvu_tp(
-            le.dot_products_v, "polar.local_e.dot_products_v", tensors, dtype
-        ),
-        "mlp": export_radial_mlp(le.mlp, "polar.local_e.mlp", tensors, dtype),
-    }
-
-    # Exact GTO constants from the model
-    epd = model.electric_potential_descriptor
-    coul = model.coulomb_energy
-    ext_mat = model.external_field_contribution.matrix.detach().cpu().to(torch.float64).numpy()
-    tensors["polar.external_field_matrix"] = ext_mat
-
-    scale = float(model.scale_shift.scale.detach().cpu().reshape(-1)[0].item())
-    shift = float(model.scale_shift.shift.detach().cpu().reshape(-1)[0].item())
-
-    meta = {
+    meta: dict[str, Any] = {
         "format": "mace-polar-kokkos",
         "version": 1,
+        "has_polar": has_polar,
+        "model_class": type(model).__name__,
         "r_max": float(model.r_max),
         "atomic_numbers": atomic_numbers,
-        "num_elements": len(atomic_numbers),
+        "num_elements": num_elements,
         "num_interactions": int(model.num_interactions),
         "sh_lmax": int(model.spherical_harmonics.irreps_out.lmax),
         "scale": scale,
         "shift": shift,
-        "radial": {
-            "num_bessel": int(rad.out_dim),
-            "bessel_prefactor": float(rad.bessel_fn.prefactor.detach().cpu().item()),
-            "cutoff_p": int(rad.cutoff_fn.p.detach().cpu().item()),
-            "apply_cutoff": bool(getattr(rad, "apply_cutoff", True)),
-            "bessel_weights": "radial.bessel_weights",
-        },
+        "scale_per_species": "scale_per_species",
+        "shift_per_species": "shift_per_species",
+        "radial": radial_meta,
+        "zbl": zbl_meta,
         "node_embedding": node_emb_meta,
         "layers": layers_meta,
-        "polar": {
+    }
+
+    if has_polar:
+        mixer_meta = [
+            export_linear(lin, f"polar.mixer.{i}", tensors, dtype)
+            for i, lin in enumerate(model.layer_feature_mixer.linears)
+        ]
+        fukui_meta = export_readout(model.fukui_source_map, "polar.fukui_source_map", tensors, dtype)
+
+        field_updates_meta = []
+        for i, upd in enumerate(model.field_dependent_charges_maps):
+            up = f"polar.field_updates.{i}"
+            pe = upd.potential_embedding
+            field_updates_meta.append(
+                {
+                    "potential_embedding": {
+                        "potential_linear": export_linear(
+                            pe.potential_linear, f"{up}.pe.potential", tensors, dtype
+                        ),
+                        "node_feats_linear": export_linear(
+                            pe.node_feats_linear, f"{up}.pe.node_feats", tensors, dtype
+                        ),
+                        "charge_embedding": export_linear(
+                            pe.charge_embedding, f"{up}.pe.charge", tensors, dtype
+                        ),
+                    },
+                    "source_embedding": export_linear(
+                        upd.source_embedding, f"{up}.source_embedding", tensors, dtype
+                    ),
+                    "dot_products": export_sparse_uvu_tp(
+                        upd.dot_products, f"{up}.dot_products", tensors, dtype
+                    ),
+                    "nonlinearity": export_radial_mlp(
+                        upd.nonlinearity, f"{up}.nonlinearity", tensors, dtype
+                    ),
+                    "tp_out": export_sparse_uvu_tp(upd.tp_out, f"{up}.tp_out", tensors, dtype),
+                    "readout": export_readout(upd.readout, f"{up}.readout", tensors, dtype),
+                }
+            )
+
+        le = model.local_electron_energy
+        local_e_meta = {
+            "linear_up_q": export_linear(le.linear_up_q, "polar.local_e.linear_up_q", tensors, dtype),
+            "linear_up_v": export_linear(le.linear_up_v, "polar.local_e.linear_up_v", tensors, dtype),
+            "dot_products_q": export_sparse_uvu_tp(
+                le.dot_products_q, "polar.local_e.dot_products_q", tensors, dtype
+            ),
+            "dot_products_v": export_sparse_uvu_tp(
+                le.dot_products_v, "polar.local_e.dot_products_v", tensors, dtype
+            ),
+            "mlp": export_radial_mlp(le.mlp, "polar.local_e.mlp", tensors, dtype),
+        }
+
+        epd = model.electric_potential_descriptor
+        coul = model.coulomb_energy
+        ext_mat = model.external_field_contribution.matrix.detach().cpu().to(torch.float64).numpy()
+        tensors["polar.external_field_matrix"] = ext_mat
+
+        meta["polar"] = {
             "kspace_cutoff_factor": float(model.kspace_cutoff_factor),
             "kspace_cutoff": float(model.kspace_cutoff.detach().cpu().item()),
             "atomic_multipoles_max_l": int(model.atomic_multipoles_max_l),
@@ -647,8 +977,7 @@ def convert_model(model_path: Path, out_prefix: Path, fp64_weights: bool = False
             "fukui_source_map": fukui_meta,
             "field_updates": field_updates_meta,
             "local_electron_energy": local_e_meta,
-        },
-    }
+        }
 
     out_prefix.parent.mkdir(parents=True, exist_ok=True)
     json_path = out_prefix.with_suffix(".json")
@@ -657,7 +986,8 @@ def convert_model(model_path: Path, out_prefix: Path, fp64_weights: bool = False
         json.dump(meta, f, indent=2)
     write_safetensors(st_path, tensors)
     print(
-        f"Converted {model_path.name} -> {json_path} ({json_path.stat().st_size / 1024:.1f} KB) "
+        f"Converted {model_path.name} ({type(model).__name__}, polar={has_polar}) -> "
+        f"{json_path} ({json_path.stat().st_size / 1024:.1f} KB) "
         f"+ {st_path} ({st_path.stat().st_size / 1024 / 1024:.2f} MB, {len(tensors)} tensors)"
     )
 
@@ -667,8 +997,9 @@ def main() -> None:
     parser.add_argument("--model", type=Path, required=True, help="Path to PyTorch .model file")
     parser.add_argument("--out", type=Path, required=True, help="Output prefix (<out>.json + <out>.safetensors)")
     parser.add_argument("--fp64", action="store_true", help="Save weight tensors in float64")
+    parser.add_argument("--head", default="0", help="Head index or name for multi-head models")
     args = parser.parse_args()
-    convert_model(args.model, args.out, fp64_weights=args.fp64)
+    convert_model(args.model, args.out, fp64_weights=args.fp64, head=args.head)
 
 
 if __name__ == "__main__":

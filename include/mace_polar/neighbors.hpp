@@ -48,10 +48,39 @@ struct BatchedGraph {
   IView1D dst_edges;     // [n_edges]
 };
 
-// Build a batched neighbor list directly on ExecSpace using Workspace scratch.
+// Persistent Verlet-skin candidate neighbor cache owned by Calculator::Impl.
+// Reuses candidate (src, dst, shift) pairs whenever max atom displacement + cell drift < skin,
+// turning steady-state neighbor list construction into a single O(E_cand) device filter pass!
+struct NeighborCache {
+  bool valid = false;
+  double r_max = 0.0;
+  double skin = 0.5;
+  int n_graphs = 0;
+  int n_atoms = 0;
+  int n_cand = 0;
+
+  std::vector<int> atom_offsets;
+  std::vector<int> n_atoms_per_graph;
+  std::vector<int> atomic_numbers;
+  std::vector<std::array<int, 3>> pbcs;
+  std::vector<std::array<double, 9>> ref_cells;
+  std::vector<std::array<double, 9>> ref_inv_cells;
+  std::vector<double> ref_diam;
+  std::vector<double> ref_positions;
+
+  IView1D species;       // [n_atoms]
+  IView1D batch;         // [n_atoms]
+  IView1D cand_src_off;  // [n_atoms + 1]
+  IView1D cand_dst;      // [n_cand]
+  IView2D cand_shift;    // [n_cand, 3]
+};
+
+// Build a batched neighbor list directly on ExecSpace using Workspace scratch
+// (optionally leveraging Verlet skin caching + GPU cell list when cache != nullptr).
 BatchedGraph build_batched_graph(Workspace& ws,
                                  const std::vector<System>& systems,
                                  const std::vector<int>& z_to_species,
-                                 double r_max);
+                                 double r_max,
+                                 NeighborCache* cache = nullptr);
 
 }  // namespace mace_polar

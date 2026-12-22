@@ -40,3 +40,26 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/models/mace-polar-1-l.safetensors")
             "${PROJECT_SOURCE_DIR}/models/mace-polar-1-l.safetensors"
             "${PROJECT_SOURCE_DIR}/tests/golden_polar_1_l.json")
 endif()
+
+foreach(_m IN ITEMS
+    "off23_small:mace-off23-small"
+    "off23_medium:mace-off23-medium"
+    "off23_large:mace-off23-large"
+    "omat_0_medium:mace-omat-0-medium")
+    string(REPLACE ":" ";" _parts "${_m}")
+    list(GET _parts 0 _tag)
+    list(GET _parts 1 _file)
+    if(EXISTS "${PROJECT_SOURCE_DIR}/models/${_file}.safetensors" AND
+       EXISTS "${PROJECT_SOURCE_DIR}/tests/golden_${_tag}.json")
+        add_test(NAME "golden_${_tag}"
+            COMMAND test_golden
+                "${PROJECT_SOURCE_DIR}/models/${_file}.json"
+                "${PROJECT_SOURCE_DIR}/models/${_file}.safetensors"
+                "${PROJECT_SOURCE_DIR}/tests/golden_${_tag}.json")
+        add_test(NAME "fd_${_tag}"
+            COMMAND test_fd
+                "${PROJECT_SOURCE_DIR}/models/${_file}.json"
+                "${PROJECT_SOURCE_DIR}/models/${_file}.safetensors"
+                "${PROJECT_SOURCE_DIR}/tests/golden_${_tag}.json")
+    endif()
+endforeach()

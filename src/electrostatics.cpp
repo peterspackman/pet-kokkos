@@ -223,7 +223,7 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
 // -----------------------------------------------------------------------------
 void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedGraph& g,
                       const KSpaceGeometry& kg, const PolarParams& p) {
-  Kokkos::deep_copy(out_feat, Real(0));
+  Kokkos::deep_copy(ExecSpace(), out_feat, Real(0));
   const int N = g.n_atoms;
   if (N == 0) return;
 
@@ -801,7 +801,7 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
 void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph& g,
                     const KSpaceGeometry& kg, const PolarParams& p) {
   (void)ws;
-  Kokkos::deep_copy(energy, Real(0));
+  Kokkos::deep_copy(ExecSpace(), energy, Real(0));
   const int N = g.n_atoms;
   if (N == 0) return;
 

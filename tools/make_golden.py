@@ -144,37 +144,49 @@ def build_test_structures() -> list[dict[str, Any]]:
 
 
 def evaluate_golden(model_path: Path, out_json: Path, device: str = "cuda") -> None:
+    raw_model = torch.load(model_path, map_location="cpu", weights_only=False)
+    has_polar = hasattr(raw_model, "coulomb_energy") and hasattr(raw_model, "lr_source_maps")
+    supported_z = set(int(z) for z in raw_model.atomic_numbers.tolist())
+    del raw_model
+
     calc = MACECalculator(
         model_paths=str(model_path),
         device=device,
         default_dtype="float64",
-        model_type="PolarMACE",
+        model_type="PolarMACE" if has_polar else "MACE",
     )
     cases = build_test_structures()
     out_cases = []
     for c in cases:
+        if not set(c["atomic_numbers"]).issubset(supported_z):
+            print(f"  [skip] {c['name']:22s} (unsupported elements)")
+            continue
+        if not has_polar and (
+            c["charge"] != 0 or c["spin"] != 1 or any(abs(v) > 0 for v in c["external_field"])
+        ):
+            # Non-polar MACE ignores charge/spin/external_field; evaluate neutral zero-field copy
+            c = dict(c)
+            c["charge"] = 0
+            c["spin"] = 1
+            c["external_field"] = [0.0, 0.0, 0.0]
         atoms = Atoms(
             numbers=c["atomic_numbers"],
             positions=c["positions"],
             cell=c["cell"],
             pbc=c["pbc"],
         )
-        atoms.info["charge"] = c["charge"]
-        atoms.info["spin"] = c["spin"]
-        if any(abs(v) > 0 for v in c["external_field"]):
-            atoms.info["external_field"] = np.array(c["external_field"], dtype=np.float64)
+        if has_polar:
+            atoms.info["charge"] = c["charge"]
+            atoms.info["spin"] = c["spin"]
+            if any(abs(v) > 0 for v in c["external_field"]):
+                atoms.info["external_field"] = np.array(c["external_field"], dtype=np.float64)
         atoms.calc = calc
         energy = float(atoms.get_potential_energy())
         forces = atoms.get_forces().tolist()
         is_pbc = any(c["pbc"])
         if is_pbc:
-            # ASE stress is Voigt [xx, yy, zz, yz, xz, xy]; compute full 3x3 stress and virial too
             stress_voigt_ase = atoms.get_stress().tolist()
             vol = abs(float(np.linalg.det(np.array(c["cell"], dtype=np.float64))))
-            # MACE stress = dE/d(strain) / V; virial = -dE/d(strain) = -V * stress
-            # Wait: check sign convention! In MACE: stress = virials_raw / V where virials_raw = dE/d(strain),
-            # while MACE's returned "virials" = -dE/d(strain). Let's record both MACE stress (ASE Voigt)
-            # and full dE/d(strain) = V * stress_3x3!
             s = stress_voigt_ase
             dEdstrain = [
                 s[0] * vol, s[1] * vol, s[2] * vol,
@@ -189,30 +201,39 @@ def evaluate_golden(model_path: Path, out_json: Path, device: str = "cuda") -> N
         entry.update(
             {
                 "energy": energy,
-                "interaction_energy": float(res["interaction_energy"]),
-                "electrostatic_energy": float(res["electrostatic_energy"]),
-                "electron_energy": float(res["electron_energy"]),
                 "forces": forces,
                 "stress_ase_voigt": stress_voigt_ase,
                 "dEdstrain_voigt": dEdstrain,  # [xx, yy, zz, xy, xz, yz] = V * stress
-                "charges": np.asarray(res["charges"], dtype=np.float64).tolist(),
-                "spins": np.asarray(res["spins"], dtype=np.float64).tolist(),
-                "dipole": np.asarray(res["dipole"], dtype=np.float64).tolist(),
-                "density_coefficients": np.asarray(
-                    res["density_coefficients"], dtype=np.float64
-                ).tolist(),
-                "fukui_functions": np.asarray(res["fukui_functions"], dtype=np.float64).tolist(),
             }
         )
+        if has_polar:
+            entry.update(
+                {
+                    "interaction_energy": float(res["interaction_energy"]),
+                    "electrostatic_energy": float(res["electrostatic_energy"]),
+                    "electron_energy": float(res["electron_energy"]),
+                    "charges": np.asarray(res["charges"], dtype=np.float64).tolist(),
+                    "spins": np.asarray(res["spins"], dtype=np.float64).tolist(),
+                    "dipole": np.asarray(res["dipole"], dtype=np.float64).tolist(),
+                    "density_coefficients": np.asarray(
+                        res["density_coefficients"], dtype=np.float64
+                    ).tolist(),
+                    "fukui_functions": np.asarray(res["fukui_functions"], dtype=np.float64).tolist(),
+                }
+            )
+            print(
+                f"  {c['name']:22s}  E={energy:14.8f} eV  E_el={entry['electrostatic_energy']:10.6f}  "
+                f"E_loc={entry['electron_energy']:10.6f}  max|F|={np.max(np.abs(forces)):8.5f}"
+            )
+        else:
+            print(
+                f"  {c['name']:22s}  E={energy:14.8f} eV  max|F|={np.max(np.abs(forces)):8.5f}"
+            )
         out_cases.append(entry)
-        print(
-            f"  {c['name']:22s}  E={energy:14.8f} eV  E_el={entry['electrostatic_energy']:10.6f}  "
-            f"E_loc={entry['electron_energy']:10.6f}  max|F|={np.max(np.abs(forces)):8.5f}"
-        )
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
     with open(out_json, "w", encoding="utf-8") as f:
-        json.dump({"model": model_path.name, "cases": out_cases}, f, indent=2)
+        json.dump({"model": model_path.name, "has_polar": has_polar, "cases": out_cases}, f, indent=2)
     print(f"Wrote {len(out_cases)} golden cases to {out_json}")
 
 

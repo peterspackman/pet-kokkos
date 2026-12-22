@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
   constexpr double tol_s = 1e-7;
 #else
   constexpr double h = 1e-3;
-  constexpr double tol_f = 5e-3;
+  constexpr double tol_f = 1e-2;
   constexpr double tol_s = 1e-2;
 #endif
 

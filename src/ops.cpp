@@ -132,7 +132,7 @@ View2D run_mlp_layers_fwd(Workspace& ws, const std::string& pfx, View2D cur,
     if (layer.type == MLPLayer::Type::Linear) {
       View2D nxt = ws.n2(tag, N, layer.out_dim);
       linear_fwd(nxt, cur, layer.weight, Net(0));
-      add_bias_rows(nxt, layer.bias);
+      if (layer.has_bias) add_bias_rows(nxt, layer.bias);
       cur = nxt;
     } else if (layer.type == MLPLayer::Type::LayerNorm) {
       if (cache) {
@@ -148,7 +148,7 @@ View2D run_mlp_layers_fwd(Workspace& ws, const std::string& pfx, View2D cur,
     } else if (layer.type == MLPLayer::Type::SiLU) {
       if (cache) cache->pre_acts[li] = cur;
       View2D nxt = ws.n2(tag, N, static_cast<int>(cur.extent(1)));
-      silu_fwd(nxt, cur, Net(1));
+      silu_fwd(nxt, cur, static_cast<Net>(layer.act_cst));
       cur = nxt;
     }
   }
@@ -172,28 +172,174 @@ View2D run_mlp_layers_bwd(Workspace& ws, const std::string& pfx, View2D d_cur,
       d_cur = d_prev;
     } else if (layer.type == MLPLayer::Type::SiLU) {
       View2D d_prev = ws.n2(tag, N, static_cast<int>(d_cur.extent(1)));
-      silu_bwd(d_prev, d_cur, cache.pre_acts[li], Net(1));
+      silu_bwd(d_prev, d_cur, cache.pre_acts[li], static_cast<Net>(layer.act_cst));
       d_cur = d_prev;
     }
   }
   return d_cur;
 }
 
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+using SymTileTeamPolicy =
+    Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<64, 4>,
+                       Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+struct SymFwdShmemFunctor {
+  static constexpr int kTileC = 64;
+  int n_tiles, C, m_dim, n_groups, n_ord, n1, n2, n3;
+  bool agnostic;
+  View2D g0, g1, g2, g3, out_g, w1, w2, w3;
+  IView1D species, pk1, pk2, pk3;
+
+  KOKKOS_INLINE_FUNCTION void operator()(const TeamPolicy::member_type& team) const {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const int lr = team.league_rank();
+    const int n = lr / n_tiles;
+    const int tid = team.team_rank();
+    const int c = (lr % n_tiles) * kTileC + tid;
+    __shared__ Net sx[16][kTileC];
+    __shared__ Net sacc[7][kTileC];
+    if (c >= C) return;
+    sx[0][tid] = g0(n, c);
+    if (n_groups > 1) {
+      sx[1][tid] = g1(n * 3 + 0, c);
+      sx[2][tid] = g1(n * 3 + 1, c);
+      sx[3][tid] = g1(n * 3 + 2, c);
+    }
+    if (n_groups > 2) {
+      for (int m = 0; m < 5; ++m) sx[4 + m][tid] = g2(n * 5 + m, c);
+    }
+    if (n_groups > 3) {
+      for (int m = 0; m < 7; ++m) sx[9 + m][tid] = g3(n * 7 + m, c);
+    }
+    for (int m = 0; m < m_dim; ++m) sacc[m][tid] = Net(0);
+    const int s = agnostic ? 0 : species(n);
+    const int off1 = s * n1;
+    for (int t = 0; t < n1; ++t) {
+      const int pk = pk1(t);
+      sacc[pk & 0xFF][tid] += w1(off1 + t, c) * sx[(pk >> 8) & 0xFF][tid];
+    }
+    if (n_ord >= 2) {
+      const int off2 = s * n2;
+      for (int t = 0; t < n2; ++t) {
+        const int pk = pk2(t);
+        sacc[pk & 0xFF][tid] +=
+            w2(off2 + t, c) * sx[(pk >> 8) & 0xFF][tid] * sx[(pk >> 16) & 0xFF][tid];
+      }
+    }
+    if (n_ord >= 3) {
+      const int off3 = s * n3;
+      for (int t = 0; t < n3; ++t) {
+        const int pk = pk3(t);
+        sacc[pk & 0xFF][tid] += w3(off3 + t, c) * sx[(pk >> 8) & 0xFF][tid] *
+                                sx[(pk >> 16) & 0xFF][tid] * sx[(pk >> 24) & 0xFF][tid];
+      }
+    }
+    for (int m = 0; m < m_dim; ++m) out_g(n * m_dim + m, c) = sacc[m][tid];
+#else
+    (void)team;
+#endif
+  }
+};
+
+struct SymBwdShmemFunctor {
+  static constexpr int kTileC = 64;
+  int n_tiles, C, m_dim, n_groups, n_ord, n1, n2, n3;
+  bool agnostic;
+  View2D g0, g1, g2, g3, dg0, dg1, dg2, dg3, dout_g, w1, w2, w3;
+  IView1D species, pk1, pk2, pk3;
+
+  KOKKOS_INLINE_FUNCTION void operator()(const TeamPolicy::member_type& team) const {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const int lr = team.league_rank();
+    const int n = lr / n_tiles;
+    const int tid = team.team_rank();
+    const int c = (lr % n_tiles) * kTileC + tid;
+    __shared__ Net sx[16][kTileC];
+    __shared__ Net sdx[16][kTileC];
+    __shared__ Net sgo[7][kTileC];
+    if (c >= C) return;
+    sx[0][tid] = g0(n, c);
+    if (n_groups > 1) {
+      sx[1][tid] = g1(n * 3 + 0, c);
+      sx[2][tid] = g1(n * 3 + 1, c);
+      sx[3][tid] = g1(n * 3 + 2, c);
+    }
+    if (n_groups > 2) {
+      for (int m = 0; m < 5; ++m) sx[4 + m][tid] = g2(n * 5 + m, c);
+    }
+    if (n_groups > 3) {
+      for (int m = 0; m < 7; ++m) sx[9 + m][tid] = g3(n * 7 + m, c);
+    }
+    for (int m = 0; m < m_dim; ++m) sgo[m][tid] = dout_g(n * m_dim + m, c);
+    const int n_ell = (n_groups == 1) ? 1 : ((n_groups == 2) ? 4 : ((n_groups == 3) ? 9 : 16));
+    for (int k = 0; k < n_ell; ++k) sdx[k][tid] = Net(0);
+
+    const int s = agnostic ? 0 : species(n);
+    const int off1 = s * n1;
+    for (int t = 0; t < n1; ++t) {
+      const int pk = pk1(t);
+      sdx[(pk >> 8) & 0xFF][tid] += sgo[pk & 0xFF][tid] * w1(off1 + t, c);
+    }
+    if (n_ord >= 2) {
+      const int off2 = s * n2;
+      for (int t = 0; t < n2; ++t) {
+        const int pk = pk2(t);
+        const Net gw = sgo[pk & 0xFF][tid] * w2(off2 + t, c);
+        const int a = (pk >> 8) & 0xFF;
+        const int b = (pk >> 16) & 0xFF;
+        sdx[a][tid] += gw * sx[b][tid];
+        sdx[b][tid] += gw * sx[a][tid];
+      }
+    }
+    if (n_ord >= 3) {
+      const int off3 = s * n3;
+      for (int t = 0; t < n3; ++t) {
+        const int pk = pk3(t);
+        const Net gw = sgo[pk & 0xFF][tid] * w3(off3 + t, c);
+        const int a = (pk >> 8) & 0xFF;
+        const int b = (pk >> 16) & 0xFF;
+        const int d = (pk >> 24) & 0xFF;
+        const Net xa = sx[a][tid], xb = sx[b][tid], xd = sx[d][tid];
+        sdx[a][tid] += gw * xb * xd;
+        sdx[b][tid] += gw * xa * xd;
+        sdx[d][tid] += gw * xa * xb;
+      }
+    }
+
+    dg0(n, c) += sdx[0][tid];
+    if (n_groups > 1) {
+      dg1(n * 3 + 0, c) += sdx[1][tid];
+      dg1(n * 3 + 1, c) += sdx[2][tid];
+      dg1(n * 3 + 2, c) += sdx[3][tid];
+    }
+    if (n_groups > 2) {
+      for (int m = 0; m < 5; ++m) dg2(n * 5 + m, c) += sdx[4 + m][tid];
+    }
+    if (n_groups > 3) {
+      for (int m = 0; m < 7; ++m) dg3(n * 7 + m, c) += sdx[9 + m][tid];
+    }
+#else
+    (void)team;
+#endif
+  }
+};
+#endif
+
 }  // namespace
 
 // --- Equivariant Linear ------------------------------------------------------
 
 void equiv_linear_fwd(IrrepTensor& out, const IrrepTensor& in, const EquivLinear& lin,
-                      bool accumulate) {
+                      bool accumulate, Net alpha) {
   const int G_out = lin.out.num_groups();
   std::vector<bool> written(G_out, accumulate);
   for (const auto& ins : lin.instrs) {
     const Net beta = written[ins.i_out] ? Net(1) : Net(0);
-    linear_fwd(out.groups[ins.i_out], in.groups[ins.i_in], ins.weight, beta);
+    gemm(out.groups[ins.i_out], in.groups[ins.i_in], ins.weight, alpha, beta, false, true);
     written[ins.i_out] = true;
   }
   for (int g = 0; g < G_out; ++g) {
-    if (!written[g]) Kokkos::deep_copy(out.groups[g], Net(0));
+    if (!written[g]) Kokkos::deep_copy(ExecSpace(), out.groups[g], Net(0));
   }
   for (const auto& bi : lin.biases) {
     add_bias_rows(out.groups[bi.i_out], bi.bias);
@@ -201,16 +347,160 @@ void equiv_linear_fwd(IrrepTensor& out, const IrrepTensor& in, const EquivLinear
 }
 
 void equiv_linear_bwd(IrrepTensor& d_in, const IrrepTensor& d_out, const EquivLinear& lin,
-                      bool accumulate) {
+                      bool accumulate, Net alpha) {
   const int G_in = lin.in.num_groups();
   std::vector<bool> written(G_in, accumulate);
   for (const auto& ins : lin.instrs) {
     const Net beta = written[ins.i_in] ? Net(1) : Net(0);
-    linear_bwd_x(d_in.groups[ins.i_in], d_out.groups[ins.i_out], ins.weight, beta);
+    gemm(d_in.groups[ins.i_in], d_out.groups[ins.i_out], ins.weight, alpha, beta, false, false);
     written[ins.i_in] = true;
   }
   for (int g = 0; g < G_in; ++g) {
-    if (!written[g]) Kokkos::deep_copy(d_in.groups[g], Net(0));
+    if (!written[g]) Kokkos::deep_copy(ExecSpace(), d_in.groups[g], Net(0));
+  }
+}
+
+// --- Species-Indexed Equivariant Linear (Species-Bucketed BLAS GEMM) ---------
+
+void species_equiv_linear_fwd(Workspace& ws, IrrepTensor& out, const IrrepTensor& in,
+                              IView1D species, const SpeciesEquivLinear& lin, bool accumulate,
+                              const SpeciesBuckets* buckets) {
+  const int N = in.n_nodes;
+  const int G_out = lin.out.num_groups();
+  std::vector<bool> written(G_out, accumulate);
+  const bool use_gemm =
+      (buckets != nullptr && buckets->n_nodes == N && !buckets->active_species.empty() && N >= 32);
+
+  for (const auto& ins : lin.instrs) {
+    const int dim = 2 * ins.l + 1;
+    const int mi = ins.mul_in;
+    const int mo = ins.mul_out;
+    const bool acc = written[ins.i_out];
+    auto x = in.groups[ins.i_in];
+    auto y = out.groups[ins.i_out];
+    if (N > 0) {
+      if (use_gemm) {
+        View2D x_b = ws.n2("mp:sp_xb", N * dim, mi);
+        View2D y_b = ws.n2("mp:sp_yb", N * dim, mo);
+        auto perm = buckets->perm;
+        Kokkos::parallel_for(
+            "mp::sp_gather_fwd", RangePolicy(0, N * dim * mi), KOKKOS_LAMBDA(const int idx) {
+              const int i = idx % mi;
+              const int row = idx / mi;
+              const int p = row / dim;
+              const int m = row % dim;
+              x_b(row, i) = x(perm(p) * dim + m, i);
+            });
+        const int n_act = static_cast<int>(buckets->active_species.size());
+        for (int bi = 0; bi < n_act; ++bi) {
+          const int off = buckets->offsets[bi];
+          const int cnt = buckets->offsets[bi + 1] - off;
+          if (cnt == 0) continue;
+          const int s = buckets->active_species[bi];
+          auto x_sub = Kokkos::subview(x_b, Kokkos::make_pair(off * dim, (off + cnt) * dim), Kokkos::ALL);
+          auto y_sub = Kokkos::subview(y_b, Kokkos::make_pair(off * dim, (off + cnt) * dim), Kokkos::ALL);
+          auto w_sub = Kokkos::subview(ins.weight, Kokkos::make_pair(s * mo, (s + 1) * mo), Kokkos::ALL);
+          linear_fwd(y_sub, x_sub, w_sub, Net(0));
+        }
+        Kokkos::parallel_for(
+            "mp::sp_scatter_fwd", RangePolicy(0, N * dim * mo), KOKKOS_LAMBDA(const int idx) {
+              const int o = idx % mo;
+              const int row = idx / mo;
+              const int p = row / dim;
+              const int m = row % dim;
+              if (acc) y(perm(p) * dim + m, o) += y_b(row, o);
+              else y(perm(p) * dim + m, o) = y_b(row, o);
+            });
+      } else {
+        auto wt = ins.weight_t;
+        Kokkos::parallel_for(
+            "mp::spec_lin_fwd", RangePolicy(0, N * dim * mo), KOKKOS_LAMBDA(const int idx) {
+              const int o = idx % mo;
+              const int row = idx / mo;
+              const int n = row / dim;
+              const int s_off = species(n) * mi;
+              Net sum = Net(0);
+              for (int i = 0; i < mi; ++i) sum += x(row, i) * wt(s_off + i, o);
+              if (acc) y(row, o) += sum;
+              else y(row, o) = sum;
+            });
+      }
+    }
+    written[ins.i_out] = true;
+  }
+  for (int g = 0; g < G_out; ++g) {
+    if (!written[g]) Kokkos::deep_copy(ExecSpace(), out.groups[g], Net(0));
+  }
+}
+
+void species_equiv_linear_bwd(Workspace& ws, IrrepTensor& d_in, const IrrepTensor& d_out,
+                              IView1D species, const SpeciesEquivLinear& lin, bool accumulate,
+                              const SpeciesBuckets* buckets) {
+  const int N = d_in.n_nodes;
+  const int G_in = lin.in.num_groups();
+  std::vector<bool> written(G_in, accumulate);
+  const bool use_gemm =
+      (buckets != nullptr && buckets->n_nodes == N && !buckets->active_species.empty() && N >= 32);
+
+  for (const auto& ins : lin.instrs) {
+    const int dim = 2 * ins.l + 1;
+    const int mi = ins.mul_in;
+    const int mo = ins.mul_out;
+    const bool acc = written[ins.i_in];
+    auto dy = d_out.groups[ins.i_out];
+    auto dx = d_in.groups[ins.i_in];
+    if (N > 0) {
+      if (use_gemm) {
+        View2D dy_b = ws.n2("mp:sp_dyb", N * dim, mo);
+        View2D dx_b = ws.n2("mp:sp_dxb", N * dim, mi);
+        auto perm = buckets->perm;
+        Kokkos::parallel_for(
+            "mp::sp_gather_bwd", RangePolicy(0, N * dim * mo), KOKKOS_LAMBDA(const int idx) {
+              const int o = idx % mo;
+              const int row = idx / mo;
+              const int p = row / dim;
+              const int m = row % dim;
+              dy_b(row, o) = dy(perm(p) * dim + m, o);
+            });
+        const int n_act = static_cast<int>(buckets->active_species.size());
+        for (int bi = 0; bi < n_act; ++bi) {
+          const int off = buckets->offsets[bi];
+          const int cnt = buckets->offsets[bi + 1] - off;
+          if (cnt == 0) continue;
+          const int s = buckets->active_species[bi];
+          auto dy_sub = Kokkos::subview(dy_b, Kokkos::make_pair(off * dim, (off + cnt) * dim), Kokkos::ALL);
+          auto dx_sub = Kokkos::subview(dx_b, Kokkos::make_pair(off * dim, (off + cnt) * dim), Kokkos::ALL);
+          auto w_sub = Kokkos::subview(ins.weight, Kokkos::make_pair(s * mo, (s + 1) * mo), Kokkos::ALL);
+          linear_bwd_x(dx_sub, dy_sub, w_sub, Net(0));
+        }
+        Kokkos::parallel_for(
+            "mp::sp_scatter_bwd", RangePolicy(0, N * dim * mi), KOKKOS_LAMBDA(const int idx) {
+              const int i = idx % mi;
+              const int row = idx / mi;
+              const int p = row / dim;
+              const int m = row % dim;
+              if (acc) dx(perm(p) * dim + m, i) += dx_b(row, i);
+              else dx(perm(p) * dim + m, i) = dx_b(row, i);
+            });
+      } else {
+        auto w = ins.weight;
+        Kokkos::parallel_for(
+            "mp::spec_lin_bwd", RangePolicy(0, N * dim * mi), KOKKOS_LAMBDA(const int idx) {
+              const int i = idx % mi;
+              const int row = idx / mi;
+              const int n = row / dim;
+              const int s_off = species(n) * mo;
+              Net sum = Net(0);
+              for (int o = 0; o < mo; ++o) sum += dy(row, o) * w(s_off + o, i);
+              if (acc) dx(row, i) += sum;
+              else dx(row, i) = sum;
+            });
+      }
+    }
+    written[ins.i_in] = true;
+  }
+  for (int g = 0; g < G_in; ++g) {
+    if (!written[g]) Kokkos::deep_copy(ExecSpace(), d_in.groups[g], Net(0));
   }
 }
 
@@ -351,7 +641,7 @@ void gate_bwd(IrrepTensor& d_in, const IrrepTensor& d_out, const IrrepTensor& in
 void sparse_uvu_tp_fwd(Workspace& ws, const std::string& pfx, IrrepTensor& out,
                        const IrrepTensor& in1, const IrrepTensor& in2, const SparseUvuTP& tp) {
   const int N = in1.n_nodes;
-  for (auto& g : out.groups) Kokkos::deep_copy(g, Net(0));
+  for (auto& g : out.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
   if (N == 0) return;
 
   for (std::size_t pi = 0; pi < tp.paths.size(); ++pi) {
@@ -394,10 +684,10 @@ void sparse_uvu_tp_bwd(Workspace& ws, const std::string& pfx, IrrepTensor& d_in1
                        const IrrepTensor& in2, const SparseUvuTP& tp, bool acc_in1, bool acc_in2) {
   const int N = in1.n_nodes;
   if (!acc_in1) {
-    for (auto& g : d_in1.groups) Kokkos::deep_copy(g, Net(0));
+    for (auto& g : d_in1.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
   }
   if (!acc_in2) {
-    for (auto& g : d_in2.groups) Kokkos::deep_copy(g, Net(0));
+    for (auto& g : d_in2.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
   }
   if (N == 0) return;
 
@@ -548,346 +838,86 @@ void readout_bwd(Workspace& ws, const std::string& pfx, IrrepTensor& d_in,
   equiv_linear_bwd(d_in, d_h1, ro.linear_1, accumulate);
 }
 
-// --- Edge Convolution Tensor Product + Scatter (Zero-Atomic CSR) -------------
+// --- Symmetric Contraction (Agnostic or Species-Indexed, Packed + Shmem) -----
 
-void conv_tp_scatter_fwd(IrrepTensor& msg, const IrrepTensor& node_up, View2D sh, View2D tp_w,
-                         IView1D edge_src, IView1D dst_offsets, IView1D dst_edges,
-                         const ConvTP& tp) {
+void sym_contraction_fwd(IrrepTensor& out, const IrrepTensor& msg, IView1D species,
+                         const ProductBasisBlock& pb) {
   const int N = msg.n_nodes;
   if (N == 0) return;
 
-  auto cg_m1 = tp.cg_m1;
-  auto cg_m2 = tp.cg_m2;
-  auto cg_m3 = tp.cg_m3;
-  auto cg_val = tp.cg_val;
-
-  // Fast fused path for Layer 0 (all 4 instructions are 0e x l -> l with l=0,1,2,3 and same mul!)
-  const bool is_layer0_scalar =
-      (tp.instrs.size() == 4 &&
-       tp.instrs[0].l1 == 0 && tp.instrs[0].l2 == 0 && tp.instrs[0].l3 == 0 &&
-       tp.instrs[1].l1 == 0 && tp.instrs[1].l2 == 1 && tp.instrs[1].l3 == 1 &&
-       tp.instrs[2].l1 == 0 && tp.instrs[2].l2 == 2 && tp.instrs[2].l3 == 2 &&
-       tp.instrs[3].l1 == 0 && tp.instrs[3].l2 == 3 && tp.instrs[3].l3 == 3 &&
-       tp.instrs[0].mul == tp.instrs[1].mul && tp.instrs[0].mul == tp.instrs[2].mul &&
-       tp.instrs[0].mul == tp.instrs[3].mul);
-
-  if (is_layer0_scalar) {
-    const int mul = tp.instrs[0].mul;
-    const int wo0 = tp.instrs[0].w_offset;
-    const int wo1 = tp.instrs[1].w_offset;
-    const int wo2 = tp.instrs[2].w_offset;
-    const int wo3 = tp.instrs[3].w_offset;
-    // Note: for 0 x l -> l, wigner_3j(0, l, l) * path_weight = 1.0 on diagonal m2==m3
-    // Read exact diagonal factor from cg_val[cg_begin] for 100% fidelity!
-    auto x0 = node_up.groups[0];
-    auto o0 = msg.groups[0];
-    auto o1 = msg.groups[1];
-    auto o2 = msg.groups[2];
-    auto o3 = msg.groups[3];
-    const int cb0 = tp.instrs[0].cg_begin;
-    const int cb1 = tp.instrs[1].cg_begin;
-    const int cb2 = tp.instrs[2].cg_begin;
-    const int cb3 = tp.instrs[3].cg_begin;
-
-    Kokkos::parallel_for(
-        "mp::conv_tp_l0_csr", RangePolicy(0, N * mul), KOKKOS_LAMBDA(const int idx) {
-          const int dst = idx / mul;
-          const int c = idx % mul;
-          const int k0 = dst_offsets(dst);
-          const int k1 = dst_offsets(dst + 1);
-          const Net f0 = cg_val(cb0);
-          const Net f1 = cg_val(cb1);
-          const Net f2 = cg_val(cb2);
-          const Net f3 = cg_val(cb3);
-
-          Net a0 = Net(0);
-          Net a1[3] = {Net(0), Net(0), Net(0)};
-          Net a2[5] = {Net(0), Net(0), Net(0), Net(0), Net(0)};
-          Net a3[7] = {Net(0), Net(0), Net(0), Net(0), Net(0), Net(0), Net(0)};
-
-          for (int k = k0; k < k1; ++k) {
-            const int e = dst_edges(k);
-            const Net xv = x0(edge_src(e), c);
-            const Net s0 = xv * tp_w(e, wo0 + c) * f0;
-            const Net s1 = xv * tp_w(e, wo1 + c) * f1;
-            const Net s2 = xv * tp_w(e, wo2 + c) * f2;
-            const Net s3 = xv * tp_w(e, wo3 + c) * f3;
-            a0 += s0 * sh(e, 0);
-            for (int m = 0; m < 3; ++m) a1[m] += s1 * sh(e, 1 + m);
-            for (int m = 0; m < 5; ++m) a2[m] += s2 * sh(e, 4 + m);
-            for (int m = 0; m < 7; ++m) a3[m] += s3 * sh(e, 9 + m);
-          }
-
-          o0(dst, c) = a0;
-          for (int m = 0; m < 3; ++m) o1(dst * 3 + m, c) = a1[m];
-          for (int m = 0; m < 5; ++m) o2(dst * 5 + m, c) = a2[m];
-          for (int m = 0; m < 7; ++m) o3(dst * 7 + m, c) = a3[m];
-        });
-    return;
-  }
-
-  // General zero-atomic CSR path: one thread per (dst, c) per instruction!
-  for (const auto& ins : tp.instrs) {
-    const int d1 = 2 * ins.l1 + 1;
-    const int d3 = 2 * ins.l3 + 1;
-    const int sh_off = ins.l2 * ins.l2;
-    const int mul = ins.mul;
-    const int w_off = ins.w_offset;
-    const int cg_b = ins.cg_begin;
-    const int cg_e = ins.cg_end;
-    auto x1 = node_up.groups[ins.i_in1];
-    auto out_g = msg.groups[ins.i_out];
-
-    Kokkos::parallel_for(
-        "mp::conv_tp_fwd_csr", RangePolicy(0, N * mul), KOKKOS_LAMBDA(const int idx) {
-          const int dst = idx / mul;
-          const int c = idx % mul;
-          const int k0 = dst_offsets(dst);
-          const int k1 = dst_offsets(dst + 1);
-          Net acc[7] = {Net(0), Net(0), Net(0), Net(0), Net(0), Net(0), Net(0)};
-          for (int k = k0; k < k1; ++k) {
-            const int e = dst_edges(k);
-            const int src = edge_src(e);
-            const Net w = tp_w(e, w_off + c);
-            for (int t = cg_b; t < cg_e; ++t) {
-              acc[cg_m3(t)] += w * cg_val(t) * x1(src * d1 + cg_m1(t), c) *
-                               sh(e, sh_off + cg_m2(t));
-            }
-          }
-          for (int m3 = 0; m3 < d3; ++m3) out_g(dst * d3 + m3, c) = acc[m3];
-        });
-  }
-}
-
-void conv_tp_scatter_bwd(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w,
-                         const IrrepTensor& d_msg, const IrrepTensor& node_up, View2D sh,
-                         View2D tp_w, IView1D edge_src, IView1D edge_dst, IView1D src_offsets,
-                         const ConvTP& tp) {
-  for (auto& g : d_node_up.groups) Kokkos::deep_copy(g, Net(0));
-  Kokkos::deep_copy(d_sh, Net(0));
-  const int N = d_node_up.n_nodes;
-  const int E = static_cast<int>(edge_src.extent(0));
-  if (E == 0) return;
-
-  auto cg_m1 = tp.cg_m1;
-  auto cg_m2 = tp.cg_m2;
-  auto cg_m3 = tp.cg_m3;
-  auto cg_val = tp.cg_val;
-
-  // Fast fused path for Layer 0 (l1 == 0, 4 diagonal instructions; d_node_up is unused at layer 0,
-  // but we still compute it cleanly if needed with zero atomics!)
-  const bool is_layer0_scalar =
-      (tp.instrs.size() == 4 &&
-       tp.instrs[0].l1 == 0 && tp.instrs[0].l2 == 0 && tp.instrs[0].l3 == 0 &&
-       tp.instrs[1].l1 == 0 && tp.instrs[1].l2 == 1 && tp.instrs[1].l3 == 1 &&
-       tp.instrs[2].l1 == 0 && tp.instrs[2].l2 == 2 && tp.instrs[2].l3 == 2 &&
-       tp.instrs[3].l1 == 0 && tp.instrs[3].l2 == 3 && tp.instrs[3].l3 == 3 &&
-       tp.instrs[0].mul == tp.instrs[1].mul && tp.instrs[0].mul == tp.instrs[2].mul &&
-       tp.instrs[0].mul == tp.instrs[3].mul);
-
-  if (is_layer0_scalar) {
-    const int mul = tp.instrs[0].mul;
-    const int wo0 = tp.instrs[0].w_offset;
-    const int wo1 = tp.instrs[1].w_offset;
-    const int wo2 = tp.instrs[2].w_offset;
-    const int wo3 = tp.instrs[3].w_offset;
-    const int cb0 = tp.instrs[0].cg_begin;
-    const int cb1 = tp.instrs[1].cg_begin;
-    const int cb2 = tp.instrs[2].cg_begin;
-    const int cb3 = tp.instrs[3].cg_begin;
-    auto x0 = node_up.groups[0];
-    auto dm0 = d_msg.groups[0];
-    auto dm1 = d_msg.groups[1];
-    auto dm2 = d_msg.groups[2];
-    auto dm3 = d_msg.groups[3];
-
-    // 1. d_tp_w for all 4 l=0..3 outputs in ONE coalesced launch (zero atomics!)
-    Kokkos::parallel_for(
-        "mp::conv_tp_l0_bwd_w", RangePolicy(0, E * mul), KOKKOS_LAMBDA(const int idx) {
-          const int e = idx / mul;
-          const int c = idx % mul;
-          const int dst = edge_dst(e);
-          const Net xv = x0(edge_src(e), c);
-
-          d_tp_w(e, wo0 + c) = xv * cg_val(cb0) * sh(e, 0) * dm0(dst, c);
-          Net g1 = Net(0);
-          for (int m = 0; m < 3; ++m) g1 += sh(e, 1 + m) * dm1(dst * 3 + m, c);
-          d_tp_w(e, wo1 + c) = xv * cg_val(cb1) * g1;
-          Net g2 = Net(0);
-          for (int m = 0; m < 5; ++m) g2 += sh(e, 4 + m) * dm2(dst * 5 + m, c);
-          d_tp_w(e, wo2 + c) = xv * cg_val(cb2) * g2;
-          Net g3 = Net(0);
-          for (int m = 0; m < 7; ++m) g3 += sh(e, 9 + m) * dm3(dst * 7 + m, c);
-          d_tp_w(e, wo3 + c) = xv * cg_val(cb3) * g3;
-        });
-
-    // 2. d_sh for all 16 spherical harmonics in ONE fused pass over mul per edge!
-    // Uses explicit per-team scratch reduction (avoids Kokkos struct-reducer overhead on HIP).
-    const std::size_t shmem = static_cast<std::size_t>(kWarpSize) * 16 * sizeof(Net);
-    Kokkos::parallel_for(
-        "mp::conv_tp_l0_bwd_sh",
-        TeamPolicy(E, kWarpSize).set_scratch_size(0, Kokkos::PerTeam(shmem)),
-        KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
-          const int e = team.league_rank();
-          const int src = edge_src(e);
-          const int dst = edge_dst(e);
-          const int tid = team.team_rank();
-          const int nthr = team.team_size();
-          Net loc[16];
-          for (int j = 0; j < 16; ++j) loc[j] = Net(0);
-          for (int c = tid; c < mul; c += nthr) {
-            const Net xv = x0(src, c);
-            const Net w0x = tp_w(e, wo0 + c) * xv;
-            const Net w1x = tp_w(e, wo1 + c) * xv;
-            const Net w2x = tp_w(e, wo2 + c) * xv;
-            const Net w3x = tp_w(e, wo3 + c) * xv;
-            loc[0] += w0x * dm0(dst, c);
-            for (int m = 0; m < 3; ++m) loc[1 + m] += w1x * dm1(dst * 3 + m, c);
-            for (int m = 0; m < 5; ++m) loc[4 + m] += w2x * dm2(dst * 5 + m, c);
-            for (int m = 0; m < 7; ++m) loc[9 + m] += w3x * dm3(dst * 7 + m, c);
-          }
-          auto* buf = static_cast<Net*>(team.team_scratch(0).get_shmem(shmem));
-          for (int j = 0; j < 16; ++j) buf[j * nthr + tid] = loc[j];
-          team.team_barrier();
-          for (int j = tid; j < 16; j += nthr) {
-            Net s = Net(0);
-            for (int t = 0; t < nthr; ++t) s += buf[j * nthr + t];
-            const Net f = (j == 0) ? cg_val(cb0)
-                        : (j < 4)  ? cg_val(cb1)
-                        : (j < 9)  ? cg_val(cb2)
-                                   : cg_val(cb3);
-            d_sh(e, j) = f * s;
-          }
-        });
-    return;
-  }
-
-  for (const auto& ins : tp.instrs) {
-    const int d1 = 2 * ins.l1 + 1;
-    const int d2 = 2 * ins.l2 + 1;
-    const int d3 = 2 * ins.l3 + 1;
-    const int sh_off = ins.l2 * ins.l2;
-    const int mul = ins.mul;
-    const int w_off = ins.w_offset;
-    const int cg_b = ins.cg_begin;
-    const int cg_e = ins.cg_end;
-    auto x1 = node_up.groups[ins.i_in1];
-    auto dx1 = d_node_up.groups[ins.i_in1];
-    auto dmsg_g = d_msg.groups[ins.i_out];
-
-    // 1. d_tp_w (zero atomics!)
-    Kokkos::parallel_for(
-        "mp::conv_tp_bwd_w", RangePolicy(0, E * mul), KOKKOS_LAMBDA(const int idx) {
-          const int e = idx / mul;
-          const int c = idx % mul;
-          const int src = edge_src(e);
-          const int dst = edge_dst(e);
-          Net gw = Net(0);
-          for (int t = cg_b; t < cg_e; ++t) {
-            gw += cg_val(t) * x1(src * d1 + cg_m1(t), c) * sh(e, sh_off + cg_m2(t)) *
-                  dmsg_g(dst * d3 + cg_m3(t), c);
-          }
-          d_tp_w(e, w_off + c) = gw;
-        });
-
-    // 2. d_node_up via sender CSR (ZERO atomics! 1 thread per (src, c))
-    Kokkos::parallel_for(
-        "mp::conv_tp_bwd_x_csr", RangePolicy(0, N * mul), KOKKOS_LAMBDA(const int idx) {
-          const int src = idx / mul;
-          const int c = idx % mul;
-          const int e0 = src_offsets(src);
-          const int e1 = src_offsets(src + 1);
-          Net gx1[7] = {Net(0), Net(0), Net(0), Net(0), Net(0), Net(0), Net(0)};
-          for (int e = e0; e < e1; ++e) {
-            const int dst = edge_dst(e);
-            const Net w = tp_w(e, w_off + c);
-            for (int t = cg_b; t < cg_e; ++t) {
-              gx1[cg_m1(t)] += w * cg_val(t) * sh(e, sh_off + cg_m2(t)) *
-                               dmsg_g(dst * d3 + cg_m3(t), c);
-            }
-          }
-          for (int m1 = 0; m1 < d1; ++m1) dx1(src * d1 + m1, c) += gx1[m1];
-        });
-
-    // 3. d_sh: team-parallel reduction over mul (no atomics!)
-    Kokkos::parallel_for(
-        "mp::conv_tp_bwd_sh", TeamPolicy(E * d2, kWarpSize),
-        KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
-          const int idx = team.league_rank();
-          const int e = idx / d2;
-          const int m2_target = idx % d2;
-          const int src = edge_src(e);
-          const int dst = edge_dst(e);
-          Net acc = Net(0);
-          Kokkos::parallel_reduce(
-              Kokkos::TeamThreadRange(team, mul),
-              [&](const int c, Net& local) {
-                const Net w = tp_w(e, w_off + c);
-                Net s = Net(0);
-                for (int t = cg_b; t < cg_e; ++t) {
-                  if (cg_m2(t) == m2_target) {
-                    s += cg_val(t) * x1(src * d1 + cg_m1(t), c) *
-                         dmsg_g(dst * d3 + cg_m3(t), c);
-                  }
-                }
-                local += w * s;
-              },
-              acc);
-          Kokkos::single(Kokkos::PerTeam(team), [&]() {
-            d_sh(e, sh_off + m2_target) += acc;
-          });
-        });
-  }
-}
-
-// --- Symmetric Contraction (Agnostic, register-resident per (node, c)) -------
-
-void sym_contraction_fwd(IrrepTensor& out, const IrrepTensor& msg, const ProductBasisBlock& pb) {
-  const int N = msg.n_nodes;
-  if (N == 0) return;
-
-  // msg has groups 0..lmax (for MACE-POLAR-1: 4 groups, l = 0,1,2,3 -> 16 angular entries)
   const int n_groups = msg.spec.num_groups();
-  if (n_groups != 4) throw std::runtime_error("sym_contraction expects lmax=3 (4 groups)");
+  if (n_groups < 1 || n_groups > 4)
+    throw std::runtime_error("sym_contraction supports lmax in 0..3 (1..4 groups)");
   auto g0 = msg.groups[0];
-  auto g1 = msg.groups[1];
-  auto g2 = msg.groups[2];
-  auto g3 = msg.groups[3];
+  auto g1 = (n_groups > 1) ? msg.groups[1] : g0;
+  auto g2 = (n_groups > 2) ? msg.groups[2] : g0;
+  auto g3 = (n_groups > 3) ? msg.groups[3] : g0;
+  const bool agnostic = pb.use_agnostic_product;
 
   for (std::size_t ci = 0; ci < pb.contractions.size(); ++ci) {
     const auto& sc = pb.contractions[ci];
     const int C = sc.num_features;
     const int m_dim = sc.m_dim;
+    const int n_ord = static_cast<int>(sc.orders.size());
+    if (n_ord < 1 || n_ord > 3)
+      throw std::runtime_error("sym_contraction supports correlation in 1..3");
     auto out_g = out.groups[ci];
 
-    // Expect orders nu=1, 2, 3
-    if (sc.orders.size() != 3)
-      throw std::runtime_error("sym_contraction expects correlation=3");
     const auto& o1 = sc.orders[0];
-    const auto& o2 = sc.orders[1];
-    const auto& o3 = sc.orders[2];
+    const auto& o2 = (n_ord >= 2) ? sc.orders[1] : o1;
+    const auto& o3 = (n_ord >= 3) ? sc.orders[2] : o1;
+    const int n1 = o1.n_terms;
+    const int n2 = (n_ord >= 2) ? o2.n_terms : 0;
+    const int n3 = (n_ord >= 3) ? o3.n_terms : 0;
+    auto pk1 = o1.packed, pk2 = o2.packed, pk3 = o3.packed;
+    auto w1 = o1.w_eff, w2 = o2.w_eff, w3 = o3.w_eff;
 
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    const int n_tiles = (C + SymFwdShmemFunctor::kTileC - 1) / SymFwdShmemFunctor::kTileC;
+    SymFwdShmemFunctor fn{n_tiles, C, m_dim, n_groups, n_ord, n1, n2, n3, agnostic,
+                          g0, g1, g2, g3, out_g, w1, w2, w3, species, pk1, pk2, pk3};
+    Kokkos::parallel_for("mp::sym_fwd_sm", SymTileTeamPolicy(N * n_tiles, SymFwdShmemFunctor::kTileC), fn);
+    continue;
+#endif
     Kokkos::parallel_for(
         "mp::sym_fwd", RangePolicy(0, N * C), KOKKOS_LAMBDA(const int idx) {
           const int n = idx / C;
           const int c = idx % C;
+          const int s = agnostic ? 0 : species(n);
           Net x[16];
           x[0] = g0(n, c);
-          x[1] = g1(n * 3 + 0, c);
-          x[2] = g1(n * 3 + 1, c);
-          x[3] = g1(n * 3 + 2, c);
-          for (int m = 0; m < 5; ++m) x[4 + m] = g2(n * 5 + m, c);
-          for (int m = 0; m < 7; ++m) x[9 + m] = g3(n * 7 + m, c);
+          if (n_groups > 1) {
+            x[1] = g1(n * 3 + 0, c);
+            x[2] = g1(n * 3 + 1, c);
+            x[3] = g1(n * 3 + 2, c);
+          }
+          if (n_groups > 2) {
+            for (int m = 0; m < 5; ++m) x[4 + m] = g2(n * 5 + m, c);
+          }
+          if (n_groups > 3) {
+            for (int m = 0; m < 7; ++m) x[9 + m] = g3(n * 7 + m, c);
+          }
 
           Net acc[7] = {Net(0), Net(0), Net(0), Net(0), Net(0), Net(0), Net(0)};
-          for (int t = 0; t < o1.n_terms; ++t) {
-            acc[o1.m(t)] += o1.w_eff(t, c) * x[o1.i0(t)];
+          const int off1 = s * n1;
+          for (int t = 0; t < n1; ++t) {
+            const int pk = pk1(t);
+            acc[pk & 0xFF] += w1(off1 + t, c) * x[(pk >> 8) & 0xFF];
           }
-          for (int t = 0; t < o2.n_terms; ++t) {
-            acc[o2.m(t)] += o2.w_eff(t, c) * x[o2.i0(t)] * x[o2.i1(t)];
+          if (n_ord >= 2) {
+            const int off2 = s * n2;
+            for (int t = 0; t < n2; ++t) {
+              const int pk = pk2(t);
+              acc[pk & 0xFF] += w2(off2 + t, c) * x[(pk >> 8) & 0xFF] * x[(pk >> 16) & 0xFF];
+            }
           }
-          for (int t = 0; t < o3.n_terms; ++t) {
-            acc[o3.m(t)] += o3.w_eff(t, c) * x[o3.i0(t)] * x[o3.i1(t)] * x[o3.i2(t)];
+          if (n_ord >= 3) {
+            const int off3 = s * n3;
+            for (int t = 0; t < n3; ++t) {
+              const int pk = pk3(t);
+              acc[pk & 0xFF] += w3(off3 + t, c) * x[(pk >> 8) & 0xFF] * x[(pk >> 16) & 0xFF] *
+                                x[(pk >> 24) & 0xFF];
+            }
           }
           for (int m = 0; m < m_dim; ++m) out_g(n * m_dim + m, c) = acc[m];
         });
@@ -895,40 +925,63 @@ void sym_contraction_fwd(IrrepTensor& out, const IrrepTensor& msg, const Product
 }
 
 void sym_contraction_bwd(IrrepTensor& d_msg, const IrrepTensor& d_out, const IrrepTensor& msg,
-                         const ProductBasisBlock& pb) {
+                         IView1D species, const ProductBasisBlock& pb) {
   const int N = msg.n_nodes;
-  for (auto& g : d_msg.groups) Kokkos::deep_copy(g, Net(0));
+  for (auto& g : d_msg.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
   if (N == 0) return;
 
+  const int n_groups = msg.spec.num_groups();
   auto g0 = msg.groups[0];
-  auto g1 = msg.groups[1];
-  auto g2 = msg.groups[2];
-  auto g3 = msg.groups[3];
+  auto g1 = (n_groups > 1) ? msg.groups[1] : g0;
+  auto g2 = (n_groups > 2) ? msg.groups[2] : g0;
+  auto g3 = (n_groups > 3) ? msg.groups[3] : g0;
   auto dg0 = d_msg.groups[0];
-  auto dg1 = d_msg.groups[1];
-  auto dg2 = d_msg.groups[2];
-  auto dg3 = d_msg.groups[3];
+  auto dg1 = (n_groups > 1) ? d_msg.groups[1] : dg0;
+  auto dg2 = (n_groups > 2) ? d_msg.groups[2] : dg0;
+  auto dg3 = (n_groups > 3) ? d_msg.groups[3] : dg0;
+  const bool agnostic = pb.use_agnostic_product;
 
   for (std::size_t ci = 0; ci < pb.contractions.size(); ++ci) {
     const auto& sc = pb.contractions[ci];
     const int C = sc.num_features;
     const int m_dim = sc.m_dim;
+    const int n_ord = static_cast<int>(sc.orders.size());
     auto dout_g = d_out.groups[ci];
     const auto& o1 = sc.orders[0];
-    const auto& o2 = sc.orders[1];
-    const auto& o3 = sc.orders[2];
+    const auto& o2 = (n_ord >= 2) ? sc.orders[1] : o1;
+    const auto& o3 = (n_ord >= 3) ? sc.orders[2] : o1;
+    const int n1 = o1.n_terms;
+    const int n2 = (n_ord >= 2) ? o2.n_terms : 0;
+    const int n3 = (n_ord >= 3) ? o3.n_terms : 0;
+    auto pk1 = o1.packed, pk2 = o2.packed, pk3 = o3.packed;
+    auto w1 = o1.w_eff, w2 = o2.w_eff, w3 = o3.w_eff;
 
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    const int n_tiles = (C + SymBwdShmemFunctor::kTileC - 1) / SymBwdShmemFunctor::kTileC;
+    SymBwdShmemFunctor fn{n_tiles, C, m_dim, n_groups, n_ord, n1, n2, n3, agnostic,
+                          g0, g1, g2, g3, dg0, dg1, dg2, dg3, dout_g, w1, w2, w3,
+                          species, pk1, pk2, pk3};
+    Kokkos::parallel_for("mp::sym_bwd_sm", SymTileTeamPolicy(N * n_tiles, SymBwdShmemFunctor::kTileC), fn);
+    continue;
+#endif
     Kokkos::parallel_for(
         "mp::sym_bwd", RangePolicy(0, N * C), KOKKOS_LAMBDA(const int idx) {
           const int n = idx / C;
           const int c = idx % C;
+          const int s = agnostic ? 0 : species(n);
           Net x[16];
           x[0] = g0(n, c);
-          x[1] = g1(n * 3 + 0, c);
-          x[2] = g1(n * 3 + 1, c);
-          x[3] = g1(n * 3 + 2, c);
-          for (int m = 0; m < 5; ++m) x[4 + m] = g2(n * 5 + m, c);
-          for (int m = 0; m < 7; ++m) x[9 + m] = g3(n * 7 + m, c);
+          if (n_groups > 1) {
+            x[1] = g1(n * 3 + 0, c);
+            x[2] = g1(n * 3 + 1, c);
+            x[3] = g1(n * 3 + 2, c);
+          }
+          if (n_groups > 2) {
+            for (int m = 0; m < 5; ++m) x[4 + m] = g2(n * 5 + m, c);
+          }
+          if (n_groups > 3) {
+            for (int m = 0; m < 7; ++m) x[9 + m] = g3(n * 7 + m, c);
+          }
 
           Net go[7];
           for (int m = 0; m < m_dim; ++m) go[m] = dout_g(n * m_dim + m, c);
@@ -936,32 +989,48 @@ void sym_contraction_bwd(IrrepTensor& d_msg, const IrrepTensor& d_out, const Irr
           Net dx[16];
           for (int k = 0; k < 16; ++k) dx[k] = Net(0);
 
-          for (int t = 0; t < o1.n_terms; ++t) {
-            dx[o1.i0(t)] += go[o1.m(t)] * o1.w_eff(t, c);
+          const int off1 = s * n1;
+          for (int t = 0; t < n1; ++t) {
+            const int pk = pk1(t);
+            dx[(pk >> 8) & 0xFF] += go[pk & 0xFF] * w1(off1 + t, c);
           }
-          for (int t = 0; t < o2.n_terms; ++t) {
-            const Net gw = go[o2.m(t)] * o2.w_eff(t, c);
-            const int a = o2.i0(t);
-            const int b = o2.i1(t);
-            dx[a] += gw * x[b];
-            dx[b] += gw * x[a];
+          if (n_ord >= 2) {
+            const int off2 = s * n2;
+            for (int t = 0; t < n2; ++t) {
+              const int pk = pk2(t);
+              const Net gw = go[pk & 0xFF] * w2(off2 + t, c);
+              const int a = (pk >> 8) & 0xFF;
+              const int b = (pk >> 16) & 0xFF;
+              dx[a] += gw * x[b];
+              dx[b] += gw * x[a];
+            }
           }
-          for (int t = 0; t < o3.n_terms; ++t) {
-            const Net gw = go[o3.m(t)] * o3.w_eff(t, c);
-            const int a = o3.i0(t);
-            const int b = o3.i1(t);
-            const int d = o3.i2(t);
-            dx[a] += gw * x[b] * x[d];
-            dx[b] += gw * x[a] * x[d];
-            dx[d] += gw * x[a] * x[b];
+          if (n_ord >= 3) {
+            const int off3 = s * n3;
+            for (int t = 0; t < n3; ++t) {
+              const int pk = pk3(t);
+              const Net gw = go[pk & 0xFF] * w3(off3 + t, c);
+              const int a = (pk >> 8) & 0xFF;
+              const int b = (pk >> 16) & 0xFF;
+              const int d = (pk >> 24) & 0xFF;
+              dx[a] += gw * x[b] * x[d];
+              dx[b] += gw * x[a] * x[d];
+              dx[d] += gw * x[a] * x[b];
+            }
           }
 
           dg0(n, c) += dx[0];
-          dg1(n * 3 + 0, c) += dx[1];
-          dg1(n * 3 + 1, c) += dx[2];
-          dg1(n * 3 + 2, c) += dx[3];
-          for (int m = 0; m < 5; ++m) dg2(n * 5 + m, c) += dx[4 + m];
-          for (int m = 0; m < 7; ++m) dg3(n * 7 + m, c) += dx[9 + m];
+          if (n_groups > 1) {
+            dg1(n * 3 + 0, c) += dx[1];
+            dg1(n * 3 + 1, c) += dx[2];
+            dg1(n * 3 + 2, c) += dx[3];
+          }
+          if (n_groups > 2) {
+            for (int m = 0; m < 5; ++m) dg2(n * 5 + m, c) += dx[4 + m];
+          }
+          if (n_groups > 3) {
+            for (int m = 0; m < 7; ++m) dg3(n * 7 + m, c) += dx[9 + m];
+          }
         });
   }
 }

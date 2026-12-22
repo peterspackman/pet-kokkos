@@ -3,6 +3,7 @@ add_library(mace_polar STATIC
     gemm.cpp
     neighbors.cpp
     checkpoint.cpp
+    conv_tp.cpp
     ops.cpp
     electrostatics.cpp
     calculator.cpp
