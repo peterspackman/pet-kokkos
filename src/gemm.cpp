@@ -1,6 +1,8 @@
 #include "mace_polar/gemm.hpp"
 
+#include <atomic>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 
 #if defined(KOKKOS_ENABLE_CUDA)
@@ -15,8 +17,8 @@ namespace mace_polar {
 
 namespace {
 
-GemmMode& global_gemm_mode() {
-  static GemmMode m = [] {
+std::atomic<GemmMode>& global_gemm_mode() {
+  static std::atomic<GemmMode> m = [] {
     if (const char* e = std::getenv("MACE_POLAR_TF32"); e && e[0] == '1')
       return GemmMode::TF32;
     return GemmMode::Native;
@@ -24,29 +26,99 @@ GemmMode& global_gemm_mode() {
   return m;
 }
 
+thread_local std::optional<GemmMode> tls_gemm_mode;
+
+GemmMode active_gemm_mode() {
+  return tls_gemm_mode.has_value() ? *tls_gemm_mode : global_gemm_mode().load(std::memory_order_relaxed);
+}
+
 #if defined(KOKKOS_ENABLE_CUDA)
+struct CublasState {
+  std::mutex mtx;
+  cublasHandle_t handle = nullptr;
+  cudaStream_t last_stream = nullptr;
+  cublasMath_t last_math = CUBLAS_DEFAULT_MATH;
+  bool hook_registered = false;
+};
+
+CublasState& cublas_state() {
+  static CublasState st;
+  return st;
+}
+
 cublasHandle_t get_cublas_handle() {
-  static cublasHandle_t h = [] {
-    cublasHandle_t hh = nullptr;
-    if (cublasCreate(&hh) != CUBLAS_STATUS_SUCCESS)
+  auto& st = cublas_state();
+  std::lock_guard<std::mutex> lk(st.mtx);
+  if (!st.handle) {
+    if (cublasCreate(&st.handle) != CUBLAS_STATUS_SUCCESS)
       throw std::runtime_error("cublasCreate failed");
-    return hh;
-  }();
-  cublasSetStream(h, ExecSpace().cuda_stream());
-  cublasSetMathMode(h, global_gemm_mode() == GemmMode::TF32 ? CUBLAS_TF32_TENSOR_OP_MATH
-                                                            : CUBLAS_DEFAULT_MATH);
-  return h;
+    st.last_stream = nullptr;
+    st.last_math = CUBLAS_DEFAULT_MATH;
+    if (!st.hook_registered) {
+      st.hook_registered = true;
+      Kokkos::push_finalize_hook([]() {
+        auto& s = cublas_state();
+        std::lock_guard<std::mutex> g(s.mtx);
+        if (s.handle) {
+          cublasDestroy(s.handle);
+          s.handle = nullptr;
+          s.last_stream = nullptr;
+        }
+      });
+    }
+  }
+  const cudaStream_t stream = ExecSpace().cuda_stream();
+  if (stream != st.last_stream) {
+    cublasSetStream(st.handle, stream);
+    st.last_stream = stream;
+  }
+  const cublasMath_t math =
+      (active_gemm_mode() == GemmMode::TF32) ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
+  if (math != st.last_math) {
+    cublasSetMathMode(st.handle, math);
+    st.last_math = math;
+  }
+  return st.handle;
 }
 #elif defined(KOKKOS_ENABLE_HIP)
+struct RocblasState {
+  std::mutex mtx;
+  rocblas_handle handle = nullptr;
+  hipStream_t last_stream = nullptr;
+  bool hook_registered = false;
+};
+
+RocblasState& rocblas_state() {
+  static RocblasState st;
+  return st;
+}
+
 rocblas_handle get_rocblas_handle() {
-  static rocblas_handle h = [] {
-    rocblas_handle hh = nullptr;
-    if (rocblas_create_handle(&hh) != rocblas_status_success)
+  auto& st = rocblas_state();
+  std::lock_guard<std::mutex> lk(st.mtx);
+  if (!st.handle) {
+    if (rocblas_create_handle(&st.handle) != rocblas_status_success)
       throw std::runtime_error("rocblas_create_handle failed");
-    return hh;
-  }();
-  rocblas_set_stream(h, ExecSpace().hip_stream());
-  return h;
+    st.last_stream = nullptr;
+    if (!st.hook_registered) {
+      st.hook_registered = true;
+      Kokkos::push_finalize_hook([]() {
+        auto& s = rocblas_state();
+        std::lock_guard<std::mutex> g(s.mtx);
+        if (s.handle) {
+          rocblas_destroy_handle(s.handle);
+          s.handle = nullptr;
+          s.last_stream = nullptr;
+        }
+      });
+    }
+  }
+  const hipStream_t stream = ExecSpace().hip_stream();
+  if (stream != st.last_stream) {
+    rocblas_set_stream(st.handle, stream);
+    st.last_stream = stream;
+  }
+  return st.handle;
 }
 #endif
 
@@ -124,8 +196,14 @@ void gemm_dispatch(Kokkos::View<T**, LR, MemSpace> C, Kokkos::View<T**, LR, MemS
 
 }  // namespace
 
-void set_gemm_mode(GemmMode mode) { global_gemm_mode() = mode; }
-GemmMode get_gemm_mode() { return global_gemm_mode(); }
+void set_gemm_mode(GemmMode mode) { global_gemm_mode().store(mode, std::memory_order_relaxed); }
+GemmMode get_gemm_mode() { return active_gemm_mode(); }
+
+ScopedGemmMode::ScopedGemmMode(std::optional<GemmMode> mode) : prev_(tls_gemm_mode) {
+  if (mode.has_value()) tls_gemm_mode = mode;
+}
+
+ScopedGemmMode::~ScopedGemmMode() { tls_gemm_mode = prev_; }
 
 void gemm(View2D C, View2D A, View2D B, Net alpha, Net beta, bool transA, bool transB) {
   gemm_dispatch<Net>(C, A, B, alpha, beta, transA, transB);

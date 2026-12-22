@@ -16,10 +16,15 @@ struct Options {
   // GEMM execution mode: Native (exact FP32/FP64) or TF32 (CUDA Tensor Cores, ~0.1 meV/atom).
   // Unset respects MACE_POLAR_TF32=1, else Native.
   std::optional<GemmMode> gemm;
+  // Enable Verlet-skin candidate neighbor caching across calls (disable for unrelated batches).
+  bool cache_neighbors = true;
+  // Verlet skin thickness in Angstrom (<= 0 disables skin caching; default 0.5).
+  double neighbor_skin = 0.5;
 };
 
 // Device-resident batched geometry for stepping loops (e.g. klasp::device_relax, MD).
 // Update pos [Ntot, 3] and scell [B, 9] in place on device between compute_device() calls.
+// Views returned by stage() are standalone owned Kokkos views (do not alias Calculator::ws).
 struct DeviceGeom {
   RView2D pos;        // [Ntot, 3] Cartesian, Angstrom
   IView1D sid;        // [Ntot] owning structure index
@@ -33,21 +38,25 @@ struct DeviceGeom {
   RView2D ext_field;  // [B, 3] external electric field, V/A
   int Ntot = 0;
   int B = 0;
+  bool staged = false;
 };
 
 // Device-resident evaluation outputs (views owned by Calculator's Workspace, valid until next call).
 struct DeviceResults {
-  RView1D energy;   // [B] total energy (eV)
-  RView2D forces;   // [Ntot, 3] F = -dE/dr (eV/A)
-  RView2D virial;   // [B, 6] W = -dE/d(strain), Voigt [xx, yy, zz, xy, xz, yz] (eV)
-  RView1D charges;  // [Ntot] total atomic charge
-  RView2D dipole;   // [B, 3] total dipole (e*A)
+  RView1D energy;           // [B] total energy (eV)
+  RView1D per_atom_energy;  // [Ntot] per-atom short-range energy (eV; exact for non-polar models)
+  RView2D forces;           // [Ntot, 3] F = -dE/dr (eV/A)
+  RView2D dEdstrain;        // [B, 6] dE/d(strain), Voigt [xx, yy, zz, xy, xz, yz] (eV)
+  RView2D virial;           // [B, 6] W = -dE/d(strain), Voigt [xx, yy, zz, xy, xz, yz] (eV)
+  RView1D charges;          // [Ntot] total atomic charge
+  RView2D dipole;           // [B, 3] total dipole (e*A)
 };
 
 // Evaluation results on host for a batch of B structures (Ntot atoms total).
 // Units: Angstrom, eV, eV/A, eV/A^3 (matching PyTorch PolarMACE / ASE).
 struct Results {
   std::vector<double> energy;                // [B] total energy (eV)
+  std::vector<double> per_atom_energy;       // [Ntot] per-atom energy (eV; non-polar models)
   std::vector<double> interaction_energy;    // [B] short-range interaction energy (eV)
   std::vector<double> electrostatic_energy;  // [B] Coulomb GTO energy (eV)
   std::vector<double> electron_energy;       // [B] local electron energy (eV)
@@ -80,8 +89,12 @@ class Calculator {
 
   // Stage a batch of structures on device for zero-host-copy stepping loops.
   DeviceGeom stage(const std::vector<System>& systems) const;
-  // Evaluate staged device geometry; forces/virial/energy remain on device.
+  // Evaluate staged device geometry; forces/virial/energy remain on device (zero D2H copy on hit).
   DeviceResults compute_device(const DeviceGeom& geom, bool compute_forces = true) const;
+
+  // Query or release internal grow-only Workspace & caches (e.g. after evaluating a huge structure).
+  std::size_t workspace_bytes() const;
+  void release_workspace() const;
 
   const Model& model() const;
   double cutoff() const;

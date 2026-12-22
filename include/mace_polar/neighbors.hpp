@@ -53,6 +53,7 @@ struct BatchedGraph {
 // turning steady-state neighbor list construction into a single O(E_cand) device filter pass!
 struct NeighborCache {
   bool valid = false;
+  bool device_refs_valid = false;
   double r_max = 0.0;
   double skin = 0.5;
   int n_graphs = 0;
@@ -68,6 +69,15 @@ struct NeighborCache {
   std::vector<double> ref_diam;
   std::vector<double> ref_positions;
 
+  // Device snapshots for zero-host-copy Verlet validity checks in compute_device()
+  RView2D d_ref_pos;        // [n_atoms, 3]
+  RView2D d_ref_cells;      // [n_graphs, 9]
+  RView2D d_ref_inv_cells;  // [n_graphs, 9]
+  RView1D d_ref_diam;       // [n_graphs]
+  IView1D d_soff;           // [n_graphs]
+  IView1D d_scnt;           // [n_graphs]
+  IView1D d_sper;           // [n_graphs]
+
   IView1D species;       // [n_atoms]
   IView1D batch;         // [n_atoms]
   IView1D cand_src_off;  // [n_atoms + 1]
@@ -81,6 +91,19 @@ BatchedGraph build_batched_graph(Workspace& ws,
                                  const std::vector<System>& systems,
                                  const std::vector<int>& z_to_species,
                                  double r_max,
-                                 NeighborCache* cache = nullptr);
+                                 NeighborCache* cache = nullptr,
+                                 double skin = -1.0);
+
+// Zero-copy device-resident batched neighbor list builder for DeviceGeom stepping loops.
+// On Verlet cache hit, performs only a single device reduction and O(E_cand) device filter.
+BatchedGraph build_batched_graph_device(Workspace& ws,
+                                        int B, int Ntot,
+                                        RView2D pos, IView1D sid, IView1D spec,
+                                        IView1D soff, IView1D scnt, IView1D sper,
+                                        RView2D scell,
+                                        double r_max,
+                                        NeighborCache* cache = nullptr,
+                                        double skin = -1.0,
+                                        bool need_host_cells = false);
 
 }  // namespace mace_polar

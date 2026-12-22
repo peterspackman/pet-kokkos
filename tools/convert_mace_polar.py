@@ -550,7 +550,10 @@ def export_symmetric_contraction(
             }
         )
     return {
-        "use_agnostic_product": bool(getattr(module, "use_agnostic_product", False)),
+        "use_agnostic_product": bool(
+            getattr(module, "use_agnostic_product", False)
+            or all(o["num_elements"] == 1 for c in contractions_meta for o in c["orders"])
+        ),
         "use_sc": bool(getattr(module, "use_sc", True)),
         "irreps_in": irreps_to_list(sc.irreps_in),
         "irreps_out": irreps_to_list(sc.irreps_out),
@@ -621,10 +624,26 @@ def export_readout(
             "act": "silu",
             "act_cst": act_cst,
         }
-        if hasattr(module, "linear_mid"):
-            out["linear_mid"] = export_linear(
-                module.linear_mid, f"{prefix}.linear_mid", tensors, dtype
-            )
+        if hasattr(module, "linear_mid") and module.linear_mid is not None:
+            lmid = export_linear(module.linear_mid, f"{prefix}.linear_mid", tensors, dtype)
+            if num_heads > 1:
+                h_tot_m = lmid["irreps_in"][0]["mul"]
+                assert h_tot_m % num_heads == 0
+                h_sub_m = h_tot_m // num_heads
+                ms0, ms1 = head_idx * h_sub_m, (head_idx + 1) * h_sub_m
+                lmid["irreps_in"][0]["mul"] = h_sub_m
+                lmid["irreps_out"][0]["mul"] = h_sub_m
+                lmid["dim_in"] = h_sub_m
+                lmid["dim_out"] = h_sub_m
+                for ins in lmid["instructions"]:
+                    tensors[ins["weight"]] = np.ascontiguousarray(
+                        tensors[ins["weight"]][ms0:ms1, ms0:ms1]
+                    )
+                    ins["mul_in"] = h_sub_m
+                    ins["mul_out"] = h_sub_m
+                for bi in lmid.get("biases", []):
+                    tensors[bi["bias"]] = np.ascontiguousarray(tensors[bi["bias"]][ms0:ms1])
+            out["linear_mid"] = lmid
         return out
     if cls_name == "GeneralNonLinearBiasReadoutBlock":
         return {
@@ -788,7 +807,13 @@ def convert_model(
                 "RealAgnosticDensityInteractionBlock": "agnostic_density",
                 "RealAgnosticDensityResidualInteractionBlock": "agnostic_density_residual",
             }
-            is_species_skip = type(inter.skip_tp).__name__ != "Linear"
+            if "cuequivariance" in type(inter.skip_tp).__module__ or "cuequivariance" in type(inter.conv_tp).__module__:
+                raise ValueError(
+                    "cuequivariance_torch modules are not directly exportable; load the model with enable_cueq=False"
+                )
+            is_species_skip = (
+                hasattr(inter.skip_tp, "irreps_in2") and len(inter.skip_tp.irreps_in2) > 0
+            )
             inter_meta = {
                 "type": cls_name,
                 "kind": kind_map[cls_name],
@@ -832,25 +857,27 @@ def convert_model(
         layers_meta.append(layer_meta)
 
     # ScaleShift (optional; scalar or per-species / per-head)
+    if getattr(model, "use_embedding_readout", False) or (
+        hasattr(model, "embedding_readout") and model.embedding_readout is not None
+    ):
+        raise ValueError("Models with use_embedding_readout=True are not yet supported by convert_mace_polar.py")
     if hasattr(model, "scale_shift") and model.scale_shift is not None:
         sc_t = model.scale_shift.scale.detach().cpu().to(torch.float64)
         sh_t = model.scale_shift.shift.detach().cpu().to(torch.float64)
-        if sc_t.ndim == 0 or sc_t.numel() == 1:
-            scale_arr = np.full(num_elements, float(sc_t.reshape(-1)[0].item()), dtype=np.float64)
-        elif sc_t.numel() == num_heads:
-            scale_arr = np.full(num_elements, float(sc_t.reshape(-1)[head_idx].item()), dtype=np.float64)
-        elif sc_t.numel() == num_elements:
-            scale_arr = sc_t.reshape(-1).numpy()
-        else:
-            scale_arr = sc_t[head_idx].reshape(-1).numpy()
-        if sh_t.ndim == 0 or sh_t.numel() == 1:
-            shift_arr = np.full(num_elements, float(sh_t.reshape(-1)[0].item()), dtype=np.float64)
-        elif sh_t.numel() == num_heads:
-            shift_arr = np.full(num_elements, float(sh_t.reshape(-1)[head_idx].item()), dtype=np.float64)
-        elif sh_t.numel() == num_elements:
-            shift_arr = sh_t.reshape(-1).numpy()
-        else:
-            shift_arr = sh_t[head_idx].reshape(-1).numpy()
+
+        def resolve_ss(t: torch.Tensor) -> np.ndarray:
+            if t.ndim == 0 or t.numel() == 1:
+                return np.full(num_elements, float(t.reshape(-1)[0].item()), dtype=np.float64)
+            if t.ndim == 2 and t.shape[0] == num_heads and t.shape[1] == num_elements:
+                return t[head_idx].reshape(-1).numpy()
+            if num_heads > 1 and t.ndim == 1 and t.shape[0] == num_heads:
+                return np.full(num_elements, float(t[head_idx].item()), dtype=np.float64)
+            if t.numel() == num_elements:
+                return t.reshape(-1).numpy()
+            return t[head_idx].reshape(-1).numpy()
+
+        scale_arr = resolve_ss(sc_t)
+        shift_arr = resolve_ss(sh_t)
     else:
         scale_arr = np.ones(num_elements, dtype=np.float64)
         shift_arr = np.zeros(num_elements, dtype=np.float64)

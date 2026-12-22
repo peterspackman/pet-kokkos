@@ -4,6 +4,18 @@ target_link_libraries(test_golden PRIVATE mace_polar::mace_polar nlohmann_json::
 add_executable(test_fd test_fd.cpp)
 target_link_libraries(test_fd PRIVATE mace_polar::mace_polar nlohmann_json::nlohmann_json mace_polar_warnings)
 
+add_executable(test_edge_cases test_edge_cases.cpp)
+target_link_libraries(test_edge_cases PRIVATE mace_polar::mace_polar mace_polar_warnings)
+if(EXISTS "${PROJECT_SOURCE_DIR}/models/mace-polar-1-s.safetensors" AND
+   EXISTS "${PROJECT_SOURCE_DIR}/models/mace-off23-small.safetensors")
+    add_test(NAME edge_cases
+        COMMAND test_edge_cases
+            "${PROJECT_SOURCE_DIR}/models/mace-polar-1-s.json"
+            "${PROJECT_SOURCE_DIR}/models/mace-polar-1-s.safetensors"
+            "${PROJECT_SOURCE_DIR}/models/mace-off23-small.json"
+            "${PROJECT_SOURCE_DIR}/models/mace-off23-small.safetensors")
+endif()
+
 add_test(NAME golden_polar_1_s
     COMMAND test_golden
         "${PROJECT_SOURCE_DIR}/models/mace-polar-1-s.json"

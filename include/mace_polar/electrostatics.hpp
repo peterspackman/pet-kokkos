@@ -38,6 +38,7 @@ struct KSpaceGeometry {
 };
 
 KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const PolarParams& p);
+void update_kspace_trig(KSpaceGeometry& kg, const BatchedGraph& g);
 
 // Forward GTO electrostatic features for a single spin channel.
 void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedGraph& g,

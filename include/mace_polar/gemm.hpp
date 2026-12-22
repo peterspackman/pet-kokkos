@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "mace_polar/kokkos.hpp"
 
 namespace mace_polar {
@@ -8,6 +10,18 @@ enum class GemmMode { Native, TF32 };
 
 void set_gemm_mode(GemmMode mode);
 GemmMode get_gemm_mode();
+
+// RAII thread-local override for per-Calculator GemmMode without mutating process-global state.
+class ScopedGemmMode {
+ public:
+  explicit ScopedGemmMode(std::optional<GemmMode> mode);
+  ~ScopedGemmMode();
+  ScopedGemmMode(const ScopedGemmMode&) = delete;
+  ScopedGemmMode& operator=(const ScopedGemmMode&) = delete;
+
+ private:
+  std::optional<GemmMode> prev_;
+};
 
 // Row-major GEMM on MemSpace:
 //   C = alpha * op(A) * op(B) + beta * C

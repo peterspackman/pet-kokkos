@@ -370,6 +370,16 @@ void species_equiv_linear_fwd(Workspace& ws, IrrepTensor& out, const IrrepTensor
   std::vector<bool> written(G_out, accumulate);
   const bool use_gemm =
       (buckets != nullptr && buckets->n_nodes == N && !buckets->active_species.empty() && N >= 32);
+  if (use_gemm && N > 0) {
+    int max_x = 0, max_y = 0;
+    for (const auto& ins : lin.instrs) {
+      const int dim = 2 * ins.l + 1;
+      max_x = std::max(max_x, N * dim * ins.mul_in);
+      max_y = std::max(max_y, N * dim * ins.mul_out);
+    }
+    if (max_x > 0) ws.n1("mp:sp_xb", max_x);
+    if (max_y > 0) ws.n1("mp:sp_yb", max_y);
+  }
 
   for (const auto& ins : lin.instrs) {
     const int dim = 2 * ins.l + 1;
@@ -441,6 +451,16 @@ void species_equiv_linear_bwd(Workspace& ws, IrrepTensor& d_in, const IrrepTenso
   std::vector<bool> written(G_in, accumulate);
   const bool use_gemm =
       (buckets != nullptr && buckets->n_nodes == N && !buckets->active_species.empty() && N >= 32);
+  if (use_gemm && N > 0) {
+    int max_dy = 0, max_dx = 0;
+    for (const auto& ins : lin.instrs) {
+      const int dim = 2 * ins.l + 1;
+      max_dy = std::max(max_dy, N * dim * ins.mul_out);
+      max_dx = std::max(max_dx, N * dim * ins.mul_in);
+    }
+    if (max_dy > 0) ws.n1("mp:sp_dyb", max_dy);
+    if (max_dx > 0) ws.n1("mp:sp_dxb", max_dx);
+  }
 
   for (const auto& ins : lin.instrs) {
     const int dim = 2 * ins.l + 1;
@@ -872,9 +892,11 @@ void sym_contraction_fwd(IrrepTensor& out, const IrrepTensor& msg, IView1D speci
     auto pk1 = o1.packed, pk2 = o2.packed, pk3 = o3.packed;
     auto w1 = o1.w_eff, w2 = o2.w_eff, w3 = o3.w_eff;
 
+    const bool agn_ci =
+        agnostic || (o1.num_elements == 1 && o2.num_elements == 1 && o3.num_elements == 1);
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     const int n_tiles = (C + SymFwdShmemFunctor::kTileC - 1) / SymFwdShmemFunctor::kTileC;
-    SymFwdShmemFunctor fn{n_tiles, C, m_dim, n_groups, n_ord, n1, n2, n3, agnostic,
+    SymFwdShmemFunctor fn{n_tiles, C, m_dim, n_groups, n_ord, n1, n2, n3, agn_ci,
                           g0, g1, g2, g3, out_g, w1, w2, w3, species, pk1, pk2, pk3};
     Kokkos::parallel_for("mp::sym_fwd_sm", SymTileTeamPolicy(N * n_tiles, SymFwdShmemFunctor::kTileC), fn);
     continue;
@@ -883,7 +905,7 @@ void sym_contraction_fwd(IrrepTensor& out, const IrrepTensor& msg, IView1D speci
         "mp::sym_fwd", RangePolicy(0, N * C), KOKKOS_LAMBDA(const int idx) {
           const int n = idx / C;
           const int c = idx % C;
-          const int s = agnostic ? 0 : species(n);
+          const int s = agn_ci ? 0 : species(n);
           Net x[16];
           x[0] = g0(n, c);
           if (n_groups > 1) {
@@ -956,9 +978,11 @@ void sym_contraction_bwd(IrrepTensor& d_msg, const IrrepTensor& d_out, const Irr
     auto pk1 = o1.packed, pk2 = o2.packed, pk3 = o3.packed;
     auto w1 = o1.w_eff, w2 = o2.w_eff, w3 = o3.w_eff;
 
+    const bool agn_ci =
+        agnostic || (o1.num_elements == 1 && o2.num_elements == 1 && o3.num_elements == 1);
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     const int n_tiles = (C + SymBwdShmemFunctor::kTileC - 1) / SymBwdShmemFunctor::kTileC;
-    SymBwdShmemFunctor fn{n_tiles, C, m_dim, n_groups, n_ord, n1, n2, n3, agnostic,
+    SymBwdShmemFunctor fn{n_tiles, C, m_dim, n_groups, n_ord, n1, n2, n3, agn_ci,
                           g0, g1, g2, g3, dg0, dg1, dg2, dg3, dout_g, w1, w2, w3,
                           species, pk1, pk2, pk3};
     Kokkos::parallel_for("mp::sym_bwd_sm", SymTileTeamPolicy(N * n_tiles, SymBwdShmemFunctor::kTileC), fn);
@@ -968,7 +992,7 @@ void sym_contraction_bwd(IrrepTensor& d_msg, const IrrepTensor& d_out, const Irr
         "mp::sym_bwd", RangePolicy(0, N * C), KOKKOS_LAMBDA(const int idx) {
           const int n = idx / C;
           const int c = idx % C;
-          const int s = agnostic ? 0 : species(n);
+          const int s = agn_ci ? 0 : species(n);
           Net x[16];
           x[0] = g0(n, c);
           if (n_groups > 1) {

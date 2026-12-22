@@ -211,9 +211,12 @@ FactoredEdgeMLP parse_factored_edge_mlp(const json& mlp_j, const SafeTensors& st
       layer.in_dim = lj.at("in").get<int>();
       layer.out_dim = lj.at("out").get<int>();
       const auto& wt = st.at(lj.at("weight").get<std::string>());
-      const auto& bt = st.at(lj.at("bias").get<std::string>());
       layer.weight = upload_net2(label + ".w" + std::to_string(i), wt.data, layer.out_dim, layer.in_dim);
-      layer.bias = upload_net1(label + ".b" + std::to_string(i), bt.data);
+      layer.has_bias = lj.value("has_bias", lj.contains("bias"));
+      if (layer.has_bias) {
+        const auto& bt = st.at(lj.at("bias").get<std::string>());
+        layer.bias = upload_net1(label + ".b" + std::to_string(i), bt.data);
+      }
       fm.out_dim = layer.out_dim;
     } else if (t == "layer_norm") {
       layer.type = MLPLayer::Type::LayerNorm;
@@ -225,6 +228,7 @@ FactoredEdgeMLP parse_factored_edge_mlp(const json& mlp_j, const SafeTensors& st
       layer.bias = upload_net1(label + ".ln_b" + std::to_string(i), bt.data);
     } else if (t == "silu") {
       layer.type = MLPLayer::Type::SiLU;
+      layer.act_cst = lj.value("cst", 1.0);
     } else {
       throw std::runtime_error("Unknown tail layer type: " + t);
     }
@@ -403,12 +407,47 @@ void align_conv_tp_output(ConvTP& tp, const IrrepsSpec& target, const std::strin
   tp.d_cg_begin = upload_int1(label + ".cgb", v_cgb);
   tp.d_cg_end = upload_int1(label + ".cge", v_cge);
 
+  // Strict detection of Layer-0 scalar conv_tp (4 diagonal paths 0e x l -> l, l=0..3)
+  if (n_ins == 4 && tp.uniform_mul && tp.in1.num_groups() == 1 && tp.in1.groups[0].l == 0 &&
+      tp.in1.groups[0].mul == tp.common_mul && tp.out.num_groups() == 4) {
+    bool match = true;
+    auto h_m1 = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_m1);
+    auto h_m2 = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_m2);
+    auto h_m3 = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_m3);
+    auto h_cg = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_val);
+    for (int k = 0; k < 4; ++k) {
+      const auto& ins = tp.instrs[k];
+      if (tp.out.groups[k].l != k || ins.l1 != 0 || ins.l2 != k || ins.l3 != k ||
+          ins.i_in1 != 0 || ins.i_out != k || ins.out_col_offset != 0 ||
+          ins.cg_end - ins.cg_begin != 2 * k + 1) {
+        match = false;
+        break;
+      }
+      const double c0 = static_cast<double>(h_cg(ins.cg_begin));
+      for (int m = 0; m < 2 * k + 1; ++m) {
+        const int t = ins.cg_begin + m;
+        if (h_m1(t) != 0 || h_m2(t) != m || h_m3(t) != m ||
+            std::fabs(static_cast<double>(h_cg(t)) - c0) > 1e-6 * std::max(1.0, std::fabs(c0))) {
+          match = false;
+          break;
+        }
+      }
+      if (!match) break;
+    }
+    tp.is_layer0_scalar = match;
+  }
+
   // Detect canonical 10-path L=1 MACE conv_tp (l1 in {0,1}, l2 in {0..3}, l3 in {0..3})
   static constexpr int kL1Pairs[10][3] = {
       {0, 0, 0}, {1, 1, 0}, {0, 1, 1}, {1, 0, 1}, {1, 2, 1},
       {0, 2, 2}, {1, 1, 2}, {1, 3, 2}, {0, 3, 3}, {1, 2, 3},
   };
-  // Reference first nonzero triplet (m1=0, m2, m3) value in wigner_3j(l1,l2,l3)*sqrt(2*l3+1)
+  static constexpr int kL1NTrip[10] = {1, 3, 3, 3, 15, 5, 9, 21, 7, 15};
+  static constexpr int kL1M0[10][3] = {
+      {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 2},
+      {0, 0, 0}, {0, 0, 2}, {0, 0, 4}, {0, 0, 0}, {0, 0, 4},
+  };
+  // Reference first nonzero triplet (m1, m2, m3) value in wigner_3j(l1,l2,l3)*sqrt(2*l3+1)
   static constexpr double kL1Ref0[10] = {
       1.0,
       0.57735026918962573,   // (1,1->0): (0,0,0) = 1/sqrt(3)
@@ -421,17 +460,37 @@ void align_conv_tp_output(ConvTP& tp, const IrrepsSpec& target, const std::strin
       1.0,                   // (0,3->3): (0,0,0) = 1
       -0.18257418583505536,  // (1,2->3): (0,0,4) = -sqrt(1/30)
   };
-  if (n_ins == 10 && tp.uniform_mul && tp.in1.num_groups() == 2 && tp.out.num_groups() == 4) {
+  if (n_ins == 10 && tp.uniform_mul && tp.in1.num_groups() == 2 && tp.out.num_groups() == 4 &&
+      tp.in1.groups[0].l == 0 && tp.in1.groups[1].l == 1 &&
+      tp.in1.groups[0].mul == tp.common_mul && tp.in1.groups[1].mul == tp.common_mul &&
+      tp.out.groups[0].l == 0 && tp.out.groups[1].l == 1 && tp.out.groups[2].l == 2 &&
+      tp.out.groups[3].l == 3) {
     bool match = true;
+    auto h_m1 = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_m1);
+    auto h_m2 = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_m2);
+    auto h_m3 = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_m3);
     auto h_cg = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_val);
     for (int i = 0; i < 10; ++i) {
       const auto& ins = tp.instrs[i];
       if (ins.l1 != kL1Pairs[i][0] || ins.l2 != kL1Pairs[i][1] || ins.l3 != kL1Pairs[i][2] ||
-          ins.i_in1 != ins.l1 || ins.i_out != ins.l3 || ins.cg_end <= ins.cg_begin) {
+          ins.i_in1 != ins.l1 || ins.i_in2 != ins.l2 || ins.i_out != ins.l3 ||
+          ins.cg_end - ins.cg_begin != kL1NTrip[i] ||
+          h_m1(ins.cg_begin) != kL1M0[i][0] || h_m2(ins.cg_begin) != kL1M0[i][1] ||
+          h_m3(ins.cg_begin) != kL1M0[i][2]) {
         match = false;
         break;
       }
-      tp.l1_pw_scale[i] = static_cast<double>(h_cg(ins.cg_begin)) / kL1Ref0[i];
+      const double scale = static_cast<double>(h_cg(ins.cg_begin)) / kL1Ref0[i];
+      if (std::fabs(scale) < 1e-12) { match = false; break; }
+      // Verify Frobenius norm of CG tensor matches exact e3nn wigner_3j * sqrt(2*l3+1) * scale
+      double sum_sq = 0.0;
+      for (int t = ins.cg_begin; t < ins.cg_end; ++t) {
+        const double v = static_cast<double>(h_cg(t)) / scale;
+        sum_sq += v * v;
+      }
+      const double expected_sq = static_cast<double>(2 * ins.l3 + 1);
+      if (std::fabs(sum_sq - expected_sq) > 1e-4 * expected_sq) { match = false; break; }
+      tp.l1_pw_scale[i] = scale;
     }
     tp.is_canonical_l1 = match;
   }
@@ -442,6 +501,9 @@ void align_conv_tp_output(ConvTP& tp, const IrrepsSpec& target, const std::strin
       {0, 1, 1}, {1, 0, 1}, {1, 2, 1}, {2, 1, 1}, {2, 3, 1},
       {0, 2, 2}, {1, 1, 2}, {1, 3, 2}, {2, 0, 2}, {2, 2, 2},
       {0, 3, 3}, {1, 2, 3}, {2, 1, 3}, {2, 3, 3},
+  };
+  static constexpr int kL2NTrip[17] = {
+      1, 3, 5, 3, 3, 15, 15, 21, 5, 9, 21, 5, 21, 7, 15, 15, 33,
   };
   static constexpr double kL2Ref0[17] = {
       1.0,
@@ -462,17 +524,31 @@ void align_conv_tp_output(ConvTP& tp, const IrrepsSpec& target, const std::strin
       -0.18257418583505536,
       -0.28867513459481287,
   };
-  if (n_ins == 17 && tp.uniform_mul && tp.in1.num_groups() == 3 && tp.out.num_groups() == 4) {
+  if (n_ins == 17 && tp.uniform_mul && tp.in1.num_groups() == 3 && tp.out.num_groups() == 4 &&
+      tp.in1.groups[0].l == 0 && tp.in1.groups[1].l == 1 && tp.in1.groups[2].l == 2 &&
+      tp.in1.groups[0].mul == tp.common_mul && tp.in1.groups[1].mul == tp.common_mul &&
+      tp.in1.groups[2].mul == tp.common_mul && tp.out.groups[0].l == 0 && tp.out.groups[1].l == 1 &&
+      tp.out.groups[2].l == 2 && tp.out.groups[3].l == 3) {
     bool match = true;
     auto h_cg = Kokkos::create_mirror_view_and_copy(HostSpace(), tp.cg_val);
     for (int i = 0; i < 17; ++i) {
       const auto& ins = tp.instrs[i];
       if (ins.l1 != kL2Pairs[i][0] || ins.l2 != kL2Pairs[i][1] || ins.l3 != kL2Pairs[i][2] ||
-          ins.i_in1 != ins.l1 || ins.i_out != ins.l3 || ins.cg_end <= ins.cg_begin) {
+          ins.i_in1 != ins.l1 || ins.i_in2 != ins.l2 || ins.i_out != ins.l3 ||
+          ins.cg_end - ins.cg_begin != kL2NTrip[i]) {
         match = false;
         break;
       }
-      tp.l2_pw_scale[i] = static_cast<double>(h_cg(ins.cg_begin)) / kL2Ref0[i];
+      const double scale = static_cast<double>(h_cg(ins.cg_begin)) / kL2Ref0[i];
+      if (std::fabs(scale) < 1e-12) { match = false; break; }
+      double sum_sq = 0.0;
+      for (int t = ins.cg_begin; t < ins.cg_end; ++t) {
+        const double v = static_cast<double>(h_cg(t)) / scale;
+        sum_sq += v * v;
+      }
+      const double expected_sq = static_cast<double>(2 * ins.l3 + 1);
+      if (std::fabs(sum_sq - expected_sq) > 1e-4 * expected_sq) { match = false; break; }
+      tp.l2_pw_scale[i] = scale;
     }
     tp.is_canonical_l2 = match;
   }
@@ -488,10 +564,11 @@ RadialSpline build_pair_radial_spline_impl(const Model& m, const RadialMLP& mlp,
   if (env_spl && env_spl[0] == '0') return sp;
   if (z_pairs.empty()) return sp;
 
+  const bool use_sqrt_grid = (m.distance_transform != Model::DistanceTransform::None);
 #if defined(MACE_POLAR_FP64)
   int K = 2048;
 #else
-  int K = 256;
+  int K = use_sqrt_grid ? 512 : 256;
 #endif
   if (const char* env_k = std::getenv("MACE_POLAR_SPLINE_K")) {
     const int kv = std::atoi(env_k);
@@ -502,7 +579,7 @@ RadialSpline build_pair_radial_spline_impl(const Model& m, const RadialMLP& mlp,
   const int W = mlp.out_dim;
   const int nb = m.num_bessel;
   const double r_max = m.r_max;
-  const double h = r_max / static_cast<double>(K);
+  const double h = use_sqrt_grid ? (1.0 / static_cast<double>(K)) : (r_max / static_cast<double>(K));
 
   auto h_bw = Kokkos::create_mirror_view_and_copy(HostSpace(), m.bessel_weights);
   struct HostLayer {
@@ -720,8 +797,16 @@ RadialSpline build_pair_radial_spline_impl(const Model& m, const RadialMLP& mlp,
     const int Zu = z_pairs[p].first;
     const int Zv = z_pairs[p].second;
     for (int k = 0; k <= K; ++k) {
-      const double rk = (k == K) ? r_max : (k * h);
-      eval_knot(rk, Zu, Zv, vals[k], derivs[k]);
+      if (use_sqrt_grid) {
+        const double uk = (k == K) ? 1.0 : (static_cast<double>(k) * h);
+        const double rk = r_max * uk * uk;
+        eval_knot(rk, Zu, Zv, vals[k], derivs[k]);
+        const double dr_du = 2.0 * r_max * uk;
+        for (int w = 0; w < W; ++w) derivs[k][w] *= dr_du;
+      } else {
+        const double rk = (k == K) ? r_max : (k * h);
+        eval_knot(rk, Zu, Zv, vals[k], derivs[k]);
+      }
     }
     for (int k = 0; k < K; ++k) {
       const auto& y0 = vals[k];
@@ -743,11 +828,12 @@ RadialSpline build_pair_radial_spline_impl(const Model& m, const RadialMLP& mlp,
   }
 
   sp.enabled = true;
+  sp.sqrt_grid = use_sqrt_grid;
   sp.n_pairs = n_pairs;
   sp.K = K;
   sp.W = W;
   sp.r_max = r_max;
-  sp.inv_h = static_cast<double>(K) / r_max;
+  sp.inv_h = use_sqrt_grid ? static_cast<double>(K) : (static_cast<double>(K) / r_max);
   sp.coeff = upload_net2(label + ".spline", coeff_h, n_pairs * K * W, 4);
   return sp;
 }
@@ -896,6 +982,8 @@ Model load_model(const std::string& json_path, const std::string& safetensors_pa
 
   m.num_interactions = j.at("num_interactions").get<int>();
   m.sh_lmax = j.at("sh_lmax").get<int>();
+  if (m.sh_lmax < 0 || m.sh_lmax > 3)
+    throw std::runtime_error("load_model: unsupported sh_lmax=" + std::to_string(m.sh_lmax) + " (supported: 0..3)");
   m.scale = j.value("scale", 1.0);
   m.shift = j.value("shift", 0.0);
   if (j.contains("scale_per_species")) {
@@ -1003,6 +1091,10 @@ Model load_model(const std::string& json_path, const std::string& safetensors_pa
     layer.avg_num_neighbors = ij.at("avg_num_neighbors").get<double>();
     layer.linear_up = parse_linear(ij.at("linear_up"), st, lp + ".lin_up");
     layer.conv_tp = parse_conv_tp(ij.at("conv_tp"), lp + ".conv_tp");
+    for (const auto& ins : layer.conv_tp.instrs) {
+      if (ins.l1 < 0 || ins.l1 > 3 || ins.l2 < 0 || ins.l2 > 3 || ins.l3 < 0 || ins.l3 > 3)
+        throw std::runtime_error("load_model: unsupported conv_tp angular momentum > 3 in " + lp);
+    }
     layer.linear_1 = parse_linear(ij.at("linear_1"), st, lp + ".lin1");
     simplify_linear_in(layer.linear_1, lp + ".lin1");
     align_conv_tp_output(layer.conv_tp, layer.linear_1.in, lp + ".conv_tp");
@@ -1047,6 +1139,12 @@ Model load_model(const std::string& json_path, const std::string& safetensors_pa
     }
 
     layer.product = parse_product(lj.at("product"), st, lp + ".prod");
+    for (const auto& sc : layer.product.contractions) {
+      if (sc.l_out < 0 || sc.l_out > 3 || sc.m_dim < 1 || sc.m_dim > 7)
+        throw std::runtime_error("load_model: unsupported sym_contraction l_out=" + std::to_string(sc.l_out));
+      if (sc.orders.empty() || sc.orders.size() > 3)
+        throw std::runtime_error("load_model: unsupported sym_contraction correlation > 3");
+    }
     layer.readout = parse_readout(lj.at("readout"), st, lp + ".ro");
     if (lj.contains("lr_source")) {
       layer.has_lr_source = true;
@@ -1076,6 +1174,14 @@ Model load_model(const std::string& json_path, const std::string& safetensors_pa
   p.quadrupole_feature_corrections = pj.at("quadrupole_feature_corrections").get<bool>();
   p.realspace_energy_offset = pj.at("realspace_energy_offset").get<double>();
   p.realspace_features_offset = pj.at("realspace_features_offset").get<double>();
+  if (p.quadrupole_feature_corrections)
+    throw std::runtime_error("load_model: quadrupole_feature_corrections=true is not yet implemented");
+  if (p.atomic_multipoles_max_l != 1 || p.field_feature_max_l != 1)
+    throw std::runtime_error("load_model: PolarMACE currently requires atomic_multipoles_max_l == field_feature_max_l == 1");
+  if (p.field_feature_widths.size() > 8)
+    throw std::runtime_error("load_model: PolarMACE supports at most 8 field_feature_widths");
+  if (p.realspace_energy_offset <= 0.0 || p.realspace_features_offset <= 0.0)
+    throw std::runtime_error("load_model: PolarMACE realspace offsets must be positive");
 
   p.coulomb_self_constants = pj.at("coulomb_self_interaction_constants").get<std::vector<double>>();
   p.features_self_constants = pj.at("features_self_interaction_constants").get<std::vector<double>>();

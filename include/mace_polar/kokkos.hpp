@@ -132,7 +132,16 @@ class Workspace {
     return v;
   }
 
-  void release() { named_.clear(); }
+  void release() {
+    ExecSpace().fence();
+    named_.clear();
+  }
+
+  std::size_t allocated_bytes() const {
+    std::size_t total = 0;
+    for (const auto& kv : named_) total += kv.second.extent(0);
+    return total;
+  }
 
  private:
   using Bytes = Kokkos::View<std::byte*, MemSpace>;
@@ -145,6 +154,7 @@ class Workspace {
     const std::size_t bytes = std::max<std::size_t>(elems * sizeof(T), 16);
     auto& buf = named_[k];
     if (buf.extent(0) < bytes) {
+      if (buf.extent(0) > 0) ExecSpace().fence();
       buf = Bytes(Kokkos::view_alloc(Kokkos::WithoutInitializing, k),
                   buf.extent(0) ? bytes + bytes / 4 : bytes);
     }

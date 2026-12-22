@@ -151,6 +151,7 @@ struct ConvTP {
   int weight_numel = 0;
   bool uniform_mul = false;
   int common_mul = 0;
+  bool is_layer0_scalar = false;
   bool is_canonical_l1 = false;
   double l1_pw_scale[10] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
   bool is_canonical_l2 = false;
@@ -178,6 +179,7 @@ struct ConvTP {
 // contiguously (16-byte aligned float4 in FP32/mixed for single LDG.E.128 vector loads).
 struct RadialSpline {
   bool enabled = false;
+  bool sqrt_grid = false;  // if true, knots uniform in u = sqrt(r / r_max) (denser at small r!)
   int n_pairs = 1;
   int K = 0;
   int W = 0;

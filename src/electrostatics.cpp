@@ -92,7 +92,14 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
 
   for (int b = 0; b < g.n_graphs; ++b) {
     kg.k_offsets[b] = static_cast<int>(hk_graph.size());
-    const bool is_pbc = (g.pbcs[b][0] || g.pbcs[b][1] || g.pbcs[b][2]);
+    const bool p0 = g.pbcs[b][0] != 0, p1 = g.pbcs[b][1] != 0, p2 = g.pbcs[b][2] != 0;
+    const bool all_pbc = (p0 && p1 && p2);
+    const bool any_pbc_b = (p0 || p1 || p2);
+    if (any_pbc_b && !all_pbc)
+      throw std::invalid_argument("PolarMACE k-space electrostatics requires all-periodic or all-open PBC");
+    if (all_pbc && g.volumes[b] <= 1e-12)
+      throw std::invalid_argument("PolarMACE k-space electrostatics requires positive 3D cell volume");
+    const bool is_pbc = all_pbc;
     h_is_pbc[b] = is_pbc ? 1 : 0;
     if (is_pbc)
       kg.any_pbc = true;
@@ -153,6 +160,7 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
 
   // Precompute per-k Gaussian factors and (k, atom) cos/sin table ONCE per eval!
   const int n_sig = static_cast<int>(p.field_feature_widths.size());
+  if (n_sig > 8) throw std::runtime_error("PolarMACE supports at most 8 field_feature_widths");
   kg.ed = ws.r1("ks:ed", kg.n_k);
   kg.es = ws.r2("ks:es", kg.n_k, n_sig);
 
@@ -186,36 +194,40 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
       upload_into_1d(kg.pair_offsets, h_poff);
       kg.cos_kr = ws.r1("ks:cos", kg.total_pairs);
       kg.sin_kr = ws.r1("ks:sin", kg.total_pairs);
-
-      auto k_vecs = kg.k_vecs;
-      auto k_graph = kg.k_graph;
-      auto koff = kg.k_offsets_dev;
-      auto aoff = kg.atom_offsets;
-      auto poff = kg.pair_offsets;
-      auto pos = g.positions;
-      auto cos_kr = kg.cos_kr;
-      auto sin_kr = kg.sin_kr;
-
-      // Team-parallel over k-vectors, threads across atoms in graph b -> 100% coalesced!
-      Kokkos::parallel_for(
-          "mp::ks_trig", TeamPolicy(kg.n_k, kTeamSize),
-          KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
-            const int ki = team.league_rank();
-            const int b = k_graph(ki);
-            const int a0 = aoff(b), a1 = aoff(b + 1);
-            const int na = a1 - a0;
-            const int base = poff(b) + (ki - koff(b)) * na;
-            const double kx = k_vecs(ki, 0), ky = k_vecs(ki, 1), kz = k_vecs(ki, 2);
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, na), [&](const int al) {
-              const int i = a0 + al;
-              const double ph = kx * pos(i, 0) + ky * pos(i, 1) + kz * pos(i, 2);
-              cos_kr(base + al) = Kokkos::cos(ph);
-              sin_kr(base + al) = Kokkos::sin(ph);
-            });
-          });
+      update_kspace_trig(kg, g);
     }
   }
   return kg;
+}
+
+void update_kspace_trig(KSpaceGeometry& kg, const BatchedGraph& g) {
+  if (!kg.has_cached_trig || kg.n_k <= 0) return;
+  auto k_vecs = kg.k_vecs;
+  auto k_graph = kg.k_graph;
+  auto koff = kg.k_offsets_dev;
+  auto aoff = kg.atom_offsets;
+  auto poff = kg.pair_offsets;
+  auto pos = g.positions;
+  auto cos_kr = kg.cos_kr;
+  auto sin_kr = kg.sin_kr;
+
+  // Team-parallel over k-vectors, threads across atoms in graph b -> 100% coalesced!
+  Kokkos::parallel_for(
+      "mp::ks_trig", TeamPolicy(kg.n_k, kTeamSize),
+      KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+        const int ki = team.league_rank();
+        const int b = k_graph(ki);
+        const int a0 = aoff(b), a1 = aoff(b + 1);
+        const int na = a1 - a0;
+        const int base = poff(b) + (ki - koff(b)) * na;
+        const double kx = k_vecs(ki, 0), ky = k_vecs(ki, 1), kz = k_vecs(ki, 2);
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, na), [&](const int al) {
+          const int i = a0 + al;
+          const double ph = kx * pos(i, 0) + ky * pos(i, 1) + kz * pos(i, 2);
+          cos_kr(base + al) = Kokkos::cos(ph);
+          sin_kr(base + al) = Kokkos::sin(ph);
+        });
+      });
 }
 
 // -----------------------------------------------------------------------------
@@ -311,9 +323,9 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
         });
   }
 
-  if (kg.any_pbc && kg.n_k > 0) {
+  if (kg.any_pbc) {
     const int n_k = kg.n_k;
-    RView2D tilde_rho = ws.r2("ks:trho", n_k, 2);
+    RView2D tilde_rho = ws.r2("ks:trho", std::max(n_k, 1), 2);
     auto k_vecs = kg.k_vecs;
     auto k_norm2 = kg.k_norm2;
     auto k_graph = kg.k_graph;
@@ -326,8 +338,8 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
     auto cos_kr = kg.cos_kr;
     auto sin_kr = kg.sin_kr;
 
-    // Step 2a: team-parallel density assembly per k-vector
-    Kokkos::parallel_for(
+    // Step 2a: team-parallel density assembly per k-vector (only when n_k > 0)
+    if (n_k > 0) Kokkos::parallel_for(
         "mp::ks_rho_fwd", TeamPolicy(n_k, kTeamSize),
         KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
           const int ki = team.league_rank();
@@ -546,10 +558,10 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
         });
   }
 
-  if (kg.any_pbc && kg.n_k > 0) {
+  if (kg.any_pbc) {
     const int n_k = kg.n_k;
-    RView2D tilde_rho = ws.r2("ks:b_trho", n_k, 2);
-    RView2D d_trho = ws.r2("ks:b_dtrho", n_k, 2);
+    RView2D tilde_rho = ws.r2("ks:b_trho", std::max(n_k, 1), 2);
+    RView2D d_trho = ws.r2("ks:b_dtrho", std::max(n_k, 1), 2);
     auto k_vecs = kg.k_vecs;
     auto k_norm2 = kg.k_norm2;
     auto k_graph = kg.k_graph;
@@ -562,8 +574,8 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
     auto cos_kr = kg.cos_kr;
     auto sin_kr = kg.sin_kr;
 
-    // Step 2a: team-parallel k-mode backward
-    Kokkos::parallel_for(
+    // Step 2a: team-parallel k-mode backward (only when n_k > 0)
+    if (n_k > 0) Kokkos::parallel_for(
         "mp::ks_feat_bwd_k", TeamPolicy(n_k, kTeamSize),
         KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
           const int ki = team.league_rank();
@@ -867,7 +879,7 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
         });
   }
 
-  if (kg.any_pbc && kg.n_k > 0) {
+  if (kg.any_pbc) {
     const int n_k = kg.n_k;
     auto k_vecs = kg.k_vecs;
     auto k_norm2 = kg.k_norm2;
@@ -880,7 +892,7 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
     auto cos_kr = kg.cos_kr;
     auto sin_kr = kg.sin_kr;
 
-    Kokkos::parallel_for(
+    if (n_k > 0) Kokkos::parallel_for(
         "mp::ks_energy_fwd", TeamPolicy(n_k, kTeamSize),
         KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
           const int ki = team.league_rank();
@@ -1022,9 +1034,9 @@ void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain,
         });
   }
 
-  if (kg.any_pbc && kg.n_k > 0) {
+  if (kg.any_pbc) {
     const int n_k = kg.n_k;
-    RView2D d_raw = ws.r2("ks:ke_draw", n_k, 2);
+    RView2D d_raw = ws.r2("ks:ke_draw", std::max(n_k, 1), 2);
     auto k_vecs = kg.k_vecs;
     auto k_norm2 = kg.k_norm2;
     auto k_graph = kg.k_graph;
@@ -1037,7 +1049,7 @@ void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain,
     auto sin_kr = kg.sin_kr;
     const double sd2 = sig_d * sig_d;
 
-    Kokkos::parallel_for(
+    if (n_k > 0) Kokkos::parallel_for(
         "mp::ks_energy_bwd_k", TeamPolicy(n_k, kTeamSize),
         KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
           const int ki = team.league_rank();

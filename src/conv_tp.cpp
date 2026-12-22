@@ -58,14 +58,24 @@ KOKKOS_INLINE_FUNCTION Net warp_reduce_sum(Net v) {
 }
 #endif
 
-KOKKOS_INLINE_FUNCTION void spline_locate_pair(double r, double inv_h, int K, int W, int pair_idx,
-                                               int& kw_out, Net& t_out) {
-  const double u = r * inv_h;
-  int k = static_cast<int>(u);
+KOKKOS_INLINE_FUNCTION void spline_locate_pair(double r, double inv_h, double r_max, bool sqrt_grid,
+                                               int K, int W, int pair_idx, int& kw_out, Net& t_out,
+                                               Net& inv_h_eff_out) {
+  double s;
+  if (sqrt_grid) {
+    const double u_sqrt = Kokkos::sqrt(r > 0.0 ? (r / r_max) : 0.0);
+    s = u_sqrt * inv_h;
+    const double u_safe = (u_sqrt > 1e-12) ? u_sqrt : 1e-12;
+    inv_h_eff_out = static_cast<Net>(inv_h * 0.5 / (r_max * u_safe));
+  } else {
+    s = r * inv_h;
+    inv_h_eff_out = static_cast<Net>(inv_h);
+  }
+  int k = static_cast<int>(s);
   if (k < 0) k = 0;
   if (k >= K) k = K - 1;
   kw_out = (pair_idx * K + k) * W;
-  t_out = static_cast<Net>(u - static_cast<double>(k));
+  t_out = static_cast<Net>(s - static_cast<double>(k));
 }
 
 KOKKOS_INLINE_FUNCTION void load_spline4(const View2D& coeff, int row,
@@ -140,9 +150,8 @@ KOKKOS_INLINE_FUNCTION void l2_eval_w_vd(const View2D& sp_coeff, const View2D& t
 template <bool UseSpline, bool NeedDX>
 struct ConvL0BwdFusedFunctor {
   int mul, wo0, wo1, wo2, wo3, cb0, cb1, cb2, cb3, sp_K, sp_W;
-  double sp_inv_h;
-  Net sp_inv_h_n;
-  bool has_pairs;
+  double sp_inv_h, sp_r_max;
+  bool sp_sqrt_grid, has_pairs;
   View2D x0, dx0, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff;
   View1D cg_val;
   RView1D edge_dist, d_edge_dr;
@@ -176,14 +185,14 @@ struct ConvL0BwdFusedFunctor {
         const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
         const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                   sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-        int kw = 0; Net t_sp = Net(0);
-        if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp);
+        int kw = 0; Net t_sp = Net(0), inv_h_eff = Net(0);
+        if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp, inv_h_eff);
         Net w0, w1, w2, w3, dw0 = Net(0), dw1 = Net(0), dw2 = Net(0), dw3 = Net(0);
         if (UseSpline) {
-          spline_eval_vd(sp_coeff, kw, wo0 + c, t_sp, sp_inv_h_n, w0, dw0);
-          spline_eval_vd(sp_coeff, kw, wo1 + c, t_sp, sp_inv_h_n, w1, dw1);
-          spline_eval_vd(sp_coeff, kw, wo2 + c, t_sp, sp_inv_h_n, w2, dw2);
-          spline_eval_vd(sp_coeff, kw, wo3 + c, t_sp, sp_inv_h_n, w3, dw3);
+          spline_eval_vd(sp_coeff, kw, wo0 + c, t_sp, inv_h_eff, w0, dw0);
+          spline_eval_vd(sp_coeff, kw, wo1 + c, t_sp, inv_h_eff, w1, dw1);
+          spline_eval_vd(sp_coeff, kw, wo2 + c, t_sp, inv_h_eff, w2, dw2);
+          spline_eval_vd(sp_coeff, kw, wo3 + c, t_sp, inv_h_eff, w3, dw3);
         } else {
           w0 = tp_w(e, wo0 + c); w1 = tp_w(e, wo1 + c); w2 = tp_w(e, wo2 + c); w3 = tp_w(e, wo3 + c);
         }
@@ -257,9 +266,8 @@ struct ConvL0BwdFusedFunctor {
 template <bool UseSpline, bool NeedDX>
 struct ConvL1BwdFusedFunctor {
   int mul, sp_K, sp_W;
-  double sp_inv_h;
-  Net sp_inv_h_n;
-  bool has_pairs;
+  double sp_inv_h, sp_r_max;
+  bool sp_sqrt_grid, has_pairs;
   L1Meta M;
   View2D x0_v, x1_v, dx0, dx1, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff;
   RView1D edge_dist, d_edge_dr;
@@ -296,8 +304,8 @@ struct ConvL1BwdFusedFunctor {
         const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
         const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                   sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-        int kw = 0; Net t_sp = Net(0);
-        if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp);
+        int kw = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
+        if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp, sp_inv_h_n);
         Net w, dw, gw;
 
         // l3 = 0 (paths 0, 1)
@@ -418,9 +426,8 @@ struct ConvL1BwdFusedFunctor {
 template <bool UseSpline, bool NeedDX>
 struct ConvL2BwdFusedFunctor {
   int mul, sp_K, sp_W;
-  double sp_inv_h;
-  Net sp_inv_h_n;
-  bool has_pairs;
+  double sp_inv_h, sp_r_max;
+  bool sp_sqrt_grid, has_pairs;
   L2Meta M;
   View2D x0_v, x1_v, x2_v, dx0, dx1, dx2, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff;
   RView1D edge_dist, d_edge_dr;
@@ -459,8 +466,8 @@ struct ConvL2BwdFusedFunctor {
         const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
         const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                   sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-        int kw = 0; Net t_sp = Net(0);
-        if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp);
+        int kw = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
+        if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp, sp_inv_h_n);
         Net w, dw, gw;
 
         // l3 = 0 (paths 0, 1, 2)
@@ -542,22 +549,15 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
   const int sp_K = UseSpline ? spline->K : 1;
   const int sp_W = UseSpline ? spline->W : 1;
   const double sp_inv_h = UseSpline ? spline->inv_h : 1.0;
+  const double sp_r_max = UseSpline ? spline->r_max : 1.0;
+  const bool sp_sqrt_grid = UseSpline ? spline->sqrt_grid : false;
   const bool has_pairs = (UseSpline && spline->n_pairs > 1);
   View2D sp_coeff = UseSpline ? spline->coeff : View2D();
 
   // -------------------------------------------------------------------------
   // Fast Path 0: Layer 0 / l_hidden==0 (4 diagonal paths: 0e x l -> l, l=0..3)
   // -------------------------------------------------------------------------
-  const bool is_layer0_scalar =
-      (tp.instrs.size() == 4 &&
-       tp.instrs[0].l1 == 0 && tp.instrs[0].l2 == 0 && tp.instrs[0].l3 == 0 &&
-       tp.instrs[1].l1 == 0 && tp.instrs[1].l2 == 1 && tp.instrs[1].l3 == 1 &&
-       tp.instrs[2].l1 == 0 && tp.instrs[2].l2 == 2 && tp.instrs[2].l3 == 2 &&
-       tp.instrs[3].l1 == 0 && tp.instrs[3].l2 == 3 && tp.instrs[3].l3 == 3 &&
-       tp.uniform_mul && tp.instrs[0].out_col_offset == 0 && tp.instrs[1].out_col_offset == 0 &&
-       tp.instrs[2].out_col_offset == 0 && tp.instrs[3].out_col_offset == 0);
-
-  if (is_layer0_scalar) {
+  if (tp.is_layer0_scalar) {
     const int mul = tp.common_mul;
     const int wo0 = tp.instrs[0].w_offset;
     const int wo1 = tp.instrs[1].w_offset;
@@ -590,9 +590,9 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
             const Net xv = x0(edge_src(e), c);
             Net w0, w1, w2, w3;
             if (UseSpline) {
-              int k4; Net t;
+              int k4; Net t, inv_h_unused;
               const int pid = has_pairs ? edge_pair(e) : 0;
-              spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, pid, k4, t);
+              spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, pid, k4, t, inv_h_unused);
               w0 = spline_eval(sp_coeff, k4, wo0 + c, t);
               w1 = spline_eval(sp_coeff, k4, wo1 + c, t);
               w2 = spline_eval(sp_coeff, k4, wo2 + c, t);
@@ -656,8 +656,8 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
             const Net xv1_0 = x1_v(src * 3 + 0, c), xv1_1 = x1_v(src * 3 + 1, c), xv1_2 = x1_v(src * 3 + 2, c);
             Net w0, w1, w2, w3, w4;
             if (UseSpline) {
-              int k4; Net t;
-              spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t);
+              int k4; Net t, inv_h_unused;
+              spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t, inv_h_unused);
               w0 = spline_eval(sp_coeff, k4, wo0 + c, t) * pw0;
               w1 = spline_eval(sp_coeff, k4, wo1 + c, t) * pw1;
               w2 = spline_eval(sp_coeff, k4, wo2 + c, t) * pw2;
@@ -694,8 +694,8 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
             const Net xv1_0 = x1_v(src * 3 + 0, c), xv1_1 = x1_v(src * 3 + 1, c), xv1_2 = x1_v(src * 3 + 2, c);
             Net w5, w6, w7, w8, w9;
             if (UseSpline) {
-              int k4; Net t;
-              spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t);
+              int k4; Net t, inv_h_unused;
+              spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t, inv_h_unused);
               w5 = spline_eval(sp_coeff, k4, wo5 + c, t) * pw5;
               w6 = spline_eval(sp_coeff, k4, wo6 + c, t) * pw6;
               w7 = spline_eval(sp_coeff, k4, wo7 + c, t) * pw7;
@@ -761,8 +761,8 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
             const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
             const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                       sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-            int k4 = 0; Net t_sp = Net(0);
-            if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+            int k4 = 0; Net t_sp = Net(0), inv_h_unused = Net(0);
+            if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, inv_h_unused);
             detail::l2_fwd_ins0(xv0, l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 0, e, c, k4, t_sp), sh0, a0_0);
             detail::l2_fwd_ins1(xv1_0, xv1_1, xv1_2, l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 1, e, c, k4, t_sp), sh1, sh2, sh3, a0_1);
             detail::l2_fwd_ins2(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 2, e, c, k4, t_sp), sh4, sh5, sh6, sh7, sh8, a0_2);
@@ -800,8 +800,8 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
             const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
             const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                       sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-            int k4 = 0; Net t_sp = Net(0);
-            if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+            int k4 = 0; Net t_sp = Net(0), inv_h_unused = Net(0);
+            if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, inv_h_unused);
             detail::l2_fwd_ins8(xv0, l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 8, e, c, k4, t_sp), sh4, sh5, sh6, sh7, sh8, a0_0, a0_1, a0_2, a0_3, a0_4);
             detail::l2_fwd_ins9(xv1_0, xv1_1, xv1_2, l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 9, e, c, k4, t_sp), sh1, sh2, sh3, a1_0, a1_1, a1_2, a1_3, a1_4);
             detail::l2_fwd_ins10(xv1_0, xv1_1, xv1_2, l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 10, e, c, k4, t_sp), sh9, sh10, sh11, sh12, sh13, sh14, sh15, a2_0, a2_1, a2_2, a2_3, a2_4);
@@ -834,8 +834,8 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
             const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
             const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                       sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-            int k4 = 0; Net t_sp = Net(0);
-            if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+            int k4 = 0; Net t_sp = Net(0), inv_h_unused = Net(0);
+            if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, inv_h_unused);
             detail::l2_fwd_ins13(xv0, l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 13, e, c, k4, t_sp), sh9, sh10, sh11, sh12, sh13, sh14, sh15, a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6);
             detail::l2_fwd_ins14(xv1_0, xv1_1, xv1_2, l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 14, e, c, k4, t_sp), sh4, sh5, sh6, sh7, sh8, a1_0, a1_1, a1_2, a1_3, a1_4, a1_5, a1_6);
             detail::l2_fwd_ins15(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 15, e, c, k4, t_sp), sh1, sh2, sh3, a2_0, a2_1, a2_2, a2_3, a2_4, a2_5, a2_6);
@@ -850,6 +850,7 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
   }
 
   // Fallback general per-instruction CSR path
+  for (auto& g : msg.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
   for (const auto& ins : tp.instrs) {
     const int d1 = 2 * ins.l1 + 1;
     const int d3 = 2 * ins.l3 + 1;
@@ -870,8 +871,8 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
             const int e = dst_edges(k), src = edge_src(e);
             Net w;
             if (UseSpline) {
-              int k4; Net t_sp;
-              spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+              int k4; Net t_sp, inv_h_unused;
+              spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, inv_h_unused);
               w = spline_eval(sp_coeff, k4, w_off + c, t_sp);
             } else {
               w = tp_w(e, w_off + c);
@@ -880,7 +881,7 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
               acc[cg_m3(t)] += w * cg_val(t) * x1(src * d1 + cg_m1(t), c) * sh(e, sh_off + cg_m2(t));
             }
           }
-          for (int m3 = 0; m3 < d3; ++m3) out_g(dst * d3 + m3, col_off + c) = acc[m3];
+          for (int m3 = 0; m3 < d3; ++m3) out_g(dst * d3 + m3, col_off + c) += acc[m3];
         });
   }
 }
@@ -907,23 +908,15 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
   const int sp_K = UseSpline ? spline->K : 1;
   const int sp_W = UseSpline ? spline->W : 1;
   const double sp_inv_h = UseSpline ? spline->inv_h : 1.0;
-  const Net sp_inv_h_n = static_cast<Net>(sp_inv_h);
+  const double sp_r_max = UseSpline ? spline->r_max : 1.0;
+  const bool sp_sqrt_grid = UseSpline ? spline->sqrt_grid : false;
   const bool has_pairs = (UseSpline && spline->n_pairs > 1);
   View2D sp_coeff = UseSpline ? spline->coeff : View2D();
 
   // -------------------------------------------------------------------------
   // Fast Path 0: Layer 0 / l_hidden==0 (warp-shuffle multi-warp on GPU!)
   // -------------------------------------------------------------------------
-  const bool is_layer0_scalar =
-      (tp.instrs.size() == 4 &&
-       tp.instrs[0].l1 == 0 && tp.instrs[0].l2 == 0 && tp.instrs[0].l3 == 0 &&
-       tp.instrs[1].l1 == 0 && tp.instrs[1].l2 == 1 && tp.instrs[1].l3 == 1 &&
-       tp.instrs[2].l1 == 0 && tp.instrs[2].l2 == 2 && tp.instrs[2].l3 == 2 &&
-       tp.instrs[3].l1 == 0 && tp.instrs[3].l2 == 3 && tp.instrs[3].l3 == 3 &&
-       tp.uniform_mul && tp.instrs[0].out_col_offset == 0 && tp.instrs[1].out_col_offset == 0 &&
-       tp.instrs[2].out_col_offset == 0 && tp.instrs[3].out_col_offset == 0);
-
-  if (is_layer0_scalar) {
+  if (tp.is_layer0_scalar) {
     const int mul = tp.common_mul;
     const int wo0 = tp.instrs[0].w_offset, wo1 = tp.instrs[1].w_offset;
     const int wo2 = tp.instrs[2].w_offset, wo3 = tp.instrs[3].w_offset;
@@ -937,7 +930,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
       const int tsz = (mul <= 64) ? 64 : ((mul <= 128) ? 128 : 256);
       auto dx0 = d_node_up.groups[0];
       ConvL0BwdFusedFunctor<UseSpline, true> fn{
-          mul, wo0, wo1, wo2, wo3, cb0, cb1, cb2, cb3, sp_K, sp_W, sp_inv_h, sp_inv_h_n, has_pairs,
+          mul, wo0, wo1, wo2, wo3, cb0, cb1, cb2, cb3, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs,
           x0, dx0, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff, cg_val,
           edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
       if (tsz <= 128)
@@ -957,8 +950,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
           const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                     sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-          int k4 = 0; Net t_sp = Net(0);
-          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+          int k4 = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
+          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
 
           Net d0 = Net(0), d1 = Net(0), d2 = Net(0), d3 = Net(0);
           Net d4 = Net(0), d5 = Net(0), d6 = Net(0), d7 = Net(0), d8 = Net(0);
@@ -1027,8 +1020,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           const Net f0 = cg_val(cb0), f1 = cg_val(cb1), f2 = cg_val(cb2), f3 = cg_val(cb3);
           Net sh_e[16];
           for (int j = 0; j < 16; ++j) sh_e[j] = sh(e, j);
-          int k4 = 0; Net t_sp = Net(0);
-          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+          int k4 = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
+          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
           Net loc[16] = {};
           Net loc_dr = Net(0);
           for (int c = 0; c < mul; ++c) {
@@ -1077,8 +1070,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
               const int dst = edge_dst(e);
               Net w0, w1, w2, w3;
               if (UseSpline) {
-                int k4; Net t;
-                spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t);
+                int k4; Net t, inv_h_unused;
+                spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t, inv_h_unused);
                 w0 = spline_eval(sp_coeff, k4, wo0 + c, t);
                 w1 = spline_eval(sp_coeff, k4, wo1 + c, t);
                 w2 = spline_eval(sp_coeff, k4, wo2 + c, t);
@@ -1132,7 +1125,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
       auto dx0 = d_node_up.groups[0], dx1 = d_node_up.groups[1];
       if (compute_d_node_up) {
         ConvL1BwdFusedFunctor<UseSpline, true> fn{
-            mul, sp_K, sp_W, sp_inv_h, sp_inv_h_n, has_pairs, M,
+            mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
             x0_v, x1_v, dx0, dx1, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
             edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
         if (tsz <= 128)
@@ -1141,7 +1134,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           Kokkos::parallel_for("mp::conv_tp_l1_bwd_fused", FusedBwdTeam256(N, tsz), fn);
       } else {
         ConvL1BwdFusedFunctor<UseSpline, false> fn{
-            mul, sp_K, sp_W, sp_inv_h, sp_inv_h_n, has_pairs, M,
+            mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
             x0_v, x1_v, dx0, dx1, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
             edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
         if (tsz <= 128)
@@ -1161,8 +1154,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
           const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                     sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-          int k4 = 0; Net t_sp = Net(0);
-          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+          int k4 = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
+          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
 
           Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
           Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
@@ -1246,8 +1239,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
           const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                     sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-          int k4 = 0; Net t_sp = Net(0);
-          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+          int k4 = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
+          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
           Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
           Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
           Net dsh9 = Net(0), dsh10 = Net(0), dsh11 = Net(0), dsh12 = Net(0),
@@ -1293,8 +1286,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
               const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
               const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                         sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-              int k4 = 0; Net t_sp = Net(0);
-              if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+              int k4 = 0; Net t_sp = Net(0), inv_h_unused = Net(0);
+              if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, inv_h_unused);
               auto get_w = [&](int wo, Net pw) -> Net {
                 return (UseSpline ? spline_eval(sp_coeff, k4, wo, t_sp) : tp_w(e, wo)) * pw;
               };
@@ -1336,7 +1329,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
       auto dx0 = d_node_up.groups[0], dx1 = d_node_up.groups[1], dx2 = d_node_up.groups[2];
       if (compute_d_node_up) {
         ConvL2BwdFusedFunctor<UseSpline, true> fn{
-            mul, sp_K, sp_W, sp_inv_h, sp_inv_h_n, has_pairs, M,
+            mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
             x0_v, x1_v, x2_v, dx0, dx1, dx2, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
             edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
         if (tsz <= 128)
@@ -1345,7 +1338,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           Kokkos::parallel_for("mp::conv_tp_l2_bwd_fused", FusedBwdTeam256(N, tsz), fn);
       } else {
         ConvL2BwdFusedFunctor<UseSpline, false> fn{
-            mul, sp_K, sp_W, sp_inv_h, sp_inv_h_n, has_pairs, M,
+            mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
             x0_v, x1_v, x2_v, dx0, dx1, dx2, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
             edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
         if (tsz <= 128)
@@ -1365,8 +1358,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
           const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                     sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-          int k4 = 0; Net t_sp = Net(0);
-          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+          int k4 = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
+          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
 
           Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
           Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
@@ -1424,8 +1417,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
           const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                     sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-          int k4 = 0; Net t_sp = Net(0);
-          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+          int k4 = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
+          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
           Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
           Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
           Net dsh9 = Net(0), dsh10 = Net(0), dsh11 = Net(0), dsh12 = Net(0),
@@ -1478,8 +1471,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
               const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
               const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
                         sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-              int k4 = 0; Net t_sp = Net(0);
-              if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+              int k4 = 0; Net t_sp = Net(0), inv_h_unused = Net(0);
+              if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, inv_h_unused);
               detail::l2_bwd_x_ins0(l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 0, e, c, k4, t_sp), dm0(dst, M.co[0] + c), sh0, gx0);
               detail::l2_bwd_x_ins1(l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 1, e, c, k4, t_sp), dm0(dst, M.co[1] + c), sh1, sh2, sh3, gx1_0, gx1_1, gx1_2);
               detail::l2_bwd_x_ins2(l2_eval_w<UseSpline>(sp_coeff, tp_w, M, 2, e, c, k4, t_sp), dm0(dst, M.co[2] + c), sh4, sh5, sh6, sh7, sh8, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4);
@@ -1534,8 +1527,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
             const int e = team.league_rank();
             const int src = edge_src(e), dst = edge_dst(e);
-            int k4; Net t_sp;
-            spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+            int k4; Net t_sp, sp_inv_h_n;
+            spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
             Net dr = Net(0);
             Kokkos::parallel_reduce(
                 Kokkos::TeamThreadRange(team, mul),
@@ -1564,8 +1557,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
               const int dst = edge_dst(e);
               Net w;
               if (UseSpline) {
-                int k4; Net t_sp;
-                spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+                int k4; Net t_sp, inv_h_unused;
+                spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, inv_h_unused);
                 w = spline_eval(sp_coeff, k4, w_off + c, t_sp);
               } else {
                 w = tp_w(e, w_off + c);
@@ -1590,8 +1583,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
               [&](const int c, Net& local) {
                 Net w;
                 if (UseSpline) {
-                  int k4; Net t_sp;
-                  spline_locate_pair(edge_dist(e), sp_inv_h, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp);
+                  int k4; Net t_sp, inv_h_unused;
+                  spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, inv_h_unused);
                   w = spline_eval(sp_coeff, k4, w_off + c, t_sp);
                 } else {
                   w = tp_w(e, w_off + c);

@@ -40,6 +40,8 @@ SafeTensors::SafeTensors(const std::string& path) {
     const auto offsets = info.at("data_offsets").get<std::vector<std::size_t>>();
     const std::size_t begin = offsets.at(0);
     const std::size_t end = offsets.at(1);
+    if (begin > end || end > payload_size)
+      throw std::runtime_error("SafeTensors: out-of-bounds data_offsets for tensor " + it.key());
     const int64_t n = t.numel();
     t.data.resize(static_cast<std::size_t>(n));
 

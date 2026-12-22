@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -280,7 +281,7 @@ void eval_edge_geometry(View2D bessel, View1D cutoff, View2D sh, RView1D node_es
             const int Zu = z_dev(spec(esrc(e)));
             const int Zv = z_dev(spec(edst(e)));
             const double r0 = 0.5 * (dt_cov(Zu) + dt_cov(Zv));
-            const double t = r / r0;
+            const double t = Kokkos::fmax(r / r0, 1e-6);
             const double f = dt_a * Kokkos::pow(t, dt_q) / (1.0 + Kokkos::pow(t, dt_q - dt_p));
             x = 1.0 / (1.0 + f);
           } else if (dt == Model::DistanceTransform::Soft) {
@@ -297,9 +298,18 @@ void eval_edge_geometry(View2D bessel, View1D cutoff, View2D sh, RView1D node_es
 
           const double cut_mul = apply_cut ? env : 1.0;
           if (rtype == Model::RadialType::Bessel) {
-            const double mul = pref * cut_mul / x;
-            for (int k = 0; k < nb; ++k) {
-              bessel(e, k) = static_cast<Net>(mul * Kokkos::sin(bw(k) * x));
+            const double p_cut = pref * cut_mul;
+            if (x > 1e-8) {
+              const double mul = p_cut / x;
+              for (int k = 0; k < nb; ++k) {
+                bessel(e, k) = static_cast<Net>(mul * Kokkos::sin(bw(k) * x));
+              }
+            } else {
+              for (int k = 0; k < nb; ++k) {
+                const double w = bw(k);
+                const double wx = w * x;
+                bessel(e, k) = static_cast<Net>(p_cut * w * (1.0 - wx * wx / 6.0));
+              }
             }
           } else if (rtype == Model::RadialType::Gaussian) {
             for (int k = 0; k < nb; ++k) {
@@ -334,7 +344,7 @@ void eval_edge_geometry(View2D bessel, View1D cutoff, View2D sh, RView1D node_es
                                zbl_c3 * Kokkos::exp(-0.2016 * u);
             const double v_edge = (14.3996 * static_cast<double>(Zu * Zv)) * (phi * inv_r);
             const double e_zbl = 0.5 * v_edge * poly_cutoff_val(r, r_max_z, zbl_p);
-            Kokkos::atomic_add(&node_es_acc(edst(e)), e_zbl);
+            Kokkos::atomic_add(&node_es_acc(edst(e)), static_cast<Real>(e_zbl));
           }
         }
 
@@ -445,7 +455,7 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
             const int Zu = z_dev(spec(esrc(e)));
             const int Zv = z_dev(spec(edst(e)));
             const double r0 = 0.5 * (dt_cov(Zu) + dt_cov(Zv));
-            const double t = r / r0;
+            const double t = Kokkos::fmax(r / r0, 1e-6);
             const double tq = Kokkos::pow(t, dt_q);
             const double tqp = Kokkos::pow(t, dt_q - dt_p);
             const double denom = 1.0 + tqp;
@@ -469,19 +479,34 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
           }
 
           if (rtype == Model::RadialType::Bessel) {
-            const double inv_x = 1.0 / x;
-            const double inv_x2 = inv_x * inv_x;
-            for (int k = 0; k < nb; ++k) {
-              const double w = bw(k);
-              const double s = Kokkos::sin(w * x);
-              const double c = Kokkos::cos(w * x);
-              const double b_val = pref * s * inv_x;
-              const double db_dr = pref * (w * c * x - s) * inv_x2 * dx_dr;
-              const double g_b = static_cast<double>(d_bessel(e, k));
-              if (apply_cut) {
-                dE_dr += g_b * (db_dr * env + b_val * d_env_dr);
-              } else {
-                dE_dr += g_b * db_dr;
+            if (x > 1e-8) {
+              const double inv_x = 1.0 / x;
+              const double inv_x2 = inv_x * inv_x;
+              for (int k = 0; k < nb; ++k) {
+                const double w = bw(k);
+                const double s = Kokkos::sin(w * x);
+                const double c = Kokkos::cos(w * x);
+                const double b_val = pref * s * inv_x;
+                const double db_dr = pref * (w * c * x - s) * inv_x2 * dx_dr;
+                const double g_b = static_cast<double>(d_bessel(e, k));
+                if (apply_cut) {
+                  dE_dr += g_b * (db_dr * env + b_val * d_env_dr);
+                } else {
+                  dE_dr += g_b * db_dr;
+                }
+              }
+            } else {
+              for (int k = 0; k < nb; ++k) {
+                const double w = bw(k);
+                const double wx = w * x;
+                const double b_val = pref * w * (1.0 - wx * wx / 6.0);
+                const double db_dr = pref * (-w * w * w * x / 3.0) * dx_dr;
+                const double g_b = static_cast<double>(d_bessel(e, k));
+                if (apply_cut) {
+                  dE_dr += g_b * (db_dr * env + b_val * d_env_dr);
+                } else {
+                  dE_dr += g_b * db_dr;
+                }
               }
             }
           } else if (rtype == Model::RadialType::Gaussian) {
@@ -647,56 +672,84 @@ struct PairSplineCache {
   std::vector<RadialSpline> dens_splines;
 };
 
+struct KSpaceCache {
+  bool valid = false;
+  int n_graphs = 0;
+  std::vector<int> n_atoms_per_graph;
+  std::vector<std::array<int, 3>> pbcs;
+  std::vector<std::array<double, 9>> cells;
+  KSpaceGeometry kg;
+};
+
+struct CoreOutputs {
+  RView1D total_e_graph;
+  RView1D per_atom_energy;
+  RView1D inter_e_graph;
+  RView1D elec_e_graph;
+  RView1D le_graph;
+  RView2D dipole_graph;
+  RView2D q_tot;
+  RView2D s_tot;
+  RView2D final_fukui;
+  RView2D d_pos;
+  RView2D d_strain;
+};
+
+bool device_spec_matches(IView1D spec, IView1D cached, int N) {
+  if (static_cast<int>(cached.extent(0)) != N) return false;
+  if (N == 0) return true;
+  int diff = 0;
+  Kokkos::parallel_reduce(
+      "mp::spec_eq", RangePolicy(0, N),
+      KOKKOS_LAMBDA(const int i, int& d) {
+        if (spec(i) != cached(i)) d = 1;
+      },
+      Kokkos::BOr<int>(diff));
+  return (diff == 0);
+}
+
+CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCache& pair_splines,
+                              const BatchedGraph& g, const KSpaceGeometry& kg,
+                              RView1D d_ta, RView1D d_tb, RView2D d_ef,
+                              const SpeciesBuckets* sp_buckets, bool use_pair_splines,
+                              bool compute_forces, double ms_neigh, double ms_kgeom);
+
 }  // namespace
 
 struct Calculator::Impl {
   Model model;
   Options opts;
+  mutable std::mutex mtx;
   mutable Workspace ws;
   mutable NeighborCache ncache;
+  mutable KSpaceCache kcache;
   mutable PairSplineCache pair_splines;
   mutable SpeciesBuckets sp_buckets;
-  mutable std::vector<int> sp_buckets_z;
+  mutable std::vector<int> sp_buckets_spec;  // cached species indices [N]
+  mutable IView1D dev_spec_cache;            // device mirror of cached species [N]
+  mutable bool dev_spec_pair_ok = false;
 
   Impl(const std::string& json_path, const std::string& st_path, Options o)
-      : model(load_model(json_path, st_path)), opts(o) {
-    if (opts.gemm.has_value()) set_gemm_mode(*opts.gemm);
-  }
+      : model(load_model(json_path, st_path)), opts(o) {}
 
-  const SpeciesBuckets* prepare_species_buckets(const std::vector<System>& systems, int N) const {
-    if (N < 32) return nullptr;
+  void build_species_buckets_from_spec(const std::vector<int>& spec_vec, int N) const {
+    if (N < 32) {
+      sp_buckets.n_nodes = 0;
+      sp_buckets.active_species.clear();
+      return;
+    }
     bool need = false;
     for (const auto& l : model.layers) {
       if (l.has_species_skip_tp) need = true;
     }
-    if (!need) return nullptr;
-
-    // Fast path: check if concatenated atomic_numbers match cached permutation
-    if (sp_buckets.n_nodes == N && static_cast<int>(sp_buckets_z.size()) == N) {
-      bool match = true;
-      int idx = 0;
-      for (const auto& s : systems) {
-        for (int z : s.atomic_numbers) {
-          if (sp_buckets_z[idx++] != z) {
-            match = false;
-            break;
-          }
-        }
-        if (!match) break;
-      }
-      if (match) return &sp_buckets;
+    if (!need) {
+      sp_buckets.n_nodes = 0;
+      sp_buckets.active_species.clear();
+      return;
     }
 
-    sp_buckets_z.resize(N);
     std::vector<int> counts(static_cast<std::size_t>(model.num_elements), 0);
-    int idx = 0;
-    for (const auto& s : systems) {
-      for (int z : s.atomic_numbers) {
-        sp_buckets_z[idx++] = z;
-        const int sp = model.z_to_species[z];
-        counts[static_cast<std::size_t>(sp)]++;
-      }
-    }
+    for (int i = 0; i < N; ++i) counts[static_cast<std::size_t>(spec_vec[i])]++;
 
     sp_buckets.n_nodes = N;
     sp_buckets.active_species.clear();
@@ -719,16 +772,12 @@ struct Calculator::Impl {
     }
     auto h_perm = Kokkos::create_mirror_view(sp_buckets.perm);
     for (int i = 0; i < N; ++i) {
-      const int sp = model.z_to_species[sp_buckets_z[i]];
-      h_perm(cursor[static_cast<std::size_t>(sp)]++) = i;
+      h_perm(cursor[static_cast<std::size_t>(spec_vec[i])]++) = i;
     }
     Kokkos::deep_copy(sp_buckets.perm, h_perm);
-    return &sp_buckets;
   }
 
-  // Ensure on-the-fly active-pair radial splines are built for distance-transformed generic models
-  // (e.g. MACE-OMAT-0 with AgnesiTransform). Returns true if active pair splines are ready.
-  bool prepare_pair_splines(const std::vector<System>& systems) const {
+  bool build_pair_splines_from_spec(const std::vector<int>& spec_vec, int N) const {
     if (model.distance_transform == Model::DistanceTransform::None) return false;
     static const bool env_ok = [] {
       const char* e = std::getenv("MACE_POLAR_RADIAL_SPLINE");
@@ -745,21 +794,16 @@ struct Calculator::Impl {
     std::vector<uint8_t> seen(static_cast<std::size_t>(model.num_elements), 0);
     std::vector<int> active;
     active.reserve(8);
-    for (const auto& s : systems) {
-      for (int z : s.atomic_numbers) {
-        const int sp = (z >= 0 && z < static_cast<int>(model.z_to_species.size()))
-                           ? model.z_to_species[z]
-                           : -1;
-        if (sp >= 0 && !seen[static_cast<std::size_t>(sp)]) {
-          seen[static_cast<std::size_t>(sp)] = 1;
-          active.push_back(sp);
-        }
+    for (int i = 0; i < N; ++i) {
+      const int sp = spec_vec[i];
+      if (sp >= 0 && sp < model.num_elements && !seen[static_cast<std::size_t>(sp)]) {
+        seen[static_cast<std::size_t>(sp)] = 1;
+        active.push_back(sp);
       }
     }
     if (active.empty() || active.size() > 7) return false;
     std::sort(active.begin(), active.end());
 
-    // Fast path: reuse cache if active species is a subset of already-cached species
     auto& pc = pair_splines;
     if (pc.n_pairs > 0 && active.size() <= pc.active_species.size()) {
       bool subset = true;
@@ -815,6 +859,84 @@ struct Calculator::Impl {
     }
     return true;
   }
+
+  void prepare_host_species_caches(const std::vector<System>& systems, int N,
+                                   const SpeciesBuckets*& out_buckets,
+                                   bool& out_pair_splines) const {
+    bool match = (static_cast<int>(sp_buckets_spec.size()) == N);
+    if (match) {
+      int idx = 0;
+      for (const auto& s : systems) {
+        for (int i = 0; i < s.n_atoms; ++i) {
+          const int z = s.atomic_numbers[i];
+          const int sp = (z >= 0 && z < static_cast<int>(model.z_to_species.size()))
+                             ? model.z_to_species[z]
+                             : -1;
+          if (sp_buckets_spec[idx++] != sp) {
+            match = false;
+            break;
+          }
+        }
+        if (!match) break;
+      }
+    }
+    if (!match) {
+      sp_buckets_spec.resize(N);
+      int idx = 0;
+      for (const auto& s : systems) {
+        for (int i = 0; i < s.n_atoms; ++i) {
+          const int z = s.atomic_numbers[i];
+          const int sp = (z >= 0 && z < static_cast<int>(model.z_to_species.size()))
+                             ? model.z_to_species[z]
+                             : -1;
+          if (sp < 0) throw std::runtime_error("Unsupported atomic number Z=" + std::to_string(z));
+          sp_buckets_spec[idx++] = sp;
+        }
+      }
+      build_species_buckets_from_spec(sp_buckets_spec, N);
+      dev_spec_pair_ok = build_pair_splines_from_spec(sp_buckets_spec, N);
+      dev_spec_cache = IView1D();  // invalidate device mirror
+    }
+    out_buckets = (sp_buckets.n_nodes == N && !sp_buckets.active_species.empty()) ? &sp_buckets : nullptr;
+    out_pair_splines = dev_spec_pair_ok;
+  }
+
+  // Zero-D2H-copy species cache preparation for compute_device() when species unchanged.
+  void prepare_device_species_caches(IView1D spec, int N,
+                                     const SpeciesBuckets*& out_buckets,
+                                     bool& out_pair_splines) const {
+    bool match = (static_cast<int>(sp_buckets_spec.size()) == N) &&
+                 device_spec_matches(spec, dev_spec_cache, N);
+    if (!match) {
+      auto h_spec = Kokkos::create_mirror_view_and_copy(HostSpace(), spec);
+      sp_buckets_spec.resize(N);
+      for (int i = 0; i < N; ++i) sp_buckets_spec[i] = h_spec(i);
+      build_species_buckets_from_spec(sp_buckets_spec, N);
+      dev_spec_pair_ok = build_pair_splines_from_spec(sp_buckets_spec, N);
+      if (static_cast<int>(dev_spec_cache.extent(0)) != N) {
+        dev_spec_cache = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mp:dev_spec"), N);
+      }
+      Kokkos::deep_copy(ExecSpace(), dev_spec_cache, spec);
+    }
+    out_buckets = (sp_buckets.n_nodes == N && !sp_buckets.active_species.empty()) ? &sp_buckets : nullptr;
+    out_pair_splines = dev_spec_pair_ok;
+  }
+
+  KSpaceGeometry get_or_build_kspace(const BatchedGraph& g) const {
+    if (kcache.valid && kcache.n_graphs == g.n_graphs &&
+        kcache.n_atoms_per_graph == g.n_atoms_per_graph &&
+        kcache.pbcs == g.pbcs && kcache.cells == g.cells) {
+      update_kspace_trig(kcache.kg, g);
+      return kcache.kg;
+    }
+    kcache.kg = build_kspace_geometry(ws, g, model.polar);
+    kcache.valid = true;
+    kcache.n_graphs = g.n_graphs;
+    kcache.n_atoms_per_graph = g.n_atoms_per_graph;
+    kcache.pbcs = g.pbcs;
+    kcache.cells = g.cells;
+    return kcache.kg;
+  }
 };
 
 Calculator::Calculator(const std::string& json_path, const std::string& safetensors_path,
@@ -823,23 +945,29 @@ Calculator::Calculator(const std::string& json_path, const std::string& safetens
 
 DeviceGeom Calculator::stage(const std::vector<System>& systems) const {
   const auto& m = impl_->model;
-  auto& ws = impl_->ws;
   DeviceGeom dg;
   dg.B = static_cast<int>(systems.size());
   int ntot = 0;
-  for (const auto& s : systems) ntot += s.n_atoms;
+  for (const auto& s : systems) {
+    if (static_cast<int>(s.atomic_numbers.size()) != s.n_atoms ||
+        static_cast<int>(s.positions.size()) != 3 * s.n_atoms)
+      throw std::invalid_argument("stage: atomic_numbers/positions length mismatch with n_atoms");
+    ntot += s.n_atoms;
+  }
   dg.Ntot = ntot;
+  dg.staged = true;
 
-  dg.pos = ws.r2("dg:pos", ntot, 3);
-  dg.sid = ws.i1("dg:sid", ntot);
-  dg.spec = ws.i1("dg:spec", ntot);
-  dg.soff = ws.i1("dg:soff", dg.B);
-  dg.scnt = ws.i1("dg:scnt", dg.B);
-  dg.sper = ws.i1("dg:sper", dg.B);
-  dg.scell = ws.r2("dg:scell", dg.B, 9);
-  dg.charge = ws.r1("dg:charge", dg.B);
-  dg.spin = ws.r1("dg:spin", dg.B);
-  dg.ext_field = ws.r2("dg:efield", dg.B, 3);
+  // Allocate standalone owned Kokkos views (never aliasing Calculator::ws!).
+  dg.pos = RView2D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:pos"), ntot, 3);
+  dg.sid = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:sid"), ntot);
+  dg.spec = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:spec"), ntot);
+  dg.soff = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:soff"), dg.B);
+  dg.scnt = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:scnt"), dg.B);
+  dg.sper = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:sper"), dg.B);
+  dg.scell = RView2D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:scell"), dg.B, 9);
+  dg.charge = RView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:charge"), dg.B);
+  dg.spin = RView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:spin"), dg.B);
+  dg.ext_field = RView2D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:efield"), dg.B, 3);
 
   auto h_pos = Kokkos::create_mirror_view(dg.pos);
   auto h_sid = Kokkos::create_mirror_view(dg.sid);
@@ -886,68 +1014,112 @@ DeviceGeom Calculator::stage(const std::vector<System>& systems) const {
 }
 
 DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_forces) const {
+  std::lock_guard<std::mutex> lk(impl_->mtx);
+  ScopedGemmMode gemm_guard(impl_->opts.gemm);
   const auto& m = impl_->model;
   auto& ws = impl_->ws;
-  // Unpack tiny per-graph metadata to construct host Systems wrapper (positions & cells live on device;
-  // for a zero-copy pure-device path we also mirror into workspace results on device).
-  auto h_pos = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.pos);
-  auto h_spec = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.spec);
-  auto h_soff = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.soff);
-  auto h_scnt = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.scnt);
-  auto h_sper = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.sper);
-  auto h_scell = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.scell);
-  auto h_chg = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.charge);
-  auto h_spn = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.spin);
-  auto h_ef = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.ext_field);
+  const int B = geom.B;
+  const int N = geom.Ntot;
 
-  std::vector<System> sys(geom.B);
-  for (int b = 0; b < geom.B; ++b) {
-    auto& s = sys[b];
-    s.n_atoms = h_scnt(b);
-    s.atomic_numbers.resize(s.n_atoms);
-    s.positions.resize(s.n_atoms * 3);
-    const int off = h_soff(b);
-    for (int i = 0; i < s.n_atoms; ++i) {
-      s.atomic_numbers[i] = m.atomic_numbers[h_spec(off + i)];
-      for (int d = 0; d < 3; ++d) s.positions[3 * i + d] = h_pos(off + i, d);
-    }
-    for (int k = 0; k < 9; ++k) s.cell[k] = h_scell(b, k);
-    s.pbc = {(h_sper(b) & 1) != 0, (h_sper(b) & 2) != 0, (h_sper(b) & 4) != 0};
-    s.total_charge = h_chg(b);
-    s.total_spin = h_spn(b);
-    for (int d = 0; d < 3; ++d) s.external_field[d] = h_ef(b, d);
+  NeighborCache* ncache_ptr = impl_->opts.cache_neighbors ? &impl_->ncache : nullptr;
+  const double skin = impl_->opts.cache_neighbors ? impl_->opts.neighbor_skin : 0.0;
+
+  const BatchedGraph g = build_batched_graph_device(
+      ws, B, N, geom.pos, geom.sid, geom.spec, geom.soff, geom.scnt, geom.sper, geom.scell,
+      m.r_max, ncache_ptr, skin, m.has_polar);
+
+  KSpaceGeometry kg;
+  RView1D d_ta, d_tb;
+  RView2D d_ef;
+  if (m.has_polar) {
+    kg = impl_->get_or_build_kspace(g);
+    d_ta = ws.r1("mp:ta", B);
+    d_tb = ws.r1("mp:tb", B);
+    d_ef = geom.ext_field;
+    auto chg = geom.charge;
+    auto spn = geom.spin;
+    Kokkos::parallel_for(
+        "mp::dev_targets", RangePolicy(0, B), KOKKOS_LAMBDA(const int b) {
+          d_ta(b) = 0.5 * (chg(b) + (spn(b) - 1.0));
+          d_tb(b) = 0.5 * (chg(b) - (spn(b) - 1.0));
+        });
+  } else {
+    kg.atom_offsets = ws.i1("mp:aoff_np", B + 1);
+    kg.graph_is_pbc = ws.i1("mp:pbc_np", B);
+    auto aoff = kg.atom_offsets;
+    auto pbc = kg.graph_is_pbc;
+    auto soff = geom.soff;
+    auto sper = geom.sper;
+    Kokkos::parallel_for(
+        "mp::dev_kg_np", RangePolicy(0, B + 1), KOKKOS_LAMBDA(const int b) {
+          if (b < B) {
+            aoff(b) = soff(b);
+            pbc(b) = (sper(b) != 0) ? 1 : 0;
+          } else {
+            aoff(B) = N;
+          }
+        });
   }
 
-  Results r = compute(sys, compute_forces);
+  const SpeciesBuckets* sp_buckets = nullptr;
+  bool use_pair_splines = false;
+  impl_->prepare_device_species_caches(geom.spec, N, sp_buckets, use_pair_splines);
+
+  const CoreOutputs out = compute_core_impl(
+      m, ws, impl_->pair_splines, g, kg, d_ta, d_tb, d_ef, sp_buckets, use_pair_splines,
+      compute_forces, 0.0, 0.0);
+
   DeviceResults dr;
-  dr.energy = ws.r1("dr:e", geom.B);
-  dr.forces = ws.r2("dr:f", geom.Ntot, 3);
-  dr.virial = ws.r2("dr:v", geom.B, 6);
-  dr.charges = ws.r1("dr:q", geom.Ntot);
-  dr.dipole = ws.r2("dr:dip", geom.B, 3);
-
-  auto he = Kokkos::create_mirror_view(dr.energy);
-  auto hq = Kokkos::create_mirror_view(dr.charges);
-  auto hdip = Kokkos::create_mirror_view(dr.dipole);
-  for (int b = 0; b < geom.B; ++b) {
-    he(b) = r.energy[b];
-    for (int d = 0; d < 3; ++d) hdip(b, d) = r.dipole[3 * b + d];
+  dr.energy = out.total_e_graph;
+  dr.per_atom_energy = out.per_atom_energy;
+  if (m.has_polar) {
+    dr.charges = ws.r1("dr:q", N);
+    auto dq = dr.charges;
+    auto qt = out.q_tot;
+    Kokkos::parallel_for(
+        "mp::dr_q", RangePolicy(0, N), KOKKOS_LAMBDA(const int i) { dq(i) = qt(i, 0); });
+    dr.dipole = out.dipole_graph;
+  } else {
+    dr.charges = ws.r1("dr:q", N, true);
+    dr.dipole = ws.r2("dr:dip", B, 3, true);
   }
-  for (int i = 0; i < geom.Ntot; ++i) hq(i) = r.charges[i];
-  Kokkos::deep_copy(dr.energy, he);
-  Kokkos::deep_copy(dr.charges, hq);
-  Kokkos::deep_copy(dr.dipole, hdip);
   if (compute_forces) {
-    auto hf = Kokkos::create_mirror_view(dr.forces);
-    auto hv = Kokkos::create_mirror_view(dr.virial);
-    for (int i = 0; i < geom.Ntot; ++i)
-      for (int d = 0; d < 3; ++d) hf(i, d) = r.forces[3 * i + d];
-    for (int b = 0; b < geom.B; ++b)
-      for (int k = 0; k < 6; ++k) hv(b, k) = r.virial[6 * b + k];
-    Kokkos::deep_copy(dr.forces, hf);
-    Kokkos::deep_copy(dr.virial, hv);
+    dr.forces = ws.r2("dr:f", N, 3);
+    dr.dEdstrain = out.d_strain;
+    dr.virial = ws.r2("dr:v", B, 6);
+    auto f = dr.forces;
+    auto dp = out.d_pos;
+    Kokkos::parallel_for(
+        "mp::dr_f", RangePolicy(0, N * 3), KOKKOS_LAMBDA(const int idx) {
+          const int i = idx / 3, d = idx % 3;
+          f(i, d) = -dp(i, d);
+        });
+    auto v = dr.virial;
+    auto ds = out.d_strain;
+    Kokkos::parallel_for(
+        "mp::dr_v", RangePolicy(0, B * 6), KOKKOS_LAMBDA(const int idx) {
+          const int b = idx / 6, k = idx % 6;
+          v(b, k) = -ds(b, k);
+        });
   }
   return dr;
+}
+
+std::size_t Calculator::workspace_bytes() const {
+  std::lock_guard<std::mutex> lk(impl_->mtx);
+  return impl_->ws.allocated_bytes();
+}
+
+void Calculator::release_workspace() const {
+  std::lock_guard<std::mutex> lk(impl_->mtx);
+  impl_->ws.release();
+  impl_->ncache = NeighborCache{};
+  impl_->kcache = KSpaceCache{};
+  impl_->pair_splines = PairSplineCache{};
+  impl_->sp_buckets = SpeciesBuckets{};
+  impl_->sp_buckets_spec.clear();
+  impl_->dev_spec_cache = IView1D();
+  impl_->dev_spec_pair_ok = false;
 }
 
 Calculator::~Calculator() = default;
@@ -962,8 +1134,9 @@ Results Calculator::compute(const System& system, bool compute_forces) const {
 }
 
 Results Calculator::compute(const std::vector<System>& systems, bool compute_forces) const {
+  std::lock_guard<std::mutex> lk(impl_->mtx);
+  ScopedGemmMode gemm_guard(impl_->opts.gemm);
   const auto& m = impl_->model;
-  const auto& pol = m.polar;
   auto& ws = impl_->ws;
 
   static const int prof_lvl = [] {
@@ -971,7 +1144,6 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
     return e ? std::atoi(e) : 0;
   }();
   const bool do_prof = (prof_lvl >= 1);
-  const bool do_prof2 = (prof_lvl >= 2);
   using Clock = std::chrono::steady_clock;
   auto tic = [&]() {
     if (do_prof) Kokkos::fence();
@@ -981,15 +1153,17 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
     if (do_prof) Kokkos::fence();
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
   };
-  auto t_all = tic();
-  auto t0 = t_all;
+  auto t0 = tic();
 
-  const BatchedGraph g = build_batched_graph(ws, systems, m.z_to_species, m.r_max, &impl_->ncache);
+  NeighborCache* ncache_ptr = impl_->opts.cache_neighbors ? &impl_->ncache : nullptr;
+  const double skin = impl_->opts.cache_neighbors ? impl_->opts.neighbor_skin : 0.0;
+  const BatchedGraph g = build_batched_graph(ws, systems, m.z_to_species, m.r_max, ncache_ptr, skin);
   const double ms_neigh = do_prof ? toc_ms(t0) : 0.0;
   t0 = tic();
+
   KSpaceGeometry kg;
   if (m.has_polar) {
-    kg = build_kspace_geometry(ws, g, pol);
+    kg = impl_->get_or_build_kspace(g);
   } else {
     kg.atom_offsets = ws.i1("mp:aoff_np", g.n_graphs + 1);
     kg.graph_is_pbc = ws.i1("mp:pbc_np", g.n_graphs);
@@ -1008,12 +1182,7 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
   const double ms_kgeom = do_prof ? toc_ms(t0) : 0.0;
   const int B = g.n_graphs;
   const int N = g.n_atoms;
-  const int E = g.n_edges;
-  const int n_sig = m.has_polar ? static_cast<int>(pol.field_feature_widths.size()) : 0;
-  const int field_dim = n_sig * 4;
-  t0 = tic();
 
-  // Per-graph charge/spin targets & external field on device (Workspace-backed, zero malloc!)
   RView1D d_ta, d_tb;
   RView2D d_ef;
   if (m.has_polar) {
@@ -1034,6 +1203,126 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
     Kokkos::deep_copy(d_tb, h_tb);
     Kokkos::deep_copy(d_ef, h_ef);
   }
+
+  const SpeciesBuckets* sp_buckets = nullptr;
+  bool use_pair_splines = false;
+  impl_->prepare_host_species_caches(systems, N, sp_buckets, use_pair_splines);
+
+  const CoreOutputs out = compute_core_impl(
+      m, ws, impl_->pair_splines, g, kg, d_ta, d_tb, d_ef, sp_buckets, use_pair_splines,
+      compute_forces, ms_neigh, ms_kgeom);
+
+  // Copy Results to Host
+  Kokkos::fence();
+  auto h_tot_e = Kokkos::create_mirror_view_and_copy(HostSpace(), out.total_e_graph);
+  auto h_int_e = Kokkos::create_mirror_view_and_copy(HostSpace(), out.inter_e_graph);
+  auto h_pa_e = Kokkos::create_mirror_view_and_copy(HostSpace(), out.per_atom_energy);
+
+  Results res;
+  res.n_atoms = g.n_atoms_per_graph;
+  res.energy.resize(B);
+  res.per_atom_energy.resize(N);
+  res.interaction_energy.resize(B);
+  res.electrostatic_energy.assign(B, 0.0);
+  res.electron_energy.assign(B, 0.0);
+  res.dipole.assign(B * 3, 0.0);
+  res.charges.assign(N, 0.0);
+  res.spins.assign(N, 0.0);
+  res.density_coefficients.assign(N * 4, 0.0);
+  res.fukui_functions.assign(N * 2, 0.0);
+
+  for (int b = 0; b < B; ++b) {
+    res.energy[b] = h_tot_e(b);
+    res.interaction_energy[b] = h_int_e(b);
+  }
+  for (int i = 0; i < N; ++i) res.per_atom_energy[i] = h_pa_e(i);
+
+  if (m.has_polar) {
+    auto h_el_e = Kokkos::create_mirror_view_and_copy(HostSpace(), out.elec_e_graph);
+    auto h_le_e = Kokkos::create_mirror_view_and_copy(HostSpace(), out.le_graph);
+    auto h_dip = Kokkos::create_mirror_view_and_copy(HostSpace(), out.dipole_graph);
+    auto h_qt = Kokkos::create_mirror_view_and_copy(HostSpace(), out.q_tot);
+    auto h_st = Kokkos::create_mirror_view_and_copy(HostSpace(), out.s_tot);
+    auto h_fk = Kokkos::create_mirror_view_and_copy(HostSpace(), out.final_fukui);
+    for (int b = 0; b < B; ++b) {
+      res.electrostatic_energy[b] = h_el_e(b);
+      res.electron_energy[b] = h_le_e(b);
+      for (int d = 0; d < 3; ++d) res.dipole[3 * b + d] = h_dip(b, d);
+    }
+    for (int i = 0; i < N; ++i) {
+      res.charges[i] = h_qt(i, 0);
+      res.spins[i] = h_st(i, 0);
+      for (int k = 0; k < 4; ++k) res.density_coefficients[4 * i + k] = h_qt(i, k);
+      res.fukui_functions[2 * i + 0] = h_fk(i, 0);
+      res.fukui_functions[2 * i + 1] = h_fk(i, 1);
+    }
+  }
+
+  if (compute_forces) {
+    auto h_dp = Kokkos::create_mirror_view_and_copy(HostSpace(), out.d_pos);
+    auto h_ds = Kokkos::create_mirror_view_and_copy(HostSpace(), out.d_strain);
+    res.forces.resize(N * 3);
+    res.dEdstrain.resize(B * 6);
+    res.virial.resize(B * 6);
+    res.stress_ase_voigt.resize(B * 6, 0.0);
+    for (int i = 0; i < N; ++i) {
+      res.forces[3 * i + 0] = -h_dp(i, 0);
+      res.forces[3 * i + 1] = -h_dp(i, 1);
+      res.forces[3 * i + 2] = -h_dp(i, 2);
+    }
+    for (int b = 0; b < B; ++b) {
+      for (int k = 0; k < 6; ++k) {
+        res.dEdstrain[6 * b + k] = h_ds(b, k);
+        res.virial[6 * b + k] = -h_ds(b, k);
+      }
+      const bool is_pbc = (g.pbcs[b][0] || g.pbcs[b][1] || g.pbcs[b][2]);
+      if (is_pbc && g.volumes[b] > 1e-12) {
+        const double inv_v = 1.0 / g.volumes[b];
+        // ASE Voigt order: [xx, yy, zz, yz, xz, xy]
+        res.stress_ase_voigt[6 * b + 0] = h_ds(b, 0) * inv_v;
+        res.stress_ase_voigt[6 * b + 1] = h_ds(b, 1) * inv_v;
+        res.stress_ase_voigt[6 * b + 2] = h_ds(b, 2) * inv_v;
+        res.stress_ase_voigt[6 * b + 3] = h_ds(b, 5) * inv_v;
+        res.stress_ase_voigt[6 * b + 4] = h_ds(b, 4) * inv_v;
+        res.stress_ase_voigt[6 * b + 5] = h_ds(b, 3) * inv_v;
+      }
+    }
+  }
+  return res;
+}
+
+namespace {
+
+CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCache& pair_splines,
+                              const BatchedGraph& g, const KSpaceGeometry& kg,
+                              RView1D d_ta, RView1D d_tb, RView2D d_ef,
+                              const SpeciesBuckets* sp_buckets, bool use_pair_splines,
+                              bool compute_forces, double ms_neigh, double ms_kgeom) {
+  const auto& pol = m.polar;
+
+  static const int prof_lvl = [] {
+    const char* e = std::getenv("MACE_POLAR_PROFILE");
+    return e ? std::atoi(e) : 0;
+  }();
+  const bool do_prof = (prof_lvl >= 1);
+  const bool do_prof2 = (prof_lvl >= 2);
+  using Clock = std::chrono::steady_clock;
+  auto tic = [&]() {
+    if (do_prof) Kokkos::fence();
+    return Clock::now();
+  };
+  auto toc_ms = [&](Clock::time_point t0) {
+    if (do_prof) Kokkos::fence();
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  };
+  auto t_all = tic();
+  auto t0 = t_all;
+
+  const int B = g.n_graphs;
+  const int N = g.n_atoms;
+  const int E = g.n_edges;
+  const int n_sig = m.has_polar ? static_cast<int>(pol.field_feature_widths.size()) : 0;
+  const int field_dim = n_sig * 4;
 
   // =========================================================================
   // 1. Atomic energies + Initial node embedding + Edge geometry
@@ -1073,18 +1362,16 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
   }
 
   RView1D node_es_acc = ws.r1("mp:node_es", N, true);
-  const SpeciesBuckets* sp_buckets = impl_->prepare_species_buckets(systems, N);
-  const bool use_pair_splines = impl_->prepare_pair_splines(systems);
   auto active_tp_spline = [&](int li) -> const RadialSpline* {
-    if (use_pair_splines && impl_->pair_splines.tp_w_splines[li].enabled) {
-      return &impl_->pair_splines.tp_w_splines[li];
+    if (use_pair_splines && pair_splines.tp_w_splines[li].enabled) {
+      return &pair_splines.tp_w_splines[li];
     }
     if (m.layers[li].tp_w_spline.enabled) return &m.layers[li].tp_w_spline;
     return nullptr;
   };
   auto active_dens_spline = [&](int li) -> const RadialSpline* {
-    if (use_pair_splines && impl_->pair_splines.dens_splines[li].enabled) {
-      return &impl_->pair_splines.dens_splines[li];
+    if (use_pair_splines && pair_splines.dens_splines[li].enabled) {
+      return &pair_splines.dens_splines[li];
     }
     return nullptr;
   };
@@ -1098,7 +1385,7 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
   View2D bessel = need_bessel ? ws.n2("mp:bessel", E, m.num_bessel) : View2D();
   View1D cutoff = need_bessel ? ws.n1("mp:cutoff", E) : View1D();
   IView1D edge_pair = use_pair_splines ? ws.i1("mp:epair", E) : IView1D();
-  IView2D pair_lut = use_pair_splines ? impl_->pair_splines.species_pair_lut : IView2D();
+  IView2D pair_lut = use_pair_splines ? pair_splines.species_pair_lut : IView2D();
   View2D sh = ws.n2("mp:sh", E, 16);
   eval_edge_geometry(bessel, cutoff, sh, node_es_acc, edge_pair, pair_lut, g, m, need_bessel,
                      use_pair_splines);
@@ -1190,6 +1477,8 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
         auto sp_c = dn_sp->coeff;
         const int sp_K = dn_sp->K;
         const double sp_inv_h = dn_sp->inv_h;
+        const double sp_r_max = dn_sp->r_max;
+        const bool sp_sqrt = dn_sp->sqrt_grid;
         const bool has_p = (dn_sp->n_pairs > 1);
         Kokkos::parallel_for(
             "mp::dens_scat_sp", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
@@ -1197,7 +1486,9 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
               const int k0 = dst_off(n), k1 = dst_off(n + 1);
               for (int k = k0; k < k1; ++k) {
                 const int e = dst_edges(k);
-                const double u = edist(e) * sp_inv_h;
+                const double r = edist(e);
+                const double u = sp_sqrt ? (Kokkos::sqrt(r > 0.0 ? (r / sp_r_max) : 0.0) * sp_inv_h)
+                                         : (r * sp_inv_h);
                 int ki = static_cast<int>(u);
                 if (ki < 0) ki = 0;
                 if (ki >= sp_K) ki = sp_K - 1;
@@ -1389,9 +1680,11 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
     }
   }
 
-  // Scale-shift interaction energy per graph (per-species supported, zero-atomic!)
+  // Scale-shift interaction energy per graph + per-atom short-range energy (zero-atomic!)
   RView1D inter_e_graph = ws.r1("mp:inter_e", B);
+  RView1D per_atom_energy = ws.r1("mp:pa_e", N);
   {
+    auto ae = m.atomic_energies;
     auto scale_sp = m.scale_per_species;
     auto shift_sp = m.shift_per_species;
     auto spec = g.species;
@@ -1406,7 +1699,9 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
               Kokkos::TeamThreadRange(team, a0, a1),
               [&](const int n, double& acc) {
                 const int sp = spec(n);
-                acc += scale_sp(sp) * node_es_acc(n) + shift_sp(sp);
+                const double ie = scale_sp(sp) * node_es_acc(n) + shift_sp(sp);
+                per_atom_energy(n) = static_cast<Real>(ae(sp) + ie);
+                acc += ie;
               },
               s);
           Kokkos::single(Kokkos::PerTeam(team), [&]() { inter_e_graph(b) = s; });
@@ -1688,10 +1983,11 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
   const double ms_pol_fwd = do_prof ? toc_ms(t0) : 0.0;
   t0 = tic();
   double ms_pol_bwd = 0.0, ms_bb_bwd = 0.0;
-  RView2D d_pos = ws.r2("mp:d_pos", N, 3, true);
-  RView2D d_strain = ws.r2("mp:d_strain", B, 6, true);
+  RView2D d_pos, d_strain;
 
   if (compute_forces) {
+    d_pos = ws.r2("mp:d_pos", N, 3, true);
+    d_strain = ws.r2("mp:d_strain", B, 6, true);
     // Allocate accumulated gradients on node_feats_list[li]
     std::vector<IrrepTensor> d_nf_list(m.num_interactions);
     for (int li = 0; li < m.num_interactions; ++li) {
@@ -1731,12 +2027,12 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
               d_pos(i, 1) += fy;
               d_pos(i, 2) += fz;
               if (is_pbc(b) && (ex != 0.0 || ey != 0.0 || ez != 0.0)) {
-                Kokkos::atomic_add(&d_strain(b, 0), fx * pos(i, 0));
-                Kokkos::atomic_add(&d_strain(b, 1), fy * pos(i, 1));
-                Kokkos::atomic_add(&d_strain(b, 2), fz * pos(i, 2));
-                Kokkos::atomic_add(&d_strain(b, 3), 0.5 * (fx * pos(i, 1) + fy * pos(i, 0)));
-                Kokkos::atomic_add(&d_strain(b, 4), 0.5 * (fx * pos(i, 2) + fz * pos(i, 0)));
-                Kokkos::atomic_add(&d_strain(b, 5), 0.5 * (fy * pos(i, 2) + fz * pos(i, 1)));
+                Kokkos::atomic_add(&d_strain(b, 0), static_cast<Real>(fx * pos(i, 0)));
+                Kokkos::atomic_add(&d_strain(b, 1), static_cast<Real>(fy * pos(i, 1)));
+                Kokkos::atomic_add(&d_strain(b, 2), static_cast<Real>(fz * pos(i, 2)));
+                Kokkos::atomic_add(&d_strain(b, 3), static_cast<Real>(0.5 * (fx * pos(i, 1) + fy * pos(i, 0))));
+                Kokkos::atomic_add(&d_strain(b, 4), static_cast<Real>(0.5 * (fx * pos(i, 2) + fz * pos(i, 0))));
+                Kokkos::atomic_add(&d_strain(b, 5), static_cast<Real>(0.5 * (fy * pos(i, 2) + fz * pos(i, 1))));
               }
             });
       }
@@ -1788,12 +2084,12 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
         equiv_linear_bwd(d_pot_last, d_v_up, le.linear_up_v, true);
       }
 
-      // 7.4 Polar recursion backward
+      // 7.4 Polar recursion backward (shared Workspace prefix "BS" across steps!)
       const int n_steps = pol.num_recursion_steps;
       for (int st = n_steps - 1; st >= 0; --st) {
         const auto& fu = pol.field_updates[st];
         const auto& sc = step_caches[st];
-        const std::string sp = "BS" + std::to_string(st);
+        const std::string sp = "BS";
 
         RView2D d_qa_pre = ws.r2(sp + ".dqa_pre", N, 4);
         RView2D d_qb_pre = ws.r2(sp + ".dqb_pre", N, 4);
@@ -1936,7 +2232,8 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
     for (int li = m.num_interactions - 1; li >= 0; --li) {
       const auto& layer = m.layers[li];
       const auto& lc = layer_caches[li];
-      const std::string lp = "BL" + std::to_string(li);
+      // Shared Workspace prefix "BL" across interaction layers cuts backward VRAM by 2-3x!
+      const std::string lp = "BL";
 
       const bool is_residual =
           (layer.kind == InteractionLayer::Kind::AgnosticResidual ||
@@ -2028,12 +2325,24 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
           auto sp_c = dn_sp->coeff;
           const int sp_K = dn_sp->K;
           const double sp_inv_h = dn_sp->inv_h;
-          const Net sp_inv_h_n = static_cast<Net>(sp_inv_h);
+          const double sp_r_max = dn_sp->r_max;
+          const bool sp_sqrt = dn_sp->sqrt_grid;
           const bool has_p = (dn_sp->n_pairs > 1);
           Kokkos::parallel_for(
               "mp::dens_bwd_sp", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
                 const Net g_rho = d_denom(dst(e)) * beta;
-                const double u = edist(e) * sp_inv_h;
+                const double r = edist(e);
+                double u;
+                Net inv_h_eff;
+                if (sp_sqrt) {
+                  const double u_sqrt = Kokkos::sqrt(r > 0.0 ? (r / sp_r_max) : 0.0);
+                  u = u_sqrt * sp_inv_h;
+                  const double u_safe = (u_sqrt > 1e-12) ? u_sqrt : 1e-12;
+                  inv_h_eff = static_cast<Net>(sp_inv_h * 0.5 / (sp_r_max * u_safe));
+                } else {
+                  u = r * sp_inv_h;
+                  inv_h_eff = static_cast<Net>(sp_inv_h);
+                }
                 int ki = static_cast<int>(u);
                 if (ki < 0) ki = 0;
                 if (ki >= sp_K) ki = sp_K - 1;
@@ -2041,7 +2350,7 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
                 const int row = pidx * sp_K + ki;
                 const Net t = static_cast<Net>(u - static_cast<double>(ki));
                 const Net c1 = sp_c(row, 1), c2 = sp_c(row, 2), c3 = sp_c(row, 3);
-                const Net df_dr = ((Net(3) * c3 * t + Net(2) * c2) * t + c1) * sp_inv_h_n;
+                const Net df_dr = ((Net(3) * c3 * t + Net(2) * c2) * t + c1) * inv_h_eff;
                 d_edge_dr(e) += static_cast<Real>(g_rho * df_dr);
               });
         } else {
@@ -2201,7 +2510,7 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
     if (do_prof) ms_bb_bwd = toc_ms(t0);
   }
   if (do_prof) {
-    const double ms_tot = toc_ms(t_all);
+    const double ms_tot = ms_neigh + ms_kgeom + toc_ms(t_all);
     std::cerr << std::fixed << std::setprecision(2)
               << "[PROFILE] N=" << N << " E=" << E << " K=" << kg.n_k
               << " | total=" << ms_tot << " ms"
@@ -2210,82 +2519,21 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
               << " pol_bwd=" << ms_pol_bwd << " bb_bwd=" << ms_bb_bwd << ")\n";
   }
 
-  // =========================================================================
-  // 8. Copy Results to Host
-  // =========================================================================
-  Kokkos::fence();
-  auto h_tot_e = Kokkos::create_mirror_view_and_copy(HostSpace(), total_e_graph);
-  auto h_int_e = Kokkos::create_mirror_view_and_copy(HostSpace(), inter_e_graph);
-
-  Results res;
-  res.n_atoms = g.n_atoms_per_graph;
-  res.energy.resize(B);
-  res.interaction_energy.resize(B);
-  res.electrostatic_energy.assign(B, 0.0);
-  res.electron_energy.assign(B, 0.0);
-  res.dipole.assign(B * 3, 0.0);
-  res.charges.assign(N, 0.0);
-  res.spins.assign(N, 0.0);
-  res.density_coefficients.assign(N * 4, 0.0);
-  res.fukui_functions.assign(N * 2, 0.0);
-
-  for (int b = 0; b < B; ++b) {
-    res.energy[b] = h_tot_e(b);
-    res.interaction_energy[b] = h_int_e(b);
-  }
-  if (m.has_polar) {
-    auto h_el_e = Kokkos::create_mirror_view_and_copy(HostSpace(), elec_e_graph);
-    auto h_le_e = Kokkos::create_mirror_view_and_copy(HostSpace(), le_graph);
-    auto h_dip = Kokkos::create_mirror_view_and_copy(HostSpace(), dipole_graph);
-    auto h_qt = Kokkos::create_mirror_view_and_copy(HostSpace(), q_tot);
-    auto h_st = Kokkos::create_mirror_view_and_copy(HostSpace(), s_tot);
-    auto h_fk = Kokkos::create_mirror_view_and_copy(HostSpace(), final_fukui);
-    for (int b = 0; b < B; ++b) {
-      res.electrostatic_energy[b] = h_el_e(b);
-      res.electron_energy[b] = h_le_e(b);
-      for (int d = 0; d < 3; ++d) res.dipole[3 * b + d] = h_dip(b, d);
-    }
-    for (int i = 0; i < N; ++i) {
-      res.charges[i] = h_qt(i, 0);
-      res.spins[i] = h_st(i, 0);
-      for (int k = 0; k < 4; ++k) res.density_coefficients[4 * i + k] = h_qt(i, k);
-      res.fukui_functions[2 * i + 0] = h_fk(i, 0);
-      res.fukui_functions[2 * i + 1] = h_fk(i, 1);
-    }
-  }
-
-  if (compute_forces) {
-    auto h_dp = Kokkos::create_mirror_view_and_copy(HostSpace(), d_pos);
-    auto h_ds = Kokkos::create_mirror_view_and_copy(HostSpace(), d_strain);
-    res.forces.resize(N * 3);
-    res.dEdstrain.resize(B * 6);
-    res.virial.resize(B * 6);
-    res.stress_ase_voigt.resize(B * 6, 0.0);
-    for (int i = 0; i < N; ++i) {
-      res.forces[3 * i + 0] = -h_dp(i, 0);
-      res.forces[3 * i + 1] = -h_dp(i, 1);
-      res.forces[3 * i + 2] = -h_dp(i, 2);
-    }
-    for (int b = 0; b < B; ++b) {
-      for (int k = 0; k < 6; ++k) {
-        res.dEdstrain[6 * b + k] = h_ds(b, k);
-        res.virial[6 * b + k] = -h_ds(b, k);
-      }
-      const bool is_pbc = (g.pbcs[b][0] || g.pbcs[b][1] || g.pbcs[b][2]);
-      if (is_pbc && g.volumes[b] > 1e-12) {
-        const double inv_v = 1.0 / g.volumes[b];
-        // ASE Voigt order: [xx, yy, zz, yz, xz, xy]
-        res.stress_ase_voigt[6 * b + 0] = h_ds(b, 0) * inv_v;
-        res.stress_ase_voigt[6 * b + 1] = h_ds(b, 1) * inv_v;
-        res.stress_ase_voigt[6 * b + 2] = h_ds(b, 2) * inv_v;
-        res.stress_ase_voigt[6 * b + 3] = h_ds(b, 5) * inv_v;
-        res.stress_ase_voigt[6 * b + 4] = h_ds(b, 4) * inv_v;
-        res.stress_ase_voigt[6 * b + 5] = h_ds(b, 3) * inv_v;
-      }
-    }
-  }
-
-  return res;
+  CoreOutputs out;
+  out.total_e_graph = total_e_graph;
+  out.per_atom_energy = per_atom_energy;
+  out.inter_e_graph = inter_e_graph;
+  out.elec_e_graph = elec_e_graph;
+  out.le_graph = le_graph;
+  out.dipole_graph = dipole_graph;
+  out.q_tot = q_tot;
+  out.s_tot = s_tot;
+  out.final_fukui = final_fukui;
+  out.d_pos = d_pos;
+  out.d_strain = d_strain;
+  return out;
 }
+
+}  // namespace
 
 }  // namespace mace_polar
