@@ -21,7 +21,7 @@ endif()
 if(MLIP_PYTHON_NVIDIA_WHEELS)
     set(_nv "$ORIGIN/../nvidia")
     set_target_properties(_core PROPERTIES INSTALL_RPATH
-        "${_nv}/cublas/lib;${_nv}/cuda_runtime/lib;${_nv}/cu13/lib")
+        "${_nv}/cublas/lib;${_nv}/cufft/lib;${_nv}/cuda_runtime/lib;${_nv}/cu13/lib")
 endif()
 
 install(TARGETS _core LIBRARY DESTINATION mlip_kk COMPONENT python)

@@ -52,8 +52,8 @@ pair_coeff * * H O
 
 | Keyword | Values | Description |
 | --- | --- | --- |
-| `mode` | `auto` \| `images` \| `exchange` \| `ghosts` | Domain decomposition mode (`auto`: `images` on 1 rank, `exchange` on >1 ranks for PET, `ghosts` on >1 ranks for short-range MACE) |
-| `gpu_aware` | `auto` \| `yes` \| `no` | GPU-aware MPI for `mode exchange` |
+| `mode` | `auto` \| `images` \| `exchange` \| `ghosts` | Domain decomposition mode (`auto`: `images` on 1 rank, 1-cutoff `exchange` on >1 ranks for PET, MACE, and MACE-POLAR; `ghosts` also supported for all three) |
+| `gpu_aware` | `auto` \| `yes` \| `no` | GPU-aware MPI for `mode exchange` and distributed MACE-POLAR electrostatics |
 | `charge` | float (default `0`) | Total system charge |
 | `spin` | float (default `1`) | Spin multiplicity `2S + 1` |
 | `efield` | `Ex Ey Ez` (V/A) | External electric field (MACE-POLAR) |

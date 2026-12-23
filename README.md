@@ -48,7 +48,7 @@ A backward-compatible `pet_kokkos` shim (`PETCalculator`) is also included. Inst
 
 ## LAMMPS (`MLIP-KK`)
 
-Patch a LAMMPS tree with `lammps/patch_lammps.sh /path/to/lammps` and configure with `-D PKG_MLIP-KK=ON` (and `-D PKG_KOKKOS=ON` for GPU-resident `pair_style mlip/kk` and alias `pet/kk`). Supports `compute pe/atom`, `compute stress/atom`, DFT-D3, and multi-rank MPI (`mode exchange` for PET, `mode ghosts` for PET and MACE). See [lammps/README.md](lammps/README.md).
+Patch a LAMMPS tree with `lammps/patch_lammps.sh /path/to/lammps` and configure with `-D PKG_MLIP-KK=ON` (and `-D PKG_KOKKOS=ON` for GPU-resident `pair_style mlip/kk` and alias `pet/kk`). Supports `compute pe/atom`, `compute stress/atom`, DFT-D3, 1-cutoff multi-rank MPI `mode exchange` (PET edge exchange; MACE & MACE-POLAR node-feature halo exchange), `mode ghosts`, and GPU-aware distributed MACE-POLAR electrostatics & Fukui equilibration. See [lammps/README.md](lammps/README.md).
 
 ## Building
 

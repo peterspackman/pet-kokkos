@@ -22,15 +22,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models
-          key: models-${{ hashFiles('tools/convert_pet.py') }}
+          key: models-${{ hashFiles('tools/pet/convert_pet.py') }}
 
       - name: Make models
         if: steps.models.outputs.cache-hit != 'true'
         run: |
-          uv run tools/convert_pet.py --model pet-mad-xs --version 1.5.0 --out models/pet-mad-xs
-          uv run tools/convert_pet.py --model pet-mad-xs --version 1.6.0 --out models/pet-mad-xs-v1.6
-          uv run tools/convert_pet.py --model pet-mols-s --version 1.1.0 --out models/pet-mols-s-v1.1
-          uv run tools/convert_pet.py --model pet-omol-s --version 1.0.0 --out models/pet-omol-s
+          uv run tools/pet/convert_pet.py --model pet-mad-xs --version 1.5.0 --out models/pet-mad-xs
+          uv run tools/pet/convert_pet.py --model pet-mad-xs --version 1.6.0 --out models/pet-mad-xs-v1.6
+          uv run tools/pet/convert_pet.py --model pet-mols-s --version 1.1.0 --out models/pet-mols-s-v1.1
+          uv run tools/pet/convert_pet.py --model pet-omol-s --version 1.0.0 --out models/pet-omol-s
 
       - name: Cache dependencies
         uses: actions/cache@v4
@@ -39,7 +39,7 @@ jobs:
           key: cpm-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}
 
       - name: Configure
-        run: cmake --preset serial -D PET_ARCH_NATIVE=OFF
+        run: cmake --preset serial -D MLIP_ARCH_NATIVE=OFF
 
       - name: Build
         run: cmake --build build-serial -j 4

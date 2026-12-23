@@ -8,8 +8,16 @@ from pathlib import Path
 
 VARIANTS = {
     "": [],
-    "cu12": ["nvidia-cuda-runtime-cu12>=12.4", "nvidia-cublas-cu12>=12.4"],
-    "cu13": ["nvidia-cuda-runtime>=13.0,<14", "nvidia-cublas>=13.0,<14"],
+    "cu12": [
+        "nvidia-cuda-runtime-cu12>=12.4",
+        "nvidia-cublas-cu12>=12.4",
+        "nvidia-cufft-cu12>=11.2",
+    ],
+    "cu13": [
+        "nvidia-cuda-runtime>=13.0,<14",
+        "nvidia-cublas>=13.0,<14",
+        "nvidia-cufft>=12.0,<13",
+    ],
     "rocm6": [],
     "rocm7": [],
 }
