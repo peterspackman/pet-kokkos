@@ -1,4 +1,4 @@
-# Test suite.
+# PET test suite.
 #
 # Model weights are not in this repository, so the tests that need one SKIP
 # rather than fail when it is absent -- a fresh clone must still produce a green
@@ -40,22 +40,18 @@ target_include_directories(pet_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(pet_tests PRIVATE
     PET_TEST_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
 
-# One CTest entry per Catch2 tag group, so a failure names which contract broke
-# rather than just "pet_tests failed".
-add_test(NAME neighbors    COMMAND pet_tests "[neighbors]")
-add_test(NAME io           COMMAND pet_tests "[io]")
-add_test(NAME golden       COMMAND pet_tests "[golden]")
-add_test(NAME finite_diff  COMMAND pet_tests "[fd]")
-add_test(NAME determinism  COMMAND pet_tests "[determinism]")
-add_test(NAME paths_agree  COMMAND pet_tests "[paths]")
-# Needs a CUDA fp64 build to do anything; skips with a warning elsewhere.
-add_test(NAME ozaki        COMMAND pet_tests "[ozaki]")
-add_test(NAME gemm_modes   COMMAND pet_tests "[gemm]")
-add_test(NAME cell_list    COMMAND pet_tests "[cells]")
-add_test(NAME edges        COMMAND pet_tests "[edges]")
-add_test(NAME hvp          COMMAND pet_tests "[hvp]")
-add_test(NAME d3           COMMAND pet_tests "[d3]")
+add_test(NAME pet_neighbors    COMMAND pet_tests "[neighbors]")
+add_test(NAME pet_io           COMMAND pet_tests "[io]")
+add_test(NAME pet_golden       COMMAND pet_tests "[golden]")
+add_test(NAME pet_finite_diff  COMMAND pet_tests "[fd]")
+add_test(NAME pet_determinism  COMMAND pet_tests "[determinism]")
+add_test(NAME pet_paths_agree  COMMAND pet_tests "[paths]")
+add_test(NAME pet_ozaki        COMMAND pet_tests "[ozaki]")
+add_test(NAME pet_gemm_modes   COMMAND pet_tests "[gemm]")
+add_test(NAME pet_cell_list    COMMAND pet_tests "[cells]")
+add_test(NAME pet_edges        COMMAND pet_tests "[edges]")
+add_test(NAME pet_hvp          COMMAND pet_tests "[hvp]")
+add_test(NAME pet_d3           COMMAND pet_tests "[d3]")
 
-# The finite-difference test evaluates the model a few hundred times.
-set_tests_properties(finite_diff PROPERTIES TIMEOUT 900)
-set_tests_properties(golden determinism paths_agree PROPERTIES TIMEOUT 600)
+set_tests_properties(pet_finite_diff PROPERTIES TIMEOUT 900)
+set_tests_properties(pet_golden pet_determinism pet_paths_agree PROPERTIES TIMEOUT 600)
