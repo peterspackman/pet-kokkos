@@ -86,7 +86,7 @@ mlip::GemmMode parse_gemm_mode(const std::string &val, LAMMPS *lmp, Error *error
   if (val == "tf32") return mlip::GemmMode::TF32;
   if (val == "bf16") return mlip::GemmMode::BF16;
   if (val == "fp16") return mlip::GemmMode::FP16;
-  if (val == "tf32x3") return mlip::GemmMode::TF32x3;
+  if (val == "tf32x3" || val == "3xtf32") return mlip::GemmMode::TF32x3;
   if (val == "fp8") return mlip::GemmMode::FP8;
   if (val == "ozaki") return mlip::GemmMode::Ozaki;
   (void) lmp;
@@ -98,7 +98,7 @@ mlip::AttentionMode parse_attn_mode(const std::string &val, Error *error)
 {
   if (val == "native") return mlip::AttentionMode::Native;
   if (val == "tf32") return mlip::AttentionMode::TF32;
-  if (val == "tf32x3") return mlip::AttentionMode::TF32x3;
+  if (val == "tf32x3" || val == "3xtf32") return mlip::AttentionMode::TF32x3;
   if (val == "fp16") return mlip::AttentionMode::FP16;
   error->all(FLERR, "Illegal pair_style mlip attn mode: {}", val);
   return mlip::AttentionMode::Native;
@@ -177,7 +177,7 @@ void PairMLIP::compute(int eflag, int vflag)
   }
   log_memory_plan();
 
-  if (eflag_global) eng_vdwl += r.energy[0];
+  if (eflag_global && !r.energy.empty()) eng_vdwl += r.energy[0];
   if (eflag_atom && static_cast<int>(r.per_atom_energy.size()) >= nlocal)
     for (int i = 0; i < nlocal; ++i) eatom[i] += r.per_atom_energy[i];
   if (!forces) return;
@@ -567,7 +567,10 @@ void PairMLIP::atoms_reverse(mlip::RView1D a)
   const int nlocal = atom->nlocal, nall = nlocal + atom->nghost;
   const auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), a);
   atom_buf.assign(h.data(), h.data() + nall);
+  const ExecutionSpace space = execution_space;
+  execution_space = Host;
   comm->reverse_comm(this);
+  execution_space = space;
   for (int i = 0; i < nall; ++i) h(i) = i < nlocal ? atom_buf[i] : 0.0;
   Kokkos::deep_copy(a, h);
 }
@@ -873,7 +876,8 @@ void PairMLIP::settings(int narg, char **arg)
                force->pair_style, mlip::architecture_name(calc->architecture()));
 
   ghostneigh = mode == Mode::Ghosts;
-  comm_forward = comm_reverse = 1;
+  comm_forward = comm_reverse =
+      (mode == Mode::Exchange) ? std::max(1, calc->max_node_comm_width()) : 1;
   no_virial_fdotr_compute = 1;
   cutoff = calc->cutoff();
 
@@ -919,6 +923,8 @@ bool PairMLIP::mpi_gpu_aware() const
 
 void PairMLIP::init_style()
 {
+  // Resolve md_fixed_shapes after atoms have been created (atom->natoms == 0 during settings()).
+  calc->set_md_fixed_shapes(mode == Mode::Images && atom->natoms <= 2000);
   gpu_aware = aware == Aware::Yes || (aware == Aware::Auto && mpi_gpu_aware());
   if (mode == Mode::Exchange && comm->nprocs > 1 && comm->me == 0)
     utils::logmesg(lmp, "pair_style {}: {} halo crosses {}\n", force->pair_style,

@@ -91,6 +91,8 @@ template <class DeviceType> class PairMLIPKokkos : public PairMLIP, public Kokko
 
  private:
   Kokkos::View<double *[3], Kokkos::LayoutRight, DeviceType> x_rows;
+  Kokkos::View<double *[3], Kokkos::LayoutRight, DeviceType> f_rows;
+  Kokkos::View<double *, Kokkos::LayoutRight, DeviceType> e_rows;
   Kokkos::View<double *[6], Kokkos::LayoutRight, DeviceType> v_rows;
   Kokkos::View<int *, DeviceType> d_type_z, d_z, d_owned_by_tag, d_image_of;
   bool mpi_gpu_aware() const override;

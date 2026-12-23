@@ -195,7 +195,7 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::route_on_device(con
   Kokkos::parallel_for("mlip_ex_dest", Range(0, R), KOKKOS_LAMBDA(int r) {
     by_rank(r) = uint64_t(int(owner(rem_j(r)))) << 32 | uint32_t(r);
   });
-  Kokkos::sort(by_rank);
+  if (R > 0) Kokkos::sort(by_rank);
   d_send_order = mlip::IView1D("mlip:send_order", R), d_send_block = mlip::IView1D("mlip:send_block", R);
   d_send_displs = mlip::IView1D("mlip:send_displs", nprocs + 1);
   auto order = d_send_order, block = d_send_block, displs = d_send_displs;
@@ -317,19 +317,22 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::atoms_map(const mli
       peers.push_back(p);
   std::sort(peers.begin(), peers.end());
 
-  IV tags_out("mlip:gh_tags", G), tags_in("mlip:srv_tags", S);
-  Kokkos::parallel_for("mlip_gh_tags", Range(0, G), KOKKOS_LAMBDA(int q) { tags_out(q) = int(tag(gh(q))); });
-  exchange_rows(tags_out.data(), tags_in.data(), sizeof(int), gh_sc, gh_sd, srv_sc, srv_sd);
+  using T64 = Kokkos::View<int64_t *, DeviceType>;
+  T64 tags_out("mlip:gh_tags", G), tags_in("mlip:srv_tags", S);
+  Kokkos::parallel_for("mlip_gh_tags", Range(0, G),
+                       KOKKOS_LAMBDA(int q) { tags_out(q) = static_cast<int64_t>(tag(gh(q))); });
+  exchange_rows(tags_out.data(), tags_in.data(), sizeof(int64_t), gh_sc, gh_sd, srv_sc, srv_sd);
 
-  tagint max_tag = 0;
-  if (nlocal > 0)
-    Kokkos::parallel_reduce(
-        "mlip_max_tag", Range(0, nlocal), KOKKOS_LAMBDA(int i, tagint &m) { m = tag(i) > m ? tag(i) : m; },
-        Kokkos::Max<tagint>(max_tag));
-  max_tag = std::max<tagint>(max_tag, 0);
-  IV by_tag("mlip:by_tag", max_tag + 1);
-  Kokkos::deep_copy(by_tag, -1);
-  if (nlocal > 0) Kokkos::parallel_for("mlip_by_tag", Range(0, nlocal), KOKKOS_LAMBDA(int i) { by_tag(tag(i)) = i; });
+  // O(nlocal) sort + binary search (supports full 64-bit tagint and sparse/large IDs without O(max_tag) VRAM)
+  T64 owned_tags("mlip:owned_tags", nlocal);
+  IV owned_idx("mlip:owned_idx", nlocal);
+  if (nlocal > 0) {
+    Kokkos::parallel_for("mlip_owned_tags", Range(0, nlocal), KOKKOS_LAMBDA(int i) {
+      owned_tags(i) = static_cast<int64_t>(tag(i));
+      owned_idx(i) = i;
+    });
+    Kokkos::Experimental::sort_by_key(typename DeviceType::execution_space(), owned_tags, owned_idx);
+  }
   d_srv_idx = mlip::IView1D("mlip:srv_idx", S);
   auto idx = d_srv_idx;
   int missing = 0;
@@ -337,10 +340,19 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::atoms_map(const mli
     Kokkos::parallel_reduce(
         "mlip_srv_idx", Range(0, S),
         KOKKOS_LAMBDA(int q, int &m) {
-          const int t = tags_in(q);
-          idx(q) = t >= 0 && t <= max_tag ? by_tag(t) : -1;
-          m += idx(q) < 0;
-          if (idx(q) < 0) idx(q) = 0;
+          const int64_t t = tags_in(q);
+          int lo = 0, hi = nlocal;
+          while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            if (owned_tags(mid) < t) lo = mid + 1;
+            else hi = mid;
+          }
+          if (lo < nlocal && owned_tags(lo) == t) {
+            idx(q) = owned_idx(lo);
+          } else {
+            idx(q) = 0;
+            m += 1;
+          }
         },
         missing);
   if (missing) error->one(FLERR, "pair_style {}: {} ghosts asked of this rank are not its atoms", force->pair_style, missing);
@@ -361,11 +373,17 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::atoms_map(const mli
 template <class DeviceType> const double *PairMLIPKokkos<DeviceType>::positions()
 {
   auto x = atomKK->k_x.template view<DeviceType>();
-  if constexpr (std::is_same_v<typename decltype(x)::array_layout, Kokkos::LayoutRight>) {
+  if constexpr (std::is_same_v<typename decltype(x)::array_layout, Kokkos::LayoutRight> &&
+                std::is_same_v<typename decltype(x)::non_const_value_type, double>) {
     return x.data();
   } else {
     if (x_rows.extent(0) < x.extent(0)) x_rows = decltype(x_rows)("mlip:x_rows", x.extent(0));
-    Kokkos::deep_copy(Kokkos::subview(x_rows, std::make_pair(size_t(0), size_t(x.extent(0))), Kokkos::ALL), x);
+    const int n = static_cast<int>(x.extent(0));
+    auto xr = x_rows;
+    Kokkos::parallel_for("mlip_x_stage", Kokkos::RangePolicy<DeviceType>(0, n * 3), KOKKOS_LAMBDA(int idx) {
+      const int i = idx / 3, c = idx % 3;
+      xr(i, c) = static_cast<double>(x(i, c));
+    });
     return x_rows.data();
   }
 }
@@ -374,25 +392,66 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::compute(int eflag_i
 {
   ev_init(eflag_in, vflag_in, 0);
   if (eflag_atom) {
-    memoryKK->destroy_kokkos(k_eatom, eatom);
-    memoryKK->create_kokkos(k_eatom, eatom, maxeatom, "pair:eatom");
+    if (static_cast<int>(k_eatom.extent(0)) < maxeatom) {
+      memoryKK->destroy_kokkos(k_eatom, eatom);
+      memoryKK->create_kokkos(k_eatom, eatom, maxeatom, "pair:eatom");
+    } else if (maxeatom > 0) {
+      Kokkos::deep_copy(typename DeviceType::execution_space(), k_eatom.template view<DeviceType>(), 0.0);
+    }
   }
   if (vflag_atom) {
-    memoryKK->destroy_kokkos(k_vatom, vatom);
-    memoryKK->create_kokkos(k_vatom, vatom, maxvatom, "pair:vatom");
+    if (static_cast<int>(k_vatom.extent(0)) < maxvatom) {
+      memoryKK->destroy_kokkos(k_vatom, vatom);
+      memoryKK->create_kokkos(k_vatom, vatom, maxvatom, "pair:vatom");
+    } else if (maxvatom > 0) {
+      Kokkos::deep_copy(typename DeviceType::execution_space(), k_vatom.template view<DeviceType>(), 0.0);
+    }
   }
 
   atomKK->sync(execution_space, X_MASK | F_MASK | TYPE_MASK);
   if (neighbor->ago == 0 || !listed) rebuild();
 
+  const int nlocal = atom->nlocal;
+  const int nv = mode == Mode::Images ? nlocal : nlocal + atom->nghost;
+  const bool want_forces = !energy_only(0);
+
   auto f = atomKK->k_f.template view<DeviceType>();
   mlip::DeviceArrays a;
   a.positions = positions();
-  a.forces = energy_only(0) ? nullptr : f.data();
-  a.per_atom_energy = eflag_atom ? k_eatom.template view<DeviceType>().data() : nullptr;
   a.virial_scale = -1.0;  // convert dEdstrain (+V*stress) -> LAMMPS virial (-V*stress)
 
-  const int nv = mode == Mode::Images ? atom->nlocal : atom->nlocal + atom->nghost;
+  bool stage_forces = false;
+  if (want_forces) {
+    if constexpr (std::is_same_v<typename decltype(f)::array_layout, Kokkos::LayoutRight> &&
+                  std::is_same_v<typename decltype(f)::non_const_value_type, double>) {
+      a.forces = f.data();
+    } else {
+      stage_forces = true;
+      if (static_cast<int>(f_rows.extent(0)) < nv)
+        f_rows = decltype(f_rows)("mlip:f_rows", nv);
+      if (nv > 0)
+        Kokkos::deep_copy(typename DeviceType::execution_space(),
+                          Kokkos::subview(f_rows, std::make_pair(0, nv), Kokkos::ALL), 0.0);
+      a.forces = f_rows.data();
+    }
+  }
+
+  bool stage_eatom = false;
+  if (eflag_atom) {
+    auto ea = k_eatom.template view<DeviceType>();
+    if constexpr (std::is_same_v<typename decltype(ea)::non_const_value_type, double>) {
+      a.per_atom_energy = ea.data();
+    } else {
+      stage_eatom = true;
+      if (static_cast<int>(e_rows.extent(0)) < nlocal)
+        e_rows = decltype(e_rows)("mlip:e_rows", nlocal);
+      if (nlocal > 0)
+        Kokkos::deep_copy(typename DeviceType::execution_space(),
+                          Kokkos::subview(e_rows, std::make_pair(0, nlocal)), 0.0);
+      a.per_atom_energy = e_rows.data();
+    }
+  }
+
   bool stage_vatom = false;
   if (vflag_atom && a.forces) {
     auto va = k_vatom.template view<DeviceType>();
@@ -420,6 +479,22 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::compute(int eflag_i
   }
   log_memory_plan();
 
+  if (stage_forces && nv > 0) {
+    auto fr = f_rows;
+    Kokkos::parallel_for(
+        "mlip_f_scatter", Kokkos::RangePolicy<DeviceType>(0, nv * 3),
+        KOKKOS_LAMBDA(int idx) {
+          const int i = idx / 3, c = idx % 3;
+          f(i, c) += fr(i, c);
+        });
+  }
+  if (stage_eatom && nlocal > 0) {
+    auto ea = k_eatom.template view<DeviceType>();
+    auto er = e_rows;
+    Kokkos::parallel_for(
+        "mlip_eatom_scatter", Kokkos::RangePolicy<DeviceType>(0, nlocal),
+        KOKKOS_LAMBDA(int i) { ea(i) += er(i); });
+  }
   if (stage_vatom && nv > 0) {
     auto va = k_vatom.template view<DeviceType>();
     auto vr = v_rows;
@@ -468,7 +543,7 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::atoms_forward(mlip:
   auto out = d_val_out, in = d_val_in;
   auto idx = d_srv_idx, gh = d_gh_order;
   Kokkos::parallel_for("mlip_atoms_out", Range(0, idx.extent(0)), KOKKOS_LAMBDA(int q) { out(q) = a(idx(q)); });
-  exchange_rows(out.data(), in.data(), sizeof(double), srv_sc, srv_sd, gh_sc, gh_sd);
+  exchange_rows(out.data(), in.data(), sizeof(mlip::Real), srv_sc, srv_sd, gh_sc, gh_sd);
   Kokkos::parallel_for("mlip_atoms_in", Range(0, gh.extent(0)), KOKKOS_LAMBDA(int q) { a(gh(q)) = in(q); });
 }
 
@@ -487,7 +562,7 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::atoms_reverse(mlip:
     auto out = d_val_in, in = d_val_out;
     auto gh = d_gh_order, off = d_rev_off, pos = d_rev_pos;
     Kokkos::parallel_for("mlip_atoms_back", Range(0, gh.extent(0)), KOKKOS_LAMBDA(int q) { out(q) = a(gh(q)); });
-    exchange_rows(out.data(), in.data(), sizeof(double), gh_sc, gh_sd, srv_sc, srv_sd);
+    exchange_rows(out.data(), in.data(), sizeof(mlip::Real), gh_sc, gh_sd, srv_sc, srv_sd);
     Kokkos::parallel_for(
         "mlip_atoms_sum", Range(0, nlocal), KOKKOS_LAMBDA(int i) {
           double s = 0.0;

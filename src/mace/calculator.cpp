@@ -270,13 +270,16 @@ struct Sum6D {
   }
 };
 
-// Team size for per-graph reductions: 256 on GPU, full CPU concurrency when B == 1 on CPU.
+// Team size for per-graph reductions: 256 on GPU; on CPU clamp to Kokkos's 64-thread host team limit
+// and split concurrency across B graphs to avoid starving cores on small batches.
 inline int graph_team_size(int B) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
   (void)B;
   return 256;
 #else
-  return (B == 1) ? std::max(1, ExecSpace().concurrency()) : 1;
+  const int conc = std::max(1, ExecSpace().concurrency());
+  const int per_graph = std::max(1, conc / std::max(1, B));
+  return std::min(64, per_graph);
 #endif
 }
 
@@ -1217,8 +1220,10 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain, RView2D a
   // Pass 3 (CPU): parallel fold into d_strain[B, 6] (parallel over edges even when B == 1!)
   for (int b = 0; b < B; ++b) {
     if (!force_virial && !is_pbc(b)) continue;
-    const int e0 = src_off(aoff(b));
-    const int e1 = src_off(aoff(b + 1));
+    // When B == 1 (including ghost/exchange modes where kg.atom_offsets = {0, n_local}),
+    // sum ALL edges [0, E) so ghost-sender edges contribute to short-range virial.
+    const int e0 = (B == 1) ? 0 : src_off(aoff(b));
+    const int e1 = (B == 1) ? E : src_off(aoff(b + 1));
     Sum6D st;
     Kokkos::parallel_reduce(
         "mp::edge_strain_fold_cpu", RangePolicy(e0, e1),
@@ -1279,8 +1284,7 @@ struct KSpaceCache {
   bool valid = false;
   bool distributed = false;
   int n_graphs = 0;
-  int n_local = -1;
-  std::vector<int> n_atoms_per_graph;
+  std::vector<int> owned_counts;
   std::vector<std::array<int, 3>> pbcs;
   std::vector<std::array<double, 9>> cells;
   KSpaceGeometry kg;
@@ -1590,26 +1594,42 @@ struct Calculator::Impl {
 
   KSpaceGeometry get_or_build_kspace(const BatchedGraph& g) const {
     const bool dist = (g.polar_comm != nullptr && g.polar_comm->num_ranks() > 1);
-    if (kcache.valid && kcache.distributed == dist && kcache.n_graphs == g.n_graphs &&
-        kcache.pbcs == g.pbcs) {
-      if (kcache.n_atoms_per_graph == g.n_atoms_per_graph && kcache.n_local == g.n_local &&
-          kcache.cells == g.cells) {
-        update_kspace_trig(kcache.kg, g);
-        return kcache.kg;
-      }
-      if (try_update_kspace_cell(kcache.kg, g, model.polar)) {
-        kcache.n_atoms_per_graph = g.n_atoms_per_graph;
-        kcache.n_local = g.n_local;
-        kcache.cells = g.cells;
-        return kcache.kg;
-      }
+    std::vector<int> owned(static_cast<std::size_t>(g.n_graphs), 0);
+    for (int b = 0; b < g.n_graphs; ++b) {
+      if (g.n_graphs == 1 && g.n_local >= 0 && g.n_local < g.n_atoms)
+        owned[0] = g.n_local;
+      else
+        owned[b] = g.n_atoms_per_graph[b];
+    }
+    bool exact_hit = (kcache.valid && kcache.distributed == dist && kcache.n_graphs == g.n_graphs &&
+                      kcache.pbcs == g.pbcs && kcache.owned_counts == owned &&
+                      kcache.cells == g.cells);
+    if (dist) {
+      double miss = exact_hit ? 0.0 : 1.0;
+      g.polar_comm->allreduce_sum_host(&miss, 1);
+      exact_hit = (miss < 0.5);
+    }
+    if (exact_hit) {
+      update_kspace_trig(kcache.kg, g);
+      return kcache.kg;
+    }
+    bool can_update = (kcache.valid && kcache.distributed == dist && kcache.n_graphs == g.n_graphs &&
+                       kcache.pbcs == g.pbcs);
+    if (dist) {
+      double bad = can_update ? 0.0 : 1.0;
+      g.polar_comm->allreduce_sum_host(&bad, 1);
+      can_update = (bad < 0.5);
+    }
+    if (can_update && try_update_kspace_cell(kcache.kg, g, model.polar)) {
+      kcache.owned_counts = std::move(owned);
+      kcache.cells = g.cells;
+      return kcache.kg;
     }
     kcache.kg = build_kspace_geometry(ws, g, model.polar);
     kcache.valid = true;
     kcache.distributed = dist;
     kcache.n_graphs = g.n_graphs;
-    kcache.n_local = g.n_local;
-    kcache.n_atoms_per_graph = g.n_atoms_per_graph;
+    kcache.owned_counts = std::move(owned);
     kcache.pbcs = g.pbcs;
     kcache.cells = g.cells;
     return kcache.kg;
@@ -2135,13 +2155,15 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
   const int n_sig = m.has_polar ? static_cast<int>(pol.field_feature_widths.size()) : 0;
   const int field_dim = n_sig * 4;
 
-  // Check whether an external electric field is active in distributed mode (identical on all ranks)
+  // Check whether an external electric field is active in distributed mode (consensus across all ranks)
   bool dist_has_efield = false;
   if (m.has_polar && dist && B > 0) {
     double ef_h[3] = {0.0, 0.0, 0.0};
     auto ef0 = Kokkos::subview(d_ef, 0, Kokkos::ALL);
     Kokkos::deep_copy(Kokkos::View<double*, HostSpace, Kokkos::MemoryUnmanaged>(ef_h, 3), ef0);
-    dist_has_efield = (ef_h[0] != 0.0 || ef_h[1] != 0.0 || ef_h[2] != 0.0);
+    double ef_norm2 = ef_h[0] * ef_h[0] + ef_h[1] * ef_h[1] + ef_h[2] * ef_h[2];
+    g.polar_comm->allreduce_sum_host(&ef_norm2, 1);
+    dist_has_efield = (ef_norm2 > 0.0);
   }
 
   // Empty-rank fast path: skip all node/edge kernels (N == 0) while still participating in
@@ -2596,7 +2618,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
 
   // Scale-shift interaction energy per graph + per-atom short-range energy (zero-atomic!)
   RView1D inter_e_graph = ws.r1("mp:inter_e", B);
-  RView1D per_atom_energy = ws.r1("mp:pa_e", N);
+  RView1D per_atom_energy = ws.r1("mp:pa_e", N, m.has_polar && n_own < N);
   {
     auto ae = m.atomic_energies;
     auto scale_sp = m.scale_per_species;
@@ -3422,7 +3444,9 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
             const bool has_p = (dn_sp->n_pairs > 1);
             Kokkos::parallel_for(
                 "mp::dens_bwd_sp", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
-                  const Net g_rho = d_denom(dst(e)) * beta;
+                  const int d_i = dst(e);
+                  if (d_i >= N_out) return;
+                  const Net g_rho = d_denom(d_i) * beta;
                   const double r = edist(e);
                   double u;
                   Net inv_h_eff;
@@ -3453,7 +3477,12 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
               auto draw = lc.dens_raw;
               Kokkos::parallel_for(
                   "mp::dens_bwd", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
-                    const Net g_rho = d_denom(dst(e)) * beta;
+                    const int d_i = dst(e);
+                    if (d_i >= N_out) {
+                      d_dens_raw(e, 0) = Net(0);
+                      return;
+                    }
+                    const Net g_rho = d_denom(d_i) * beta;
                     const Net z = draw(e, 0);
                     const Net th = Kokkos::tanh(z * z);
                     if (post_cut) d_cutoff(e) += g_rho * th;
@@ -3543,7 +3572,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
                                      g.dst_offsets, g.dst_edges,
                                      layer.conv_tp, *tp_sp, need_d_up, edge_pair);
         } else if (E > 0) {
-          View2D d_tp_w = ws.n2(lp + ".dtpw", E, layer.conv_tp.weight_numel);
+          View2D d_tp_w = ws.n2(lp + ".dtpw", E, layer.conv_tp.weight_numel, N_out < N);
           conv_tp_scatter_bwd(d_node_up, d_sh, d_tp_w, d_msg_conv, lc.node_up, sh, lc.tp_w,
                               g.edge_src, g.edge_dst, g.src_offsets, g.dst_offsets, g.dst_edges,
                               layer.conv_tp, need_d_up);

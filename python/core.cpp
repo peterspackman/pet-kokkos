@@ -157,7 +157,7 @@ mlip::GemmMode parse_mlip_gemm(const std::string& s) {
   if (s == "tf32") return mlip::GemmMode::TF32;
   if (s == "bf16") return mlip::GemmMode::BF16;
   if (s == "fp16") return mlip::GemmMode::FP16;
-  if (s == "3xtf32") return mlip::GemmMode::TF32x3;
+  if (s == "3xtf32" || s == "tf32x3") return mlip::GemmMode::TF32x3;
   if (s == "fp8") return mlip::GemmMode::FP8;
   if (s == "ozaki") return mlip::GemmMode::Ozaki;
   throw std::invalid_argument("mlip_kk: unknown gemm mode '" + s + "'");
@@ -178,8 +178,11 @@ pet::System to_pet_system(const mlip::System& m) {
 
 nb::dict pet_structure(const pet::Results& r, std::size_t b, std::size_t a0, std::size_t n, bool forces) {
   nb::dict d;
-  d["energy"] = r.energy[b];
-  d["energies"] = owned(std::vector<double>(r.per_atom_energy.begin() + a0, r.per_atom_energy.begin() + a0 + n), {n});
+  d["energy"] = b < r.energy.size() ? r.energy[b] : 0.0;
+  if (r.per_atom_energy.size() >= a0 + n)
+    d["energies"] = owned(std::vector<double>(r.per_atom_energy.begin() + a0, r.per_atom_energy.begin() + a0 + n), {n});
+  else
+    d["energies"] = owned(std::vector<double>(n, 0.0), {n});
   if (b < r.energy_uncertainty.size()) {
     d["energy_uncertainty"] = r.energy_uncertainty[b];
     d["energies_uncertainty"] = owned(
@@ -236,11 +239,12 @@ class D3 {
 
   nb::dict compute(Numbers numbers, Positions positions, std::optional<Cell> cell, std::array<bool, 3> pbc,
                    bool forces) {
+    pet::D3& d3 = get();
     const pet::System s = to_pet_system(make_mlip_system(numbers, positions, cell, pbc, 0.0, 1.0, {0, 0, 0}));
     pet::Results r;
     {
       nb::gil_scoped_release release;
-      r = get().compute(s, forces);
+      r = d3.compute(s, forces);
     }
     return pet_structure(r, 0, 0, std::size_t(s.n_atoms), forces);
   }
@@ -248,6 +252,7 @@ class D3 {
   nb::list compute_batch(
       const std::vector<std::tuple<Numbers, Positions, std::optional<Cell>, std::array<bool, 3>>>& items,
       bool forces) {
+    pet::D3& d3 = get();
     std::vector<pet::System> systems;
     systems.reserve(items.size());
     for (const auto& [z, x, c, p] : items)
@@ -255,7 +260,7 @@ class D3 {
     pet::Results r;
     {
       nb::gil_scoped_release release;
-      r = get().compute(systems, forces);
+      r = d3.compute(systems, forces);
     }
     nb::list out;
     std::size_t a0 = 0;
@@ -287,13 +292,17 @@ class D3 {
   double ghost_cutoff(bool exchange) const {
     const pet::D3Cutoffs& c = s_.cutoffs;
     const double reach = std::max(c.pair, s_.params.s9 != 0.0 ? c.atm : 0.0);
-    return exchange ? reach : reach + c.cn;
+    return exchange ? std::max(reach, c.cn) : reach + c.cn;
   }
 
-  void close() { d3_.reset(); }
+  void close() {
+    closed_ = true;
+    d3_.reset();
+  }
 
  private:
   pet::D3& get() {
+    if (closed_) throw std::runtime_error("mlip_kk: this D3 was closed");
     if (!d3_) {
       start_kokkos();
       d3_ = std::make_unique<pet::D3>(s_);
@@ -302,6 +311,7 @@ class D3 {
   }
   pet::D3Settings s_;
   std::unique_ptr<pet::D3> d3_;
+  bool closed_ = false;
 };
 #endif
 
@@ -377,8 +387,8 @@ class Calculator {
           if (*recompute == pet::recompute_name(r)) o.recompute = r, found = true;
         if (!found) throw std::invalid_argument("mlip_kk: recompute must be auto, never, wide or layers");
       }
-      if (gemm) pet::gemm_mode() = pet::parse_gemm_mode(gemm->c_str());
-      if (attention) pet::attention_mode() = pet::parse_attention_mode(attention->c_str());
+      if (gemm) o.gemm = pet::parse_gemm_mode(gemm->c_str());
+      if (attention) o.attention = pet::parse_attention_mode(attention->c_str());
       pet_calc_ = std::make_unique<pet::Calculator>(json_path, st_path, o);
 #else
       throw std::runtime_error("mlip_kk: PET support is disabled in this build");
@@ -428,6 +438,7 @@ class Calculator {
                     nb::ndarray<const double, nb::ndim<3>, nb::c_contig, nb::device::cpu> displacements,
                     nb::ndarray<const double, nb::ndim<3>, nb::c_contig, nb::device::cpu> strains, int charge,
                     int spin_multiplicity) const {
+    check_open();
 #if defined(MLIP_HAVE_PET)
     if (!pet_calc_) throw std::runtime_error("mlip_kk: analytic response() is only implemented for PET models");
     const pet::System s = to_pet_system(

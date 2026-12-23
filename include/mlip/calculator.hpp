@@ -183,6 +183,8 @@ class Calculator {
   //   exchange_ghost_cutoff() : 1-cutoff exchange mode (when supports_exchange() is true)
   double ghost_cutoff() const;
   double exchange_ghost_cutoff() const;
+  int max_node_comm_width() const;
+  void set_md_fixed_shapes(bool fixed);
   bool supports_exchange() const;
   bool supports_ghosts() const;
   bool has_d3() const;

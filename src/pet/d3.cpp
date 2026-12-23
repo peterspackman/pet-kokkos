@@ -1310,6 +1310,12 @@ struct Core {
     if (N == 0) {
       Kokkos::deep_copy(ExecSpace(), o.energy, 0.0);
       if (forces) Kokkos::deep_copy(ExecSpace(), o.virial, 0.0);
+      if (at.exchange) {
+        // Participate in collective host/device exchanges even on empty MPI ranks.
+        RView1D empty;
+        at.exchange->atoms_forward(empty);
+        if (forces) at.exchange->atoms_reverse(empty);
+      }
       return out = o;
     }
     if (at.n_local >= 0 && B != 1) throw std::invalid_argument("pet: D3 with ghosts takes one structure");
@@ -1493,7 +1499,7 @@ std::size_t D3::generation() const { return impl_->ws.generation() * 1000003u + 
 double D3::ghost_cutoff(bool exchange) const {
   const D3Cutoffs& c = impl_->s.cutoffs;
   const double reach = std::max(c.pair, impl_->s.params.s9 != 0.0 ? c.atm : 0.0);
-  return exchange ? reach : reach + c.cn;
+  return exchange ? std::max(reach, c.cn) : reach + c.cn;
 }
 
 D3::Out D3::evaluate(const Atoms& atoms, bool compute_forces, bool keep_grid) const {

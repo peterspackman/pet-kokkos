@@ -796,7 +796,12 @@ BatchResult PetModel::energy_forces_batch(const DeviceEdgeData& dev, bool comput
   BatchResult out;
   const int N = dev.n_atoms, B = dev.n_struct;
   out.n_struct = B, out.n_atoms = N, out.struct_id = dev.struct_id;
-  if (N == 0 || B == 0) return out;
+  if (B == 0) return out;
+  if (N == 0) {
+    out.energy = ws_.r1("batch_energy", B, true);
+    if (compute_forces) out.virial = ws_.r2("batch_virial", B, 6, true);
+    return out;
+  }
   compute(dev, nullptr, compute_forces ? &out.forces : nullptr, &out.per_atom,
           compute_forces ? &out.virial : nullptr, &out.edge_grad);
   // Each structure's energy, summed over its atoms in order: the energy itself

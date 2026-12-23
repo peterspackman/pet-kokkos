@@ -166,7 +166,8 @@ struct MaceEdgeSession {
   IView1D sid;        // [N] all 0
   IView1D soff;       // [1] = 0
   IView1D scnt;       // [1] = N
-  IView1D sper;       // [1] = periodic
+  IView1D sper;       // [1] = periodic (for PolarMACE / images)
+  IView1D d3_sper;    // [1] = shifted ? periodic : 0 (never wrap explicit ghosts in D3)
   RView2D scell;      // [1, 9]
   RView1D charge;     // [1]
   RView1D spin;       // [1]
@@ -187,6 +188,7 @@ struct MaceEdgeSession {
     soff = IView1D("mlip:ms_soff", 1);
     scnt = IView1D("mlip:ms_scnt", 1);
     sper = IView1D("mlip:ms_sper", 1);
+    d3_sper = IView1D("mlip:ms_d3sper", 1);
     scell = RView2D("mlip:ms_scell", 1, 9);
     charge = RView1D("mlip:ms_chg", 1);
     spin = RView1D("mlip:ms_spn", 1);
@@ -199,13 +201,15 @@ struct MaceEdgeSession {
     d_err = IView1D("mlip:ms_derr", 1);
   }
 
-  void set_meta(int N, int nloc, int per, double q, double s, const std::array<double, 3>& ef,
-                PolarComm* pcomm, Exchange* exch) {
+  void set_meta(int N, int nloc, int per, bool use_shifts, double q, double s,
+                const std::array<double, 3>& ef, PolarComm* pcomm, Exchange* exch) {
     n_atoms = N;
     n_local = (nloc < 0) ? N : nloc;
     periodic = per;
+    shifted = use_shifts;
     polar_comm = pcomm;
     node_exchange = exch;
+    const int d3_per = use_shifts ? per : 0;
     if (static_cast<int>(sid.extent(0)) < N) {
       sid = IView1D("mlip:ms_sid", N);
     }
@@ -213,6 +217,7 @@ struct MaceEdgeSession {
     auto d_soff = soff;
     auto d_scnt = scnt;
     auto d_sper = sper;
+    auto d_d3sper = d3_sper;
     auto d_chg = charge;
     auto d_spn = spin;
     auto d_ef = ext_field;
@@ -222,6 +227,7 @@ struct MaceEdgeSession {
           d_soff(0) = 0;
           d_scnt(0) = N;
           d_sper(0) = per;
+          d_d3sper(0) = d3_per;
           d_chg(0) = static_cast<Real>(q);
           d_spn(0) = static_cast<Real>(s);
           d_ef(0, 0) = static_cast<Real>(ef0);
@@ -232,10 +238,10 @@ struct MaceEdgeSession {
 
   void set_host(const EngineEdgeListView& v, const mace_polar::Model& model) {
     const int N = v.n_atoms;
-    const int per = (v.periodic >= 0) ? v.periodic : (v.shifts ? 7 : 0);
-    set_meta(N, v.n_local, per, v.total_charge, v.total_spin, v.external_field, v.polar_comm,
-             v.exchange);
-    shifted = (v.shifts != nullptr);
+    const bool use_shifts = (v.shifts != nullptr);
+    const int per = (v.periodic >= 0) ? v.periodic : (use_shifts ? 7 : 0);
+    set_meta(N, v.n_local, per, use_shifts, v.total_charge, v.total_spin, v.external_field,
+             v.polar_comm, v.exchange);
 
     // Map atomic numbers -> species on host
     std::vector<int> h_spec_vec(N);
@@ -303,9 +309,8 @@ struct MaceEdgeSession {
     const int NC = v.n_centres;
     const bool use_images = (v.image_of != nullptr);
     const int per = (v.periodic >= 0) ? v.periodic : (use_images ? 7 : 0);
-    set_meta(N, v.n_local, per, v.total_charge, v.total_spin, v.external_field, v.polar_comm,
-             v.exchange);
-    shifted = use_images;
+    set_meta(N, v.n_local, per, use_images, v.total_charge, v.total_spin, v.external_field,
+             v.polar_comm, v.exchange);
 
     // 1) Map atomic_numbers -> species on device
     spec = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlip:ms_spec"), N);
@@ -607,7 +612,7 @@ struct MaceEdgeSession {
     bool have_d3 = false;
 #if defined(MLIP_HAVE_PET)
     pet::D3::Out d3o;
-    if (d3 != nullptr && N > 0) {
+    if (d3 != nullptr && (N > 0 || (!shifted && node_exchange != nullptr))) {
       pet::D3::Atoms at;
       at.pos = pos;
       at.type = spec;
@@ -615,13 +620,14 @@ struct MaceEdgeSession {
       at.sid = mg.sid;
       at.soff = soff;
       at.scnt = scnt;
-      at.sper = sper;
+      at.sper = d3_sper;
       at.scell = scell;
       at.N = N;
       at.B = 1;
-      at.n_local = (!shifted && nloc >= 0 && nloc < N) ? nloc : -1;
+      at.n_local = (!shifted) ? nloc : -1;
+      at.exchange = (!shifted) ? node_exchange : nullptr;
       d3o = d3->evaluate(at, compute_forces, false);
-      have_d3 = true;
+      have_d3 = (N > 0);
     }
 #endif
 
@@ -767,7 +773,7 @@ struct MaceEdgeSession {
     bool have_d3 = false;
 #if defined(MLIP_HAVE_PET)
     pet::D3::Out d3o;
-    if (d3 != nullptr && N > 0) {
+    if (d3 != nullptr && (N > 0 || (!shifted && node_exchange != nullptr))) {
       pet::D3::Atoms at;
       at.pos = pos;
       at.type = spec;
@@ -775,13 +781,14 @@ struct MaceEdgeSession {
       at.sid = mg.sid;
       at.soff = soff;
       at.scnt = scnt;
-      at.sper = sper;
+      at.sper = d3_sper;
       at.scell = scell;
       at.N = N;
       at.B = 1;
-      at.n_local = (!shifted && nloc >= 0 && nloc < N) ? nloc : -1;
+      at.n_local = (!shifted) ? nloc : -1;
+      at.exchange = (!shifted) ? node_exchange : nullptr;
       d3o = d3->evaluate(at, compute_forces, false);
-      have_d3 = true;
+      have_d3 = (N > 0);
     }
 #endif
 
@@ -1486,6 +1493,28 @@ double Calculator::exchange_ghost_cutoff() const {
   }
 #endif
   return 0.0;
+}
+
+int Calculator::max_node_comm_width() const {
+#if defined(MLIP_HAVE_MACE)
+  if (impl_->mace_calc) {
+    const auto& m = impl_->mace_calc->model();
+    int w = 1;
+    for (int li = 1; li < m.num_interactions; ++li) {
+      w = std::max(w, m.layers[li].linear_up.out.total_dim());
+    }
+    return w;
+  }
+#endif
+  return 1;
+}
+
+void Calculator::set_md_fixed_shapes(bool fixed) {
+#if defined(MLIP_HAVE_PET)
+  if (impl_->pet_calc) impl_->pet_calc->options().md_fixed_shapes = fixed;
+#else
+  (void)fixed;
+#endif
 }
 
 bool Calculator::supports_exchange() const {

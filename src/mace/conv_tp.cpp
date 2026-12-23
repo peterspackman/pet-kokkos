@@ -592,7 +592,7 @@ struct ConvL1BwdDst23Functor {
 template <bool UseSpline, bool NeedDX, bool AtomicEdge>
 struct ConvL1BwdSrcFunctor {
   static constexpr int kTileC = 256;
-  int n_tiles, mul, sp_K, sp_W;
+  int n_tiles, mul, N_dst, sp_K, sp_W;
   double sp_inv_h, sp_r_max;
   bool sp_sqrt_grid, has_pairs;
   L1Meta M;
@@ -644,7 +644,7 @@ struct ConvL1BwdSrcFunctor {
           dsh13 = Net(0), dsh14 = Net(0), dsh15 = Net(0);
       Net loc_dr = Net(0);
 
-      if (active) {
+      if (active && dst < N_dst) {
         const Net sh0 = s_sh[bid][0], sh1 = s_sh[bid][1], sh2 = s_sh[bid][2], sh3 = s_sh[bid][3];
         const Net sh4 = s_sh[bid][4], sh5 = s_sh[bid][5], sh6 = s_sh[bid][6], sh7 = s_sh[bid][7], sh8 = s_sh[bid][8];
         const Net sh9 = s_sh[bid][9], sh10 = s_sh[bid][10], sh11 = s_sh[bid][11], sh12 = s_sh[bid][12],
@@ -700,7 +700,7 @@ struct ConvL1BwdSrcFunctor {
 template <bool UseSpline, bool NeedDX, bool AtomicEdge>
 struct ConvL2BwdSrcFunctor {
   static constexpr int kTileC = 256;
-  int n_tiles, mul, sp_K, sp_W;
+  int n_tiles, mul, N_dst, sp_K, sp_W;
   double sp_inv_h, sp_r_max;
   bool sp_sqrt_grid, has_pairs;
   L2Meta M;
@@ -760,7 +760,7 @@ struct ConvL2BwdSrcFunctor {
           dsh13 = Net(0), dsh14 = Net(0), dsh15 = Net(0);
       Net loc_dr = Net(0);
 
-      if (active) {
+      if (active && dst < N_dst) {
         const Net sh0 = s_sh[bid][0], sh1 = s_sh[bid][1], sh2 = s_sh[bid][2], sh3 = s_sh[bid][3];
         const Net sh4 = s_sh[bid][4], sh5 = s_sh[bid][5], sh6 = s_sh[bid][6], sh7 = s_sh[bid][7], sh8 = s_sh[bid][8];
         const Net sh9 = s_sh[bid][9], sh10 = s_sh[bid][10], sh11 = s_sh[bid][11], sh12 = s_sh[bid][12],
@@ -1537,6 +1537,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           const int e = gtid / kWarpSize;
           const int lane = gtid % kWarpSize;
           const int src = edge_src(e), dst = edge_dst(e);
+          if (dst >= N_dst) return;
           const Net f0 = cg_val(cb0), f1 = cg_val(cb1), f2 = cg_val(cb2), f3 = cg_val(cb3);
           const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
           const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
@@ -1607,6 +1608,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
             const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
             for (int e = e0; e < e1; ++e) {
               const int dst = edge_dst(e);
+              if (dst >= N_dst) continue;
               const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
               const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
               const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
@@ -1691,6 +1693,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
     Kokkos::parallel_for(
         "mp::conv_tp_l0_bwd_edge_cpu", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
           const int src = edge_src(e), dst = edge_dst(e);
+          if (dst >= N_dst) return;
           const Net f0 = cg_val(cb0), f1 = cg_val(cb1), f2 = cg_val(cb2), f3 = cg_val(cb3);
           Net sh_e[16];
           for (int j = 0; j < 16; ++j) sh_e[j] = sh(e, j);
@@ -1742,6 +1745,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
             Net acc = Net(0);
             for (int e = e0; e < e1; ++e) {
               const int dst = edge_dst(e);
+              if (dst >= N_dst) continue;
               Net w0, w1, w2, w3;
               if (UseSpline) {
                 SplineIdx k4{}; Net t, inv_h_unused;
@@ -1823,7 +1827,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           constexpr bool kDX = decltype(need_dx_tag)::value;
           constexpr bool kAE = decltype(atomic_tag)::value;
           ConvL1BwdSrcFunctor<UseSpline, kDX, kAE> fn{
-              n_tiles, mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
+              n_tiles, mul, N_dst, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
               x0_v, x1_v, dx0, dx1, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
               edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
           if (tsz <= 128)
@@ -1846,6 +1850,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
             const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
             for (int e = e0; e < e1; ++e) {
               const int dst = edge_dst(e);
+              if (dst >= N_dst) continue;
               const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
               const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
               const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
@@ -1908,6 +1913,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
     Kokkos::parallel_for(
         "mp::conv_tp_l1_bwd_edge_cpu", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
           const int src = edge_src(e), dst = edge_dst(e);
+          if (dst >= N_dst) return;
           const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
           const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
           const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
@@ -1955,6 +1961,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
             Net gx0 = Net(0), gx1_0 = Net(0), gx1_1 = Net(0), gx1_2 = Net(0);
             for (int e = e0; e < e1; ++e) {
               const int dst = edge_dst(e);
+              if (dst >= N_dst) continue;
               const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
               const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
               const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
@@ -2003,7 +2010,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
       auto launch_l2 = [&](auto need_dx_tag) {
         constexpr bool kDX = decltype(need_dx_tag)::value;
         ConvL2BwdSrcFunctor<UseSpline, kDX, false> fn{
-            1, mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
+            1, mul, N_dst, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
             x0_v, x1_v, x2_v, dx0, dx1, dx2, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
             edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
         if (tsz <= 128)
@@ -2021,6 +2028,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           const int e = gtid / kWarpSize;
           const int lane = gtid % kWarpSize;
           const int src = edge_src(e), dst = edge_dst(e);
+          if (dst >= N_dst) return;
           const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
           const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
           const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
@@ -2077,6 +2085,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
             const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
             for (int e = e0; e < e1; ++e) {
               const int dst = edge_dst(e);
+              if (dst >= N_dst) continue;
               const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
               const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
               const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
@@ -2153,6 +2162,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
     Kokkos::parallel_for(
         "mp::conv_tp_l2_bwd_edge_cpu", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
           const int src = edge_src(e), dst = edge_dst(e);
+          if (dst >= N_dst) return;
           const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
           const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
           const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
@@ -2207,6 +2217,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
             Net gx2_0 = Net(0), gx2_1 = Net(0), gx2_2 = Net(0), gx2_3 = Net(0), gx2_4 = Net(0);
             for (int e = e0; e < e1; ++e) {
               const int dst = edge_dst(e);
+              if (dst >= N_dst) continue;
               const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
               const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
               const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
@@ -2254,6 +2265,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           "mp::conv_tp_bwd_w", RangePolicy(0, E * mul), KOKKOS_LAMBDA(const int idx) {
             const int e = idx / mul, c = idx % mul;
             const int src = edge_src(e), dst = edge_dst(e);
+            if (dst >= N_dst) { d_tp_w(e, w_off + c) = Net(0); return; }
             Net gw = Net(0);
             for (int t = cg_b; t < cg_e; ++t) {
               gw += cg_val(t) * x1(src * d1 + cg_m1(t), c) * sh(e, sh_off + cg_m2(t)) *
@@ -2267,6 +2279,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
             const int e = team.league_rank();
             const int src = edge_src(e), dst = edge_dst(e);
+            if (dst >= N_dst) return;
             SplineIdx k4{}; Net t_sp, sp_inv_h_n;
             spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
             Net dr = Net(0);
@@ -2295,6 +2308,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
             Net gx1[7] = {};
             for (int e = e0; e < e1; ++e) {
               const int dst = edge_dst(e);
+              if (dst >= N_dst) continue;
               Net w;
               if (UseSpline) {
                 SplineIdx k4{}; Net t_sp, inv_h_unused;
@@ -2317,18 +2331,14 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
           const int idx = team.league_rank();
           const int e = idx / d2, m2_target = idx % d2;
           const int src = edge_src(e), dst = edge_dst(e);
+          if (dst >= N_dst) return;
+          SplineIdx k4{}; Net t_sp = Net(0), inv_h_unused = Net(0);
+          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, inv_h_unused);
           Net acc = Net(0);
           Kokkos::parallel_reduce(
               Kokkos::TeamThreadRange(team, mul),
               [&](const int c, Net& local) {
-                Net w;
-                if (UseSpline) {
-                  SplineIdx k4{}; Net t_sp, inv_h_unused;
-                  spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, inv_h_unused);
-                  w = spline_eval(sp_coeff, k4, w_off + c, t_sp);
-                } else {
-                  w = tp_w(e, w_off + c);
-                }
+                Net w = UseSpline ? spline_eval(sp_coeff, k4, w_off + c, t_sp) : tp_w(e, w_off + c);
                 Net s = Net(0);
                 for (int t = cg_b; t < cg_e; ++t) {
                   if (cg_m2(t) == m2_target) {
