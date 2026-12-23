@@ -180,7 +180,7 @@ KOKKOS_INLINE_FUNCTION void l2_eval_w_vd(const SplineTable& sp_coeff, const View
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
 
-KOKKOS_INLINE_FUNCTION void fast_atomic_add_net(Net* ptr, Net val) {
+[[maybe_unused]] KOKKOS_INLINE_FUNCTION void fast_atomic_add_net(Net* ptr, Net val) {
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(MACE_POLAR_FP64)
   unsafeAtomicAdd(ptr, val);
 #elif defined(__CUDA_ARCH__)

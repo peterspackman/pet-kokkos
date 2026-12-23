@@ -270,7 +270,7 @@ KOKKOS_INLINE_FUNCTION double poly_cutoff_val(double r, double r_max, int p) {
          0.5 * p1 * (p1 + 1.0) * up * u * u;
 }
 
-KOKKOS_INLINE_FUNCTION double poly_cutoff_deriv(double r, double r_max, int p) {
+[[maybe_unused]] KOKKOS_INLINE_FUNCTION double poly_cutoff_deriv(double r, double r_max, int p) {
   if (r >= r_max) return 0.0;
   const double u = r / r_max;
   const double p1 = static_cast<double>(p);
@@ -401,7 +401,7 @@ void eval_edge_geometry(View2D bessel, View1D cutoff, View2D sh, RView1D node_es
 }
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-KOKKOS_INLINE_FUNCTION double warp_reduce_sum_d(double v) {
+[[maybe_unused]] KOKKOS_INLINE_FUNCTION double warp_reduce_sum_d(double v) {
 #if defined(__CUDA_ARCH__)
   for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
 #elif defined(__HIP_DEVICE_COMPILE__)

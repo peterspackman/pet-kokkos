@@ -566,11 +566,7 @@ void finalize_spline(RadialSpline& sp, const std::vector<double>& coeff_h, const
   bool use_ym = false;
 #if !defined(MACE_POLAR_FP64)
   if (W >= 16) {
-#if defined(KOKKOS_ENABLE_HIP)
-    use_ym = true;  // MI250X 8 MB L2 benefits from 2x smaller float2(y_k, m_k) table
-#endif
     if (const char* e = std::getenv("MACE_POLAR_SPLINE_FLOAT2"); e && e[0] == '1') use_ym = true;
-    if (const char* e = std::getenv("MACE_POLAR_SPLINE_FLOAT4"); e && e[0] == '1') use_ym = false;
   }
 #endif
   if (!use_ym) {
