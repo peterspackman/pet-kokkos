@@ -30,14 +30,6 @@ KOKKOS_INLINE_FUNCTION double smooth_inv_r(double d, double w) {
   return Kokkos::erf(0.5 * d / w) / (d + 1e-6);
 }
 
-KOKKOS_INLINE_FUNCTION double d_smooth_inv_r_dd(double d, double w) {
-  const double u = 0.5 * d / w;
-  const double erf_u = Kokkos::erf(u);
-  const double d_erf_dd = (kInvSqrtPi / w) * Kokkos::exp(-u * u);
-  const double denom = d + 1e-6;
-  return (d_erf_dd * denom - erf_u) / (denom * denom);
-}
-
 KOKKOS_INLINE_FUNCTION void smooth_inv_r_vd(double d, double w, double& val, double& dval) {
   const double u = 0.5 * d / w;
   const double erf_u = Kokkos::erf(u);
@@ -214,10 +206,21 @@ struct PmeGraph {
     return cached_spec_q[slot];
   }
 
+  void mark_slot_valid(int slot) {
+    if (slot < 0) return;
+    if (static_cast<int>(cached_spec_gen.size()) <= slot) {
+      cached_spec_gen.resize(static_cast<std::size_t>(slot + 1), 0);
+    }
+    cached_spec_gen[slot] = spec_gen;
+  }
+
   bool slot_valid(int slot) const {
-    return slot >= 0 && slot < static_cast<int>(cached_spec_q.size()) &&
-           slot < static_cast<int>(cached_spec_gen.size()) &&
-           cached_spec_q[slot].extent(0) > 0 && cached_spec_gen[slot] == spec_gen;
+    if (slot < 0 || slot >= static_cast<int>(cached_spec_gen.size()) ||
+        cached_spec_gen[slot] != spec_gen) {
+      return false;
+    }
+    if (na == 0) return true;
+    return slot < static_cast<int>(cached_spec_q.size()) && cached_spec_q[slot].extent(0) > 0;
   }
 
   std::unique_ptr<KokkosFFT::Plan<ExecSpace, D3, C3, 3>> fwd;
@@ -1272,11 +1275,11 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
         if (!pg.active || (pg.na == 0 && !is_distributed(g))) continue;
         pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q, g.polar_comm, /*do_allreduce=*/true);
         pg.energy_spec_gen = 0;
-        if (pg.na == 0) continue;
         if (cache_slot >= 0) {
-          Kokkos::deep_copy(ExecSpace(), pg.get_or_alloc_slot(cache_slot), pg.spec_q);
-          pg.cached_spec_gen[cache_slot] = pg.spec_gen;
+          if (pg.na > 0) Kokkos::deep_copy(ExecSpace(), pg.get_or_alloc_slot(cache_slot), pg.spec_q);
+          pg.mark_slot_valid(cache_slot);
         }
+        if (pg.na == 0) continue;
         for (int s = 0; s < n_sig; ++s) {
           const double sr = p.field_feature_widths[s];
           const double half_sig2 = 0.5 * (sig_d * sig_d + sr * sr);
