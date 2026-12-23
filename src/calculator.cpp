@@ -1844,86 +1844,98 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     }
     if (do_prof2) std::cerr << "  [P2] L" << li << " conv_fwd=" << toc_ms(tp0) << " ms\n";
 
-    // linear_1 (fuse 1/avg_num_neighbors directly into GEMM alpha when !has_gate && !has_density!)
-    const bool fuse_inv_avg =
-        (!layer.has_gate && !layer.has_density && layer.linear_1.biases.empty());
-    const Net lin1_alpha =
-        fuse_inv_avg ? static_cast<Net>(1.0 / layer.avg_num_neighbors) : Net(1);
-    auto msg_lin1 = IrrepTensor::alloc(ws, lp + ".mlin1", N, layer.linear_1.out);
-    equiv_linear_fwd(msg_lin1, msg_conv, layer.linear_1, false, lin1_alpha);
-    lc.msg_lin1 = msg_lin1;
-
+    // linear_1 (fused into species_skip_tp/skip_tp at load time when fused_lin1_into_skip,
+    // or fuse 1/avg_num_neighbors directly into GEMM alpha when !has_gate && !has_density!)
     IrrepTensor msg_for_sym;
-    if (layer.has_gate) {
-      // PolarMACE: msg_pre_gate = msg_lin1 / denom + node_res -> gate -> linear_2
-      auto msg_pre_gate = IrrepTensor::alloc(ws, lp + ".mpg", N, layer.linear_1.out);
-      for (int grp = 0; grp < msg_lin1.spec.num_groups(); ++grp) {
-        auto ml = msg_lin1.groups[grp];
-        auto nr = node_res.groups[grp];
-        auto mp = msg_pre_gate.groups[grp];
-        const int dim = msg_lin1.spec.groups[grp].dim();
-        const int mul = msg_lin1.spec.groups[grp].mul;
-        Kokkos::parallel_for(
-            "mp::norm_res", RangePolicy(0, N * dim * mul), KOKKOS_LAMBDA(const int idx) {
-              const int c = idx % mul;
-              const int row = idx / mul;
-              const int n = row / dim;
-              mp(row, c) = ml(row, c) / denom(n) + nr(row, c);
-            });
+    if (layer.fused_lin1_into_skip) {
+      if (layer.has_species_skip_tp) {
+        msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N, layer.species_skip_tp.out);
+        species_equiv_linear_fwd(ws, msg_for_sym, msg_conv, g.species, layer.species_skip_tp,
+                                 false, sp_buckets);
+      } else {
+        msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N, layer.skip_tp.out);
+        equiv_linear_fwd(msg_for_sym, msg_conv, layer.skip_tp, false);
       }
-      lc.msg_pre_gate = msg_pre_gate;
-
-      auto msg_gated = IrrepTensor::alloc(ws, lp + ".mgate", N, layer.gate.out);
-      gate_fwd(msg_gated, msg_pre_gate, layer.gate);
-
-      msg_for_sym = IrrepTensor::alloc(ws, lp + ".mlin2", N, layer.linear_2.out);
-      equiv_linear_fwd(msg_for_sym, msg_gated, layer.linear_2, false);
     } else {
-      // Standard MACE: normalize by denom (density) or avg_num_neighbors (already fused into linear_1!)
-      IrrepTensor msg_norm = msg_lin1;
-      if (layer.has_density) {
-        msg_norm = IrrepTensor::alloc(ws, lp + ".mnorm", N, layer.linear_1.out);
+      const bool fuse_inv_avg =
+          (!layer.has_gate && !layer.has_density && layer.linear_1.biases.empty());
+      const Net lin1_alpha =
+          fuse_inv_avg ? static_cast<Net>(1.0 / layer.avg_num_neighbors) : Net(1);
+      auto msg_lin1 = IrrepTensor::alloc(ws, lp + ".mlin1", N, layer.linear_1.out);
+      equiv_linear_fwd(msg_lin1, msg_conv, layer.linear_1, false, lin1_alpha);
+      lc.msg_lin1 = msg_lin1;
+
+      if (layer.has_gate) {
+        // PolarMACE: msg_pre_gate = msg_lin1 / denom + node_res -> gate -> linear_2
+        auto msg_pre_gate = IrrepTensor::alloc(ws, lp + ".mpg", N, layer.linear_1.out);
         for (int grp = 0; grp < msg_lin1.spec.num_groups(); ++grp) {
           auto ml = msg_lin1.groups[grp];
-          auto mn = msg_norm.groups[grp];
+          auto nr = node_res.groups[grp];
+          auto mp = msg_pre_gate.groups[grp];
           const int dim = msg_lin1.spec.groups[grp].dim();
           const int mul = msg_lin1.spec.groups[grp].mul;
           Kokkos::parallel_for(
-              "mp::norm_dens", RangePolicy(0, N * dim * mul), KOKKOS_LAMBDA(const int idx) {
+              "mp::norm_res", RangePolicy(0, N * dim * mul), KOKKOS_LAMBDA(const int idx) {
                 const int c = idx % mul;
                 const int row = idx / mul;
                 const int n = row / dim;
-                mn(row, c) = ml(row, c) / denom(n);
+                mp(row, c) = ml(row, c) / denom(n) + nr(row, c);
               });
         }
-      } else if (!fuse_inv_avg) {
-        msg_norm = IrrepTensor::alloc(ws, lp + ".mnorm", N, layer.linear_1.out);
-        const Net inv_avg = static_cast<Net>(1.0 / layer.avg_num_neighbors);
-        for (int grp = 0; grp < msg_lin1.spec.num_groups(); ++grp) {
-          auto ml = msg_lin1.groups[grp];
-          auto mn = msg_norm.groups[grp];
-          const int R = static_cast<int>(ml.extent(0));
-          const int C = static_cast<int>(ml.extent(1));
-          Kokkos::parallel_for(
-              "mp::norm_avg", RangePolicy(0, R * C), KOKKOS_LAMBDA(const int idx) {
-                const int r = idx / C;
-                const int c = idx % C;
-                mn(r, c) = ml(r, c) * inv_avg;
-              });
-        }
-      }
+        lc.msg_pre_gate = msg_pre_gate;
 
-      if (has_post_skip) {
-        if (layer.has_species_skip_tp) {
-          msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N, layer.species_skip_tp.out);
-          species_equiv_linear_fwd(ws, msg_for_sym, msg_norm, g.species, layer.species_skip_tp,
-                                   false, sp_buckets);
-        } else {
-          msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N, layer.skip_tp.out);
-          equiv_linear_fwd(msg_for_sym, msg_norm, layer.skip_tp, false);
-        }
+        auto msg_gated = IrrepTensor::alloc(ws, lp + ".mgate", N, layer.gate.out);
+        gate_fwd(msg_gated, msg_pre_gate, layer.gate);
+
+        msg_for_sym = IrrepTensor::alloc(ws, lp + ".mlin2", N, layer.linear_2.out);
+        equiv_linear_fwd(msg_for_sym, msg_gated, layer.linear_2, false);
       } else {
-        msg_for_sym = msg_norm;
+        // Standard MACE: normalize by denom (density) or avg_num_neighbors (already fused into linear_1!)
+        IrrepTensor msg_norm = msg_lin1;
+        if (layer.has_density) {
+          msg_norm = IrrepTensor::alloc(ws, lp + ".mnorm", N, layer.linear_1.out);
+          for (int grp = 0; grp < msg_lin1.spec.num_groups(); ++grp) {
+            auto ml = msg_lin1.groups[grp];
+            auto mn = msg_norm.groups[grp];
+            const int dim = msg_lin1.spec.groups[grp].dim();
+            const int mul = msg_lin1.spec.groups[grp].mul;
+            Kokkos::parallel_for(
+                "mp::norm_dens", RangePolicy(0, N * dim * mul), KOKKOS_LAMBDA(const int idx) {
+                  const int c = idx % mul;
+                  const int row = idx / mul;
+                  const int n = row / dim;
+                  mn(row, c) = ml(row, c) / denom(n);
+                });
+          }
+        } else if (!fuse_inv_avg) {
+          msg_norm = IrrepTensor::alloc(ws, lp + ".mnorm", N, layer.linear_1.out);
+          const Net inv_avg = static_cast<Net>(1.0 / layer.avg_num_neighbors);
+          for (int grp = 0; grp < msg_lin1.spec.num_groups(); ++grp) {
+            auto ml = msg_lin1.groups[grp];
+            auto mn = msg_norm.groups[grp];
+            const int R = static_cast<int>(ml.extent(0));
+            const int C = static_cast<int>(ml.extent(1));
+            Kokkos::parallel_for(
+                "mp::norm_avg", RangePolicy(0, R * C), KOKKOS_LAMBDA(const int idx) {
+                  const int r = idx / C;
+                  const int c = idx % C;
+                  mn(r, c) = ml(r, c) * inv_avg;
+                });
+          }
+        }
+
+        if (has_post_skip) {
+          if (layer.has_species_skip_tp) {
+            msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N, layer.species_skip_tp.out);
+            species_equiv_linear_fwd(ws, msg_for_sym, msg_norm, g.species, layer.species_skip_tp,
+                                     false, sp_buckets);
+          } else {
+            msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N, layer.skip_tp.out);
+            equiv_linear_fwd(msg_for_sym, msg_norm, layer.skip_tp, false);
+          }
+        } else {
+          msg_for_sym = msg_norm;
+        }
       }
     }
     lc.msg_for_sym = msg_for_sym;
@@ -2707,57 +2719,66 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
         }
       };
 
-      const bool fuse_inv_avg =
-          (!layer.has_gate && !layer.has_density && layer.linear_1.biases.empty());
-      const Net lin1_alpha =
-          fuse_inv_avg ? static_cast<Net>(1.0 / layer.avg_num_neighbors) : Net(1);
-
-      if (layer.has_gate) {
-        auto d_msg_gated = IrrepTensor::alloc(ws, lp + ".dmgate", N, layer.linear_2.in);
-        equiv_linear_bwd(d_msg_gated, d_msg_for_sym, layer.linear_2, false);
-
-        d_msg_pg = IrrepTensor::alloc(ws, lp + ".dmpg", N, layer.gate.in);
-        gate_bwd(d_msg_pg, d_msg_gated, lc.msg_pre_gate, layer.gate);
-
-        run_density_bwd(d_msg_pg);
-      } else {
-        IrrepTensor d_msg_norm;
-        if (has_post_skip) {
-          d_msg_norm = IrrepTensor::alloc(ws, lp + ".dmnorm", N, layer.linear_1.out);
-          if (layer.has_species_skip_tp) {
-            species_equiv_linear_bwd(ws, d_msg_norm, d_msg_for_sym, g.species,
-                                     layer.species_skip_tp, false, sp_buckets);
-          } else {
-            equiv_linear_bwd(d_msg_norm, d_msg_for_sym, layer.skip_tp, false);
-          }
-        } else {
-          d_msg_norm = d_msg_for_sym;
-        }
-
-        if (layer.has_density) {
-          run_density_bwd(d_msg_norm);
-        } else if (fuse_inv_avg) {
-          d_msg_lin1 = d_msg_norm;
-        } else {
-          const Net inv_avg = static_cast<Net>(1.0 / layer.avg_num_neighbors);
-          for (int grp = 0; grp < d_msg_norm.spec.num_groups(); ++grp) {
-            auto dmn = d_msg_norm.groups[grp];
-            auto dml = d_msg_lin1.groups[grp];
-            const int R = static_cast<int>(dmn.extent(0));
-            const int C = static_cast<int>(dmn.extent(1));
-            Kokkos::parallel_for(
-                "mp::norm_avg_bwd", RangePolicy(0, R * C), KOKKOS_LAMBDA(const int idx) {
-                  const int r = idx / C;
-                  const int c = idx % C;
-                  dml(r, c) = dmn(r, c) * inv_avg;
-                });
-          }
-        }
-      }
-
-      // linear_1 backward -> conv_tp_scatter backward
       auto d_msg_conv = IrrepTensor::alloc(ws, lp + ".dmconv", N, layer.linear_1.in);
-      equiv_linear_bwd(d_msg_conv, d_msg_lin1, layer.linear_1, false, lin1_alpha);
+      if (layer.fused_lin1_into_skip) {
+        if (layer.has_species_skip_tp) {
+          species_equiv_linear_bwd(ws, d_msg_conv, d_msg_for_sym, g.species,
+                                   layer.species_skip_tp, false, sp_buckets);
+        } else {
+          equiv_linear_bwd(d_msg_conv, d_msg_for_sym, layer.skip_tp, false);
+        }
+      } else {
+        const bool fuse_inv_avg =
+            (!layer.has_gate && !layer.has_density && layer.linear_1.biases.empty());
+        const Net lin1_alpha =
+            fuse_inv_avg ? static_cast<Net>(1.0 / layer.avg_num_neighbors) : Net(1);
+
+        if (layer.has_gate) {
+          auto d_msg_gated = IrrepTensor::alloc(ws, lp + ".dmgate", N, layer.linear_2.in);
+          equiv_linear_bwd(d_msg_gated, d_msg_for_sym, layer.linear_2, false);
+
+          d_msg_pg = IrrepTensor::alloc(ws, lp + ".dmpg", N, layer.gate.in);
+          gate_bwd(d_msg_pg, d_msg_gated, lc.msg_pre_gate, layer.gate);
+
+          run_density_bwd(d_msg_pg);
+        } else {
+          IrrepTensor d_msg_norm;
+          if (has_post_skip) {
+            d_msg_norm = IrrepTensor::alloc(ws, lp + ".dmnorm", N, layer.linear_1.out);
+            if (layer.has_species_skip_tp) {
+              species_equiv_linear_bwd(ws, d_msg_norm, d_msg_for_sym, g.species,
+                                       layer.species_skip_tp, false, sp_buckets);
+            } else {
+              equiv_linear_bwd(d_msg_norm, d_msg_for_sym, layer.skip_tp, false);
+            }
+          } else {
+            d_msg_norm = d_msg_for_sym;
+          }
+
+          if (layer.has_density) {
+            run_density_bwd(d_msg_norm);
+          } else if (fuse_inv_avg) {
+            d_msg_lin1 = d_msg_norm;
+          } else {
+            const Net inv_avg = static_cast<Net>(1.0 / layer.avg_num_neighbors);
+            for (int grp = 0; grp < d_msg_norm.spec.num_groups(); ++grp) {
+              auto dmn = d_msg_norm.groups[grp];
+              auto dml = d_msg_lin1.groups[grp];
+              const int R = static_cast<int>(dmn.extent(0));
+              const int C = static_cast<int>(dmn.extent(1));
+              Kokkos::parallel_for(
+                  "mp::norm_avg_bwd", RangePolicy(0, R * C), KOKKOS_LAMBDA(const int idx) {
+                    const int r = idx / C;
+                    const int c = idx % C;
+                    dml(r, c) = dmn(r, c) * inv_avg;
+                  });
+            }
+          }
+        }
+
+        // linear_1 backward -> conv_tp_scatter backward
+        equiv_linear_bwd(d_msg_conv, d_msg_lin1, layer.linear_1, false, lin1_alpha);
+      }
 
       const bool need_d_up = (li > 0);
       auto d_node_up = IrrepTensor::alloc(ws, lp + ".dup", N, layer.linear_up.out);

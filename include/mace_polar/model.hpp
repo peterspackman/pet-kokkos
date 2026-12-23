@@ -177,15 +177,20 @@ struct ConvTP {
 // 1D clamped cubic Hermite spline for radial conv_tp_weights(r) or edge_density(r) on [0, r_max].
 // coeff has shape [n_pairs * K * W, 4] where row ((pair * K + k) * W + col) holds (c0, c1, c2, c3)
 // contiguously (16-byte aligned float4 in FP32/mixed for single LDG.E.128 vector loads).
+// When compact_ym == true (FP32/mixed builds, W >= 16), coeff_ym stores exact lossless C^1
+// Hermite knot pairs (y_k, m_k) at k = 0..K as FP32 float2 [n_pairs * (K + 1) * W, 2]
+// (8 bytes/knot = 2x smaller table to fit in GPU L2 cache, zero quantization error!).
 struct RadialSpline {
   bool enabled = false;
   bool sqrt_grid = false;  // if true, knots uniform in u = sqrt(r / r_max) (denser at small r!)
+  bool compact_ym = false;
   int n_pairs = 1;
   int K = 0;
   int W = 0;
   double r_max = 0.0;
   double inv_h = 0.0;
-  View2D coeff;
+  View2D coeff;     // [n_pairs * K * W, 4] (FP64 or float4 mode)
+  View2D coeff_ym;  // [n_pairs * (K + 1) * W, 2] (compact float2 (y_k, m_k) mode)
 };
 
 // Pre-contracted symmetric contraction (agnostic when num_elements == 1,
@@ -280,6 +285,7 @@ struct InteractionLayer {
   bool has_density = true;
   bool has_gate = true;
   bool has_species_skip_tp = false;
+  bool fused_lin1_into_skip = false;
 
   EquivLinear linear_up;
   EquivLinear skip_tp;

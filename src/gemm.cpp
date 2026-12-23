@@ -19,6 +19,8 @@ namespace {
 
 std::atomic<GemmMode>& global_gemm_mode() {
   static std::atomic<GemmMode> m = [] {
+    if (const char* e = std::getenv("MACE_POLAR_BF16"); e && e[0] == '1')
+      return GemmMode::BF16;
     if (const char* e = std::getenv("MACE_POLAR_TF32"); e && e[0] == '1')
       return GemmMode::TF32;
     return GemmMode::Native;
@@ -72,8 +74,9 @@ cublasHandle_t get_cublas_handle() {
     cublasSetStream(st.handle, stream);
     st.last_stream = stream;
   }
+  const GemmMode gm = active_gemm_mode();
   const cublasMath_t math =
-      (active_gemm_mode() == GemmMode::TF32) ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
+      (gm == GemmMode::TF32 || gm == GemmMode::BF16) ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
   if (math != st.last_math) {
     cublasSetMathMode(st.handle, math);
     st.last_math = math;
@@ -86,6 +89,8 @@ struct RocblasState {
   rocblas_handle handle = nullptr;
   hipStream_t last_stream = nullptr;
   bool hook_registered = false;
+  Kokkos::View<rocblas_bfloat16*, MemSpace> bf16_a;
+  Kokkos::View<rocblas_bfloat16*, MemSpace> bf16_b;
 };
 
 RocblasState& rocblas_state() {
@@ -105,6 +110,8 @@ rocblas_handle get_rocblas_handle() {
       Kokkos::push_finalize_hook([]() {
         auto& s = rocblas_state();
         std::lock_guard<std::mutex> g(s.mtx);
+        s.bf16_a = Kokkos::View<rocblas_bfloat16*, MemSpace>();
+        s.bf16_b = Kokkos::View<rocblas_bfloat16*, MemSpace>();
         if (s.handle) {
           rocblas_destroy_handle(s.handle);
           s.handle = nullptr;
@@ -161,8 +168,44 @@ void gemm_dispatch(Kokkos::View<T**, LR, MemSpace> C, Kokkos::View<T**, LR, MemS
     st = rocblas_dgemm(handle, op_b, op_a, N, M, K, &alpha, B.data(), ldb, A.data(), lda, &beta,
                        C.data(), ldc);
   } else {
-    st = rocblas_sgemm(handle, op_b, op_a, N, M, K, &alpha, B.data(), ldb, A.data(), lda, &beta,
-                       C.data(), ldc);
+    const std::size_t flops = std::size_t(M) * std::size_t(N) * std::size_t(K);
+    if (active_gemm_mode() == GemmMode::BF16 && flops >= (1ULL << 23)) {
+      const std::size_t na = std::size_t(A.extent(0)) * std::size_t(A.extent(1));
+      const std::size_t nb = std::size_t(B.extent(0)) * std::size_t(B.extent(1));
+      auto& rst = rocblas_state();
+      Kokkos::View<rocblas_bfloat16*, MemSpace> ba, bb;
+      {
+        std::lock_guard<std::mutex> lk(rst.mtx);
+        if (rst.bf16_a.extent(0) < na) {
+          Kokkos::fence();
+          rst.bf16_a = Kokkos::View<rocblas_bfloat16*, MemSpace>(
+              Kokkos::view_alloc(Kokkos::WithoutInitializing, "mp:bf16_a"), na);
+        }
+        if (rst.bf16_b.extent(0) < nb) {
+          Kokkos::fence();
+          rst.bf16_b = Kokkos::View<rocblas_bfloat16*, MemSpace>(
+              Kokkos::view_alloc(Kokkos::WithoutInitializing, "mp:bf16_b"), nb);
+        }
+        ba = rst.bf16_a;
+        bb = rst.bf16_b;
+      }
+      const float* pa = A.data();
+      const float* pb = B.data();
+      Kokkos::parallel_for(
+          "mp::f32_to_bf16_a", RangePolicy(0, na),
+          KOKKOS_LAMBDA(const std::size_t i) { ba(i) = rocblas_bfloat16(pa[i]); });
+      Kokkos::parallel_for(
+          "mp::f32_to_bf16_b", RangePolicy(0, nb),
+          KOKKOS_LAMBDA(const std::size_t i) { bb(i) = rocblas_bfloat16(pb[i]); });
+      st = rocblas_gemm_ex(handle, op_b, op_a, N, M, K, &alpha, bb.data(),
+                           rocblas_datatype_bf16_r, ldb, ba.data(), rocblas_datatype_bf16_r, lda,
+                           &beta, C.data(), rocblas_datatype_f32_r, ldc, C.data(),
+                           rocblas_datatype_f32_r, ldc, rocblas_datatype_f32_r,
+                           rocblas_gemm_algo_standard, 0, 0);
+    } else {
+      st = rocblas_sgemm(handle, op_b, op_a, N, M, K, &alpha, B.data(), ldb, A.data(), lda, &beta,
+                         C.data(), ldc);
+    }
   }
   if (st != rocblas_status_success) throw std::runtime_error("rocBLAS gemm failed");
 

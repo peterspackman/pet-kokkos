@@ -555,6 +555,136 @@ void align_conv_tp_output(ConvTP& tp, const IrrepsSpec& target, const std::strin
   }
 }
 
+// Upload spline coefficients either as FP64/FP32 [n_pairs*K*W, 4] or, in FP32/mixed builds
+// with W >= 16 (unless MACE_POLAR_SPLINE_FLOAT4=1), as lossless 8-byte FP32 float2 Hermite
+// knot pairs (y_k, m_k) at k = 0..K [n_pairs*(K+1)*W, 2] (2x smaller table, fits in MI250X 8MB L2,
+// zero quantization error, exact C^1 continuity!).
+void finalize_spline(RadialSpline& sp, const std::vector<double>& coeff_h, const std::string& label) {
+  const int n_pairs = sp.n_pairs;
+  const int K = sp.K;
+  const int W = sp.W;
+  bool use_ym = false;
+#if !defined(MACE_POLAR_FP64)
+  if (W >= 16) {
+#if defined(KOKKOS_ENABLE_HIP)
+    use_ym = true;  // MI250X 8 MB L2 benefits from 2x smaller float2(y_k, m_k) table
+#endif
+    if (const char* e = std::getenv("MACE_POLAR_SPLINE_FLOAT2"); e && e[0] == '1') use_ym = true;
+    if (const char* e = std::getenv("MACE_POLAR_SPLINE_FLOAT4"); e && e[0] == '1') use_ym = false;
+  }
+#endif
+  if (!use_ym) {
+    sp.compact_ym = false;
+    sp.coeff = upload_net2(label + ".spline", coeff_h, n_pairs * K * W, 4);
+    return;
+  }
+
+  std::vector<double> ym_h(std::size_t(2) * n_pairs * (K + 1) * W);
+#pragma omp parallel for schedule(static)
+  for (int p = 0; p < n_pairs; ++p) {
+    for (int k = 0; k < K; ++k) {
+      const std::size_t src_base = std::size_t(p * K + k) * W;
+      const std::size_t dst_base = std::size_t(p * (K + 1) + k) * W;
+      for (int w = 0; w < W; ++w) {
+        const double* src = coeff_h.data() + (src_base + w) * 4;
+        double* dst = ym_h.data() + (dst_base + w) * 2;
+        dst[0] = src[0];
+        dst[1] = src[1];
+        if (k == K - 1) {
+          double* dstK = ym_h.data() + (dst_base + W + w) * 2;
+          dstK[0] = src[0] + src[1] + src[2] + src[3];
+          dstK[1] = src[1] + 2.0 * src[2] + 3.0 * src[3];
+        }
+      }
+    }
+  }
+
+  sp.compact_ym = true;
+  sp.coeff_ym = upload_net2(label + ".spline_ym", ym_h, n_pairs * (K + 1) * W, 2);
+}
+
+// Fuse (1/avg_num_neighbors * linear_1) directly into species_skip_tp (or skip_tp) for non-residual
+// layers without gate or density normalization (e.g. Layer 0 of OFF23 / OMAT-0).
+// Eliminates 4 forward + 4 backward GEMMs and 2 [N, 16, C] intermediate buffers with exact math.
+void try_fuse_linear1_into_skip(InteractionLayer& layer, const std::string& lp) {
+  const bool is_residual =
+      (layer.kind == InteractionLayer::Kind::AgnosticResidual ||
+       layer.kind == InteractionLayer::Kind::AgnosticDensityResidual ||
+       layer.kind == InteractionLayer::Kind::AgnosticResidualNonLinear);
+  if (is_residual || layer.has_gate || layer.has_density || !layer.linear_1.biases.empty()) return;
+  const double inv_avg = 1.0 / layer.avg_num_neighbors;
+
+  // Map each output group of linear_1 to its unique instruction (if 1-to-1)
+  const int n_mid = layer.linear_1.out.num_groups();
+  std::vector<const LinearInstr*> lin1_by_out(n_mid, nullptr);
+  for (const auto& ins1 : layer.linear_1.instrs) {
+    if (ins1.i_out < 0 || ins1.i_out >= n_mid || lin1_by_out[ins1.i_out] != nullptr) return;
+    lin1_by_out[ins1.i_out] = &ins1;
+  }
+
+  if (layer.has_species_skip_tp && !layer.species_skip_tp.instrs.empty()) {
+    const int E = layer.species_skip_tp.num_elements;
+    for (const auto& ins2 : layer.species_skip_tp.instrs) {
+      if (ins2.i_in < 0 || ins2.i_in >= n_mid || !lin1_by_out[ins2.i_in]) return;
+      if (lin1_by_out[ins2.i_in]->mul_out != ins2.mul_in) return;
+    }
+    for (auto& ins2 : layer.species_skip_tp.instrs) {
+      const auto& ins1 = *lin1_by_out[ins2.i_in];
+      auto h_w1 = Kokkos::create_mirror_view_and_copy(HostSpace(), ins1.weight);
+      auto h_w2 = Kokkos::create_mirror_view_and_copy(HostSpace(), ins2.weight);
+      const int mo = ins2.mul_out, mk = ins2.mul_in, mi = ins1.mul_in;
+      std::vector<double> wf(std::size_t(E) * mo * mi, 0.0);
+      std::vector<double> wft(std::size_t(E) * mi * mo, 0.0);
+      for (int s = 0; s < E; ++s) {
+        for (int o = 0; o < mo; ++o) {
+          for (int i = 0; i < mi; ++i) {
+            double acc = 0.0;
+            for (int k = 0; k < mk; ++k) {
+              acc += static_cast<double>(h_w2(s * mo + o, k)) * static_cast<double>(h_w1(k, i));
+            }
+            acc *= inv_avg;
+            wf[std::size_t(s * mo + o) * mi + i] = acc;
+            wft[std::size_t(s * mi + i) * mo + o] = acc;
+          }
+        }
+      }
+      ins2.i_in = ins1.i_in;
+      ins2.mul_in = mi;
+      ins2.weight = upload_net2(lp + ".fskip_w", wf, E * mo, mi);
+      ins2.weight_t = upload_net2(lp + ".fskip_wt", wft, E * mi, mo);
+    }
+    layer.species_skip_tp.in = layer.linear_1.in;
+    layer.fused_lin1_into_skip = true;
+  } else if (!layer.has_species_skip_tp && !layer.skip_tp.instrs.empty() &&
+             layer.skip_tp.biases.empty()) {
+    for (const auto& ins2 : layer.skip_tp.instrs) {
+      if (ins2.i_in < 0 || ins2.i_in >= n_mid || !lin1_by_out[ins2.i_in]) return;
+      if (lin1_by_out[ins2.i_in]->mul_out != ins2.mul_in) return;
+    }
+    for (auto& ins2 : layer.skip_tp.instrs) {
+      const auto& ins1 = *lin1_by_out[ins2.i_in];
+      auto h_w1 = Kokkos::create_mirror_view_and_copy(HostSpace(), ins1.weight);
+      auto h_w2 = Kokkos::create_mirror_view_and_copy(HostSpace(), ins2.weight);
+      const int mo = ins2.mul_out, mk = ins2.mul_in, mi = ins1.mul_in;
+      std::vector<double> wf(std::size_t(mo) * mi, 0.0);
+      for (int o = 0; o < mo; ++o) {
+        for (int i = 0; i < mi; ++i) {
+          double acc = 0.0;
+          for (int k = 0; k < mk; ++k) {
+            acc += static_cast<double>(h_w2(o, k)) * static_cast<double>(h_w1(k, i));
+          }
+          wf[std::size_t(o) * mi + i] = acc * inv_avg;
+        }
+      }
+      ins2.i_in = ins1.i_in;
+      ins2.mul_in = mi;
+      ins2.weight = upload_net2(lp + ".fskip_w", wf, mo, mi);
+    }
+    layer.skip_tp.in = layer.linear_1.in;
+    layer.fused_lin1_into_skip = true;
+  }
+}
+
 // Build exact 1D clamped cubic Hermite spline of R(r) = plain_tp_weights(radial_basis(x(r)))
 // (or tanh(density_fn(r)^2) when is_density_tanh_sq == true) on [0, r_max] for each symmetric (Zu, Zv) pair.
 RadialSpline build_pair_radial_spline_impl(const Model& m, const RadialMLP& mlp,
@@ -569,7 +699,7 @@ RadialSpline build_pair_radial_spline_impl(const Model& m, const RadialMLP& mlp,
 #if defined(MACE_POLAR_FP64)
   int K = 2048;
 #else
-  int K = use_sqrt_grid ? 512 : 256;
+  int K = 256;
 #endif
   if (const char* env_k = std::getenv("MACE_POLAR_SPLINE_K")) {
     const int kv = std::atoi(env_k);
@@ -837,7 +967,7 @@ RadialSpline build_pair_radial_spline_impl(const Model& m, const RadialMLP& mlp,
   sp.W = W;
   sp.r_max = r_max;
   sp.inv_h = use_sqrt_grid ? static_cast<double>(K) : (static_cast<double>(K) / r_max);
-  sp.coeff = upload_net2(label + ".spline", coeff_h, n_pairs * K * W, 4);
+  finalize_spline(sp, coeff_h, label);
   return sp;
 }
 
@@ -1291,6 +1421,7 @@ Model load_model(const std::string& json_path, const std::string& safetensors_pa
       layer.has_species_skip_tp = false;
       layer.skip_tp = parse_linear(ij.at("skip_tp"), st, lp + ".skip_tp");
     }
+    try_fuse_linear1_into_skip(layer, lp);
 
     if (layer.has_factored_edge_mlp) {
       layer.alpha = ij.at("alpha").get<double>();
@@ -1432,7 +1563,7 @@ RadialSpline build_factored_pair_radial_spline(const Model& m, const FactoredEdg
 #if defined(MACE_POLAR_FP64)
   int K = 2048;
 #else
-  int K = use_sqrt_grid ? 512 : 256;
+  int K = 256;
 #endif
   if (const char* env_k = std::getenv("MACE_POLAR_SPLINE_K")) {
     const int kv = std::atoi(env_k);
@@ -1723,7 +1854,7 @@ RadialSpline build_factored_pair_radial_spline(const Model& m, const FactoredEdg
   sp.W = W;
   sp.r_max = r_max;
   sp.inv_h = use_sqrt_grid ? static_cast<double>(K) : (static_cast<double>(K) / r_max);
-  sp.coeff = upload_net2(label + ".spline", coeff_h, n_pairs * K * W, 4);
+  finalize_spline(sp, coeff_h, label);
   return sp;
 }
 
