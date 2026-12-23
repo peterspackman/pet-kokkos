@@ -167,26 +167,53 @@ struct PmeGraph {
   std::unique_ptr<KokkosFFT::Plan<ExecSpace, D3, C3, 3>> fwd;
   std::unique_ptr<KokkosFFT::Plan<ExecSpace, C3, D3, 3>> bwd;
 
-  void init(int a0_in, int na_in, const std::array<double, 9>& cell,
-            const std::array<double, 9>& rcell_in, double vol_in, double kcut) {
-    active = true;
-    a0 = a0_in;
-    na = na_in;
-    vol = vol_in;
-    kcut2 = kcut * kcut;
-    rcell = rcell_in;
-    const double inv_2pi = 1.0 / (2.0 * kPi);
-    for (int i = 0; i < 9; ++i) cell_inv[i] = rcell[i] * inv_2pi;
+  static double target_grid_spacing(double kcut) {
+    return std::min(0.65, (2.0 * kPi * 0.19) / std::max(kcut, 0.5));
+  }
 
-    // Choose grid spacing h <= min(0.65 A, 2*pi*0.19 / k_cut) so m/K <= 0.19 -> ~1e-9 spline accuracy
-    const double h_target = std::min(0.65, (2.0 * kPi * 0.19) / std::max(kcut, 0.5));
+  static std::array<int, 3> choose_grid(const std::array<double, 9>& cell, double kcut) {
+    const double h_target = target_grid_spacing(kcut);
+    std::array<int, 3> out{0, 0, 0};
     for (int d = 0; d < 3; ++d) {
       const double ax = cell[3 * d + 0], ay = cell[3 * d + 1], az = cell[3 * d + 2];
       const double len = std::sqrt(ax * ax + ay * ay + az * az);
       int kd = std::max(kPmeOrder + 2, static_cast<int>(std::ceil(len / h_target)));
       while (!is_nice_fft_len(kd)) ++kd;
-      K[d] = kd;
+      out[d] = kd;
     }
+    return out;
+  }
+
+  bool grid_valid_for_cell(const std::array<double, 9>& cell, double kcut) const {
+    if (!active || !fwd || !bwd) return false;
+    const double h_target = target_grid_spacing(kcut);
+    for (int d = 0; d < 3; ++d) {
+      if (K[d] < kPmeOrder + 2) return false;
+      const double ax = cell[3 * d + 0], ay = cell[3 * d + 1], az = cell[3 * d + 2];
+      const double len = std::sqrt(ax * ax + ay * ay + az * az);
+      const double h = len / static_cast<double>(K[d]);
+      // 5% hysteresis prevents FFT plan thrashing when NPT oscillates across a grid threshold
+      if (h > h_target * 1.05) return false;
+      if (K[d] > kPmeOrder + 2 && h < h_target * 0.60) return false;
+    }
+    return true;
+  }
+
+  void update_cell(const std::array<double, 9>& rcell_in, double vol_in, double kcut) {
+    vol = vol_in;
+    kcut2 = kcut * kcut;
+    rcell = rcell_in;
+    const double inv_2pi = 1.0 / (2.0 * kPi);
+    for (int i = 0; i < 9; ++i) cell_inv[i] = rcell[i] * inv_2pi;
+  }
+
+  void init(int a0_in, int na_in, const std::array<double, 9>& cell,
+            const std::array<double, 9>& rcell_in, double vol_in, double kcut) {
+    active = true;
+    a0 = a0_in;
+    na = na_in;
+    update_cell(rcell_in, vol_in, kcut);
+    K = choose_grid(cell, kcut);
 
     const int K0 = K[0], K1 = K[1], K2 = K[2];
     const int H2 = K2 / 2 + 1;
@@ -942,6 +969,38 @@ void update_kspace_trig(KSpaceGeometry& kg, const BatchedGraph& g) {
           sin_kr(base + al) = Kokkos::sin(ph);
         });
       });
+}
+
+bool try_update_kspace_cell(KSpaceGeometry& kg, const BatchedGraph& g, const PolarParams& p) {
+#if defined(MACE_POLAR_HAVE_FFT)
+  if (!kg.use_pme || !kg.pme || kg.n_graphs != g.n_graphs) return false;
+  if (static_cast<int>(kg.pme->graphs.size()) != g.n_graphs) return false;
+  for (int b = 0; b < g.n_graphs; ++b) {
+    const bool p0 = g.pbcs[b][0] != 0, p1 = g.pbcs[b][1] != 0, p2 = g.pbcs[b][2] != 0;
+    const bool all_pbc = (p0 && p1 && p2);
+    if ((p0 || p1 || p2) && !all_pbc) return false;
+    auto& pg = kg.pme->graphs[b];
+    if (all_pbc != pg.active) return false;
+    if (!all_pbc) continue;
+    if (g.volumes[b] <= 1e-12) return false;
+    const int a0 = g.atom_offsets[b];
+    const int na = g.atom_offsets[b + 1] - a0;
+    if (pg.a0 != a0 || pg.na != na) return false;
+    if (!pg.grid_valid_for_cell(g.cells[b], p.kspace_cutoff)) return false;
+  }
+  for (int b = 0; b < g.n_graphs; ++b) {
+    auto& pg = kg.pme->graphs[b];
+    if (pg.active) pg.update_cell(g.rcells[b], g.volumes[b], p.kspace_cutoff);
+  }
+  upload_into_1d(kg.volumes, g.volumes);
+  update_kspace_trig(kg, g);
+  return true;
+#else
+  (void)kg;
+  (void)g;
+  (void)p;
+  return false;
+#endif
 }
 
 // -----------------------------------------------------------------------------

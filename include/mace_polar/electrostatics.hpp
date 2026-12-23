@@ -45,6 +45,10 @@ struct KSpaceGeometry {
 
 KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const PolarParams& p);
 void update_kspace_trig(KSpaceGeometry& kg, const BatchedGraph& g);
+// Fast NPT / cell-relaxation path: when smooth-PME is active and existing FFT grid dimensions
+// remain valid for the updated cells, refresh only the reciprocal metric + volumes + B-splines
+// without recreating cuFFT/hipFFT plans. Returns true if updated in place.
+bool try_update_kspace_cell(KSpaceGeometry& kg, const BatchedGraph& g, const PolarParams& p);
 
 // Forward GTO electrostatic features for a single spin channel.
 void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedGraph& g,

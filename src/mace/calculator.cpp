@@ -1316,9 +1316,15 @@ struct Calculator::Impl {
   KSpaceGeometry get_or_build_kspace(const BatchedGraph& g) const {
     if (kcache.valid && kcache.n_graphs == g.n_graphs &&
         kcache.n_atoms_per_graph == g.n_atoms_per_graph &&
-        kcache.pbcs == g.pbcs && kcache.cells == g.cells) {
-      update_kspace_trig(kcache.kg, g);
-      return kcache.kg;
+        kcache.pbcs == g.pbcs) {
+      if (kcache.cells == g.cells) {
+        update_kspace_trig(kcache.kg, g);
+        return kcache.kg;
+      }
+      if (try_update_kspace_cell(kcache.kg, g, model.polar)) {
+        kcache.cells = g.cells;
+        return kcache.kg;
+      }
     }
     kcache.kg = build_kspace_geometry(ws, g, model.polar);
     kcache.valid = true;
