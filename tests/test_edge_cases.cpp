@@ -236,9 +236,65 @@ int main(int argc, char** argv) {
       Kokkos::deep_copy(dg_pol.pos, hp);
     }
     check_dev_parity(calc_pol, "dev_pol step1(hit)", batch, dg_pol);
+
+    // 5. External EdgeListView injection parity (LAMMPS pair_style_kokkos integration API)
+    {
+      System mol;
+      mol.n_atoms = 3;
+      mol.atomic_numbers = {8, 1, 1};
+      mol.positions = {0.0, 0.0, 0.0, 0.96, 0.0, 0.0, -0.24, 0.93, 0.0};
+      mol.pbc = {false, false, false};
+
+      DeviceGeom dg = calc_off.stage({mol});
+      std::vector<int> esrc, edst, soff(4, 0);
+      std::vector<double> evec, edist;
+      const double rmax = calc_off.cutoff();
+      for (int i = 0; i < 3; ++i) {
+        soff[i] = static_cast<int>(esrc.size());
+        for (int j = 0; j < 3; ++j) {
+          if (i == j) continue;
+          const double dx = mol.positions[3 * j + 0] - mol.positions[3 * i + 0];
+          const double dy = mol.positions[3 * j + 1] - mol.positions[3 * i + 1];
+          const double dz = mol.positions[3 * j + 2] - mol.positions[3 * i + 2];
+          const double r = std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (r <= rmax) {
+            esrc.push_back(i);
+            edst.push_back(j);
+            evec.push_back(dx); evec.push_back(dy); evec.push_back(dz);
+            edist.push_back(r);
+          }
+        }
+      }
+      soff[3] = static_cast<int>(esrc.size());
+      const int E = soff[3];
+      dg.edges.provided = true;
+      dg.edges.n_edges = E;
+      dg.edges.edge_src = IView1D("t:esrc", E);
+      dg.edges.edge_dst = IView1D("t:edst", E);
+      dg.edges.edge_vec = RView2D("t:evec", E, 3);
+      dg.edges.edge_dist = RView1D("t:edist", E);
+      dg.edges.src_offsets = IView1D("t:soff", 4);
+      auto h_es = Kokkos::create_mirror_view(dg.edges.edge_src);
+      auto h_ed = Kokkos::create_mirror_view(dg.edges.edge_dst);
+      auto h_ev = Kokkos::create_mirror_view(dg.edges.edge_vec);
+      auto h_er = Kokkos::create_mirror_view(dg.edges.edge_dist);
+      auto h_so = Kokkos::create_mirror_view(dg.edges.src_offsets);
+      for (int e = 0; e < E; ++e) {
+        h_es(e) = esrc[e]; h_ed(e) = edst[e]; h_er(e) = edist[e];
+        for (int d = 0; d < 3; ++d) h_ev(e, d) = evec[3 * e + d];
+      }
+      for (int i = 0; i < 4; ++i) h_so(i) = soff[i];
+      Kokkos::deep_copy(dg.edges.edge_src, h_es);
+      Kokkos::deep_copy(dg.edges.edge_dst, h_ed);
+      Kokkos::deep_copy(dg.edges.edge_vec, h_ev);
+      Kokkos::deep_copy(dg.edges.edge_dist, h_er);
+      Kokkos::deep_copy(dg.edges.src_offsets, h_so);
+
+      check_dev_parity(calc_off, "EdgeListView injection", {mol}, dg);
+    }
   }
 
-  // 5. workspace_bytes() and release_workspace()
+  // 6. workspace_bytes() and release_workspace()
   {
     if (calc_off.workspace_bytes() == 0) {
       std::cerr << "[FAIL] workspace_bytes() expected > 0 after compute\n";
@@ -252,7 +308,7 @@ int main(int argc, char** argv) {
   }
 
   if (ok) {
-    std::cout << "[PASS] All Batch A edge-case & device-API tests passed!\n";
+    std::cout << "[PASS] All edge-case, device-API, & EdgeListView tests passed!\n";
     return 0;
   }
   return 1;

@@ -309,15 +309,18 @@ void filter_candidates_to_graph(Workspace& ws, BatchedGraph& g,
             evec(e, 2) = vz;
             edist(e) = Kokkos::sqrt(d2);
             ++e;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             Kokkos::atomic_add(&d_dst_counts(j), 1);
+#endif
           }
         }
       });
 
-  // Pass 3: receiver CSR
+  // Pass 3: receiver CSR (zero-atomic host sweep on CPU, atomic fill on GPU)
   auto dst_off = g.dst_offsets;
   auto dst_edges = g.dst_edges;
   IView1D d_cursor = ws.i1("ng:fcur", N);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
   Kokkos::parallel_scan(
       "mp::ng_fdscan", RangePolicy(0, N),
       KOKKOS_LAMBDA(const int i, int& update, const bool final_pass) {
@@ -339,6 +342,23 @@ void filter_candidates_to_graph(Workspace& ws, BatchedGraph& g,
         const int pos_idx = Kokkos::atomic_fetch_add(&d_cursor(j), 1);
         dst_edges(pos_idx) = e;
       });
+#else
+  Kokkos::fence();
+  int* __restrict__ cnt = d_dst_counts.data();
+  const int* __restrict__ ed = edst.data();
+  for (int e = 0; e < total_edges; ++e) ++cnt[ed[e]];
+  int* __restrict__ doff = dst_off.data();
+  int* __restrict__ cur = d_cursor.data();
+  int acc = 0;
+  for (int i = 0; i < N; ++i) {
+    doff[i] = acc;
+    cur[i] = acc;
+    acc += cnt[i];
+  }
+  doff[N] = acc;
+  int* __restrict__ de = dst_edges.data();
+  for (int e = 0; e < total_edges; ++e) de[cur[ed[e]]++] = e;
+#endif
 }
 
 struct DeviceVerletState {

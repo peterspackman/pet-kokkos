@@ -334,11 +334,7 @@ struct SymCoupledFwdFunctor {
   View2D g0, g1, g2, g3, o0, o1, o2, w;
   IView1D species;
 
-  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
-    const int n = idx / C;
-    const int c = idx % C;
-    const int off = (agnostic ? 0 : species(n)) * kP;
-
+  KOKKOS_INLINE_FUNCTION void eval(const int n, const int c, const int off) const {
     const Net x0 = g0(n, c);
     const Net x1[3] = {g1(n * 3 + 0, c), g1(n * 3 + 1, c), g1(n * 3 + 2, c)};
     const Net x2[5] = {g2(n * 5 + 0, c), g2(n * 5 + 1, c), g2(n * 5 + 2, c),
@@ -431,6 +427,22 @@ struct SymCoupledFwdFunctor {
       }
     }
   }
+
+  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    const int n = idx / C;
+    const int c = idx % C;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+    eval(n, c, off);
+#else
+    const int n = idx;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+    for (int c = 0; c < C; ++c) eval(n, c, off);
+#endif
+  }
 };
 
 template <int Lmax>
@@ -441,11 +453,7 @@ struct SymCoupledBwdFunctor {
   View2D g0, g1, g2, g3, dg0, dg1, dg2, dg3, do0, do1, do2, w;
   IView1D species;
 
-  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
-    const int n = idx / C;
-    const int c = idx % C;
-    const int off = (agnostic ? 0 : species(n)) * kP;
-
+  KOKKOS_INLINE_FUNCTION void eval(const int n, const int c, const int off) const {
     const Net x0 = g0(n, c);
     const Net x1[3] = {g1(n * 3 + 0, c), g1(n * 3 + 1, c), g1(n * 3 + 2, c)};
     const Net x2[5] = {g2(n * 5 + 0, c), g2(n * 5 + 1, c), g2(n * 5 + 2, c),
@@ -614,6 +622,22 @@ struct SymCoupledBwdFunctor {
     for (int m = 0; m < 3; ++m) dg1(n * 3 + m, c) = dx1[m];
     for (int m = 0; m < 5; ++m) dg2(n * 5 + m, c) = dx2[m];
     for (int m = 0; m < 7; ++m) dg3(n * 7 + m, c) = dx3[m];
+  }
+
+  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    const int n = idx / C;
+    const int c = idx % C;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+    eval(n, c, off);
+#else
+    const int n = idx;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+    for (int c = 0; c < C; ++c) eval(n, c, off);
+#endif
   }
 };
 
@@ -1167,14 +1191,19 @@ void sym_contraction_fwd(IrrepTensor& out, const IrrepTensor& msg, IView1D speci
     auto o0 = out.groups[0];
     auto o1 = (pb.coupled_lmax_out >= 1) ? out.groups[1] : o0;
     auto o2 = (pb.coupled_lmax_out >= 2) ? out.groups[2] : o0;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    const int work = N * C;
+#else
+    const int work = N;
+#endif
     if (pb.coupled_lmax_out == 0) {
-      Kokkos::parallel_for("mp::sym_cb_fwd0", RangePolicy(0, N * C),
+      Kokkos::parallel_for("mp::sym_cb_fwd0", RangePolicy(0, work),
                            SymCoupledFwdFunctor<0>{C, pb.coupled_agnostic, g0, g1, g2, g3, o0, o1, o2, pb.coupled_w, species});
     } else if (pb.coupled_lmax_out == 1) {
-      Kokkos::parallel_for("mp::sym_cb_fwd1", RangePolicy(0, N * C),
+      Kokkos::parallel_for("mp::sym_cb_fwd1", RangePolicy(0, work),
                            SymCoupledFwdFunctor<1>{C, pb.coupled_agnostic, g0, g1, g2, g3, o0, o1, o2, pb.coupled_w, species});
     } else {
-      Kokkos::parallel_for("mp::sym_cb_fwd2", RangePolicy(0, N * C),
+      Kokkos::parallel_for("mp::sym_cb_fwd2", RangePolicy(0, work),
                            SymCoupledFwdFunctor<2>{C, pb.coupled_agnostic, g0, g1, g2, g3, o0, o1, o2, pb.coupled_w, species});
     }
     return;
@@ -1273,14 +1302,19 @@ void sym_contraction_bwd(IrrepTensor& d_msg, const IrrepTensor& d_out, const Irr
     auto do0 = d_out.groups[0];
     auto do1 = (pb.coupled_lmax_out >= 1) ? d_out.groups[1] : do0;
     auto do2 = (pb.coupled_lmax_out >= 2) ? d_out.groups[2] : do0;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    const int work = N * C;
+#else
+    const int work = N;
+#endif
     if (pb.coupled_lmax_out == 0) {
-      Kokkos::parallel_for("mp::sym_cb_bwd0", RangePolicy(0, N * C),
+      Kokkos::parallel_for("mp::sym_cb_bwd0", RangePolicy(0, work),
                            SymCoupledBwdFunctor<0>{C, pb.coupled_agnostic, g0, g1, g2, g3, dg0, dg1, dg2, dg3, do0, do1, do2, pb.coupled_w, species});
     } else if (pb.coupled_lmax_out == 1) {
-      Kokkos::parallel_for("mp::sym_cb_bwd1", RangePolicy(0, N * C),
+      Kokkos::parallel_for("mp::sym_cb_bwd1", RangePolicy(0, work),
                            SymCoupledBwdFunctor<1>{C, pb.coupled_agnostic, g0, g1, g2, g3, dg0, dg1, dg2, dg3, do0, do1, do2, pb.coupled_w, species});
     } else {
-      Kokkos::parallel_for("mp::sym_cb_bwd2", RangePolicy(0, N * C),
+      Kokkos::parallel_for("mp::sym_cb_bwd2", RangePolicy(0, work),
                            SymCoupledBwdFunctor<2>{C, pb.coupled_agnostic, g0, g1, g2, g3, dg0, dg1, dg2, dg3, do0, do1, do2, pb.coupled_w, species});
     }
     return;
@@ -1419,11 +1453,7 @@ struct SymCoupledFwdFunctor {
   View2D g0, g1, g2, g3, o0, o1, o2, w;
   IView1D species;
 
-  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
-    const int n = idx / C;
-    const int c = idx % C;
-    const int off = (agnostic ? 0 : species(n)) * kP;
-
+  KOKKOS_INLINE_FUNCTION void eval(const int n, const int c, const int off) const {
     const Net x0 = g0(n, c);
     const Net x1[3] = {g1(n * 3 + 0, c), g1(n * 3 + 1, c), g1(n * 3 + 2, c)};
     const Net x2[5] = {g2(n * 5 + 0, c), g2(n * 5 + 1, c), g2(n * 5 + 2, c),
@@ -1516,6 +1546,22 @@ struct SymCoupledFwdFunctor {
       }
     }
   }
+
+  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    const int n = idx / C;
+    const int c = idx % C;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+    eval(n, c, off);
+#else
+    const int n = idx;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+    for (int c = 0; c < C; ++c) eval(n, c, off);
+#endif
+  }
 };
 
 template <int Lmax>
@@ -1526,11 +1572,7 @@ struct SymCoupledBwdFunctor {
   View2D g0, g1, g2, g3, dg0, dg1, dg2, dg3, do0, do1, do2, w;
   IView1D species;
 
-  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
-    const int n = idx / C;
-    const int c = idx % C;
-    const int off = (agnostic ? 0 : species(n)) * kP;
-
+  KOKKOS_INLINE_FUNCTION void eval(const int n, const int c, const int off) const {
     const Net x0 = g0(n, c);
     const Net x1[3] = {g1(n * 3 + 0, c), g1(n * 3 + 1, c), g1(n * 3 + 2, c)};
     const Net x2[5] = {g2(n * 5 + 0, c), g2(n * 5 + 1, c), g2(n * 5 + 2, c),
@@ -1699,6 +1741,22 @@ struct SymCoupledBwdFunctor {
     for (int m = 0; m < 3; ++m) dg1(n * 3 + m, c) = dx1[m];
     for (int m = 0; m < 5; ++m) dg2(n * 5 + m, c) = dx2[m];
     for (int m = 0; m < 7; ++m) dg3(n * 7 + m, c) = dx3[m];
+  }
+
+  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    const int n = idx / C;
+    const int c = idx % C;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+    eval(n, c, off);
+#else
+    const int n = idx;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+    for (int c = 0; c < C; ++c) eval(n, c, off);
+#endif
   }
 };
 

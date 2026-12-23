@@ -22,7 +22,22 @@ struct Options {
   double neighbor_skin = 0.5;
 };
 
-// Device-resident batched geometry for stepping loops (e.g. klasp::device_relax, MD).
+// External prebuilt neighbor list view on device (e.g. from LAMMPS pair_style_kokkos).
+// Edges must be sorted by sender (edge_src) with CSR offsets src_offsets [Ntot + 1].
+// If dst_offsets / dst_edges are empty, Calculator constructs the receiver CSR automatically.
+struct EdgeListView {
+  IView1D edge_src;     // [E] sender atom index in [0, Ntot)
+  IView1D edge_dst;     // [E] receiver atom index in [0, Ntot)
+  RView2D edge_vec;     // [E, 3] displacement r_dst - r_src (+ periodic shift), Angstrom
+  RView1D edge_dist;    // [E] edge length |edge_vec|, Angstrom
+  IView1D src_offsets;  // [Ntot + 1] sender CSR offsets
+  IView1D dst_offsets;  // [Ntot + 1] optional receiver CSR offsets
+  IView1D dst_edges;    // [E] optional receiver CSR edge indices
+  int n_edges = 0;
+  bool provided = false;
+};
+
+// Device-resident batched geometry for stepping loops (e.g. klasp::device_relax, MD, LAMMPS).
 // Update pos [Ntot, 3] and scell [B, 9] in place on device between compute_device() calls.
 // Views returned by stage() are standalone owned Kokkos views (do not alias Calculator::ws).
 struct DeviceGeom {
@@ -36,6 +51,7 @@ struct DeviceGeom {
   RView1D charge;     // [B] total charge
   RView1D spin;       // [B] spin multiplicity 2S + 1
   RView2D ext_field;  // [B, 3] external electric field, V/A
+  EdgeListView edges; // optional prebuilt neighbor list (when edges.provided == true)
   int Ntot = 0;
   int B = 0;
   bool staged = false;

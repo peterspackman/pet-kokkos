@@ -191,6 +191,9 @@ struct RadialSpline {
   double inv_h = 0.0;
   View2D coeff;     // [n_pairs * K * W, 4] (FP64 or float4 mode)
   View2D coeff_ym;  // [n_pairs * (K + 1) * W, 2] (compact float2 (y_k, m_k) mode)
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+  View2D coeff_cpu_soa;  // [(n_pairs * K) * 4, W] SoA layout for CPU AVX2/AVX-512 SIMD
+#endif
 };
 
 // Pre-contracted symmetric contraction (agnostic when num_elements == 1,

@@ -576,6 +576,25 @@ void finalize_spline(RadialSpline& sp, const std::vector<double>& coeff_h, const
   if (!use_ym) {
     sp.compact_ym = false;
     sp.coeff = upload_net2(label + ".spline", coeff_h, n_pairs * K * W, 4);
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+    if (W >= 16) {
+      View2D soa(Kokkos::view_alloc(Kokkos::WithoutInitializing, label + ".spline_soa"),
+                 std::size_t(n_pairs) * K * 4, W);
+#pragma omp parallel for schedule(static)
+      for (int pk = 0; pk < n_pairs * K; ++pk) {
+        const std::size_t src_base = std::size_t(pk) * W;
+        const int r0 = pk * 4;
+        for (int w = 0; w < W; ++w) {
+          const double* src = coeff_h.data() + (src_base + w) * 4;
+          soa(r0 + 0, w) = static_cast<Net>(src[0]);
+          soa(r0 + 1, w) = static_cast<Net>(src[1]);
+          soa(r0 + 2, w) = static_cast<Net>(src[2]);
+          soa(r0 + 3, w) = static_cast<Net>(src[3]);
+        }
+      }
+      sp.coeff_cpu_soa = soa;
+    }
+#endif
     return;
   }
 

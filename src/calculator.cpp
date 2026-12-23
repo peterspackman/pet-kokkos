@@ -153,6 +153,16 @@ struct Sum6D {
   }
 };
 
+// Team size for per-graph reductions: 256 on GPU, full CPU concurrency when B == 1 on CPU.
+inline int graph_team_size(int B) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+  (void)B;
+  return 256;
+#else
+  return (B == 1) ? std::max(1, ExecSpace().concurrency()) : 1;
+#endif
+}
+
 // Fukui charge & spin equilibration (forward, team-parallel over atoms in each graph):
 void fukui_equilibrate_fwd(Workspace& ws, const std::string& pfx,
                            RView2D q_a_out, RView2D q_b_out,
@@ -171,7 +181,7 @@ void fukui_equilibrate_fwd(Workspace& ws, const std::string& pfx,
   auto fs = cache.f_sum;
   auto dq = cache.delta_q;
 
-  const int tsz = (kWarpSize > 1) ? 256 : 1;
+  const int tsz = graph_team_size(B);
   Kokkos::parallel_for(
       "mp::fukui_fwd", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
         const int b = team.league_rank();
@@ -219,7 +229,7 @@ void fukui_equilibrate_bwd(RView2D d_qa_in, RView2D d_qb_in, View2D d_fukui_raw,
   auto fs = cache.f_sum;
   auto dq = cache.delta_q;
 
-  const int tsz = (kWarpSize > 1) ? 256 : 1;
+  const int tsz = graph_team_size(B);
   Kokkos::parallel_for(
       "mp::fukui_bwd", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
         const int b = team.league_rank();
@@ -1319,9 +1329,117 @@ DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_fo
   NeighborCache* ncache_ptr = impl_->opts.cache_neighbors ? &impl_->ncache : nullptr;
   const double skin = impl_->opts.cache_neighbors ? impl_->opts.neighbor_skin : 0.0;
 
-  const BatchedGraph g = build_batched_graph_device(
-      ws, B, N, geom.pos, geom.sid, geom.spec, geom.soff, geom.scnt, geom.sper, geom.scell,
-      m.r_max, ncache_ptr, skin, m.has_polar);
+  BatchedGraph g;
+  if (geom.edges.provided) {
+    g.n_graphs = B;
+    g.n_atoms = N;
+    g.n_edges = geom.edges.n_edges;
+    g.positions = geom.pos;
+    g.species = geom.spec;
+    g.batch = geom.sid;
+    g.edge_src = geom.edges.edge_src;
+    g.edge_dst = geom.edges.edge_dst;
+    g.edge_vec = geom.edges.edge_vec;
+    g.edge_dist = geom.edges.edge_dist;
+    g.src_offsets = geom.edges.src_offsets;
+    if (static_cast<int>(geom.edges.dst_offsets.extent(0)) >= N + 1 &&
+        static_cast<int>(geom.edges.dst_edges.extent(0)) >= g.n_edges) {
+      g.dst_offsets = geom.edges.dst_offsets;
+      g.dst_edges = geom.edges.dst_edges;
+    } else {
+      // Build receiver CSR from injected edge_dst
+      g.dst_offsets = ws.i1("ng:inj_doff", N + 1, true);
+      g.dst_edges = ws.i1("ng:inj_de", g.n_edges);
+      if (g.n_edges > 0) {
+        IView1D d_cnt = ws.i1("ng:inj_dcnt", N, true);
+        IView1D d_cur = ws.i1("ng:inj_dcur", N);
+        auto edst = g.edge_dst;
+        auto doff = g.dst_offsets;
+        auto de = g.dst_edges;
+        const int E = g.n_edges;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        Kokkos::parallel_for(
+            "mp::inj_dcnt", RangePolicy(0, E),
+            KOKKOS_LAMBDA(const int e) { Kokkos::atomic_add(&d_cnt(edst(e)), 1); });
+        Kokkos::parallel_scan(
+            "mp::inj_dscan", RangePolicy(0, N),
+            KOKKOS_LAMBDA(const int i, int& upd, const bool fin) {
+              const int c = d_cnt(i);
+              if (fin) doff(i) = upd;
+              upd += c;
+            });
+        Kokkos::parallel_for(
+            "mp::inj_dend", RangePolicy(0, 1), KOKKOS_LAMBDA(const int) { doff(N) = E; });
+        Kokkos::parallel_for(
+            "mp::inj_dcur", RangePolicy(0, N), KOKKOS_LAMBDA(const int i) { d_cur(i) = doff(i); });
+        Kokkos::parallel_for(
+            "mp::inj_dfill", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
+              const int idx = Kokkos::atomic_fetch_add(&d_cur(edst(e)), 1);
+              de(idx) = e;
+            });
+#else
+        Kokkos::fence();
+        int* __restrict__ cnt = d_cnt.data();
+        const int* __restrict__ ed = edst.data();
+        for (int e = 0; e < E; ++e) ++cnt[ed[e]];
+        int* __restrict__ po = doff.data();
+        int* __restrict__ cur = d_cur.data();
+        int acc = 0;
+        for (int i = 0; i < N; ++i) {
+          po[i] = acc;
+          cur[i] = acc;
+          acc += cnt[i];
+        }
+        po[N] = acc;
+        int* __restrict__ out_de = de.data();
+        for (int e = 0; e < E; ++e) out_de[cur[ed[e]]++] = e;
+#endif
+      }
+    }
+    if (m.has_polar) {
+      auto h_soff = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.soff);
+      auto h_scnt = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.scnt);
+      auto h_sper = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.sper);
+      auto h_scell = Kokkos::create_mirror_view_and_copy(HostSpace(), geom.scell);
+      g.atom_offsets.resize(B + 1, 0);
+      g.n_atoms_per_graph.resize(B, 0);
+      g.cells.resize(B);
+      g.rcells.resize(B);
+      g.volumes.resize(B, 0.0);
+      g.pbcs.resize(B);
+      for (int b = 0; b < B; ++b) {
+        g.atom_offsets[b] = h_soff(b);
+        g.n_atoms_per_graph[b] = h_scnt(b);
+        const int pm = h_sper(b);
+        g.pbcs[b] = {(pm & 1) ? 1 : 0, (pm & 2) ? 1 : 0, (pm & 4) ? 1 : 0};
+        for (int k = 0; k < 9; ++k) g.cells[b][k] = h_scell(b, k);
+        const auto& c = g.cells[b];
+        const double cx0 = c[4] * c[8] - c[5] * c[7];
+        const double cx1 = c[5] * c[6] - c[3] * c[8];
+        const double cx2 = c[3] * c[7] - c[4] * c[6];
+        const double det = c[0] * cx0 + c[1] * cx1 + c[2] * cx2;
+        g.volumes[b] = std::fabs(det);
+        g.rcells[b].fill(0.0);
+        if (g.volumes[b] > 1e-12) {
+          const double s = (2.0 * M_PI) / det;
+          g.rcells[b][0] = cx0 * s;
+          g.rcells[b][1] = cx1 * s;
+          g.rcells[b][2] = cx2 * s;
+          g.rcells[b][3] = (c[7] * c[2] - c[8] * c[1]) * s;
+          g.rcells[b][4] = (c[8] * c[0] - c[6] * c[2]) * s;
+          g.rcells[b][5] = (c[6] * c[1] - c[7] * c[0]) * s;
+          g.rcells[b][6] = (c[1] * c[5] - c[2] * c[4]) * s;
+          g.rcells[b][7] = (c[2] * c[3] - c[0] * c[5]) * s;
+          g.rcells[b][8] = (c[0] * c[4] - c[1] * c[3]) * s;
+        }
+      }
+      g.atom_offsets[B] = N;
+    }
+  } else {
+    g = build_batched_graph_device(
+        ws, B, N, geom.pos, geom.sid, geom.spec, geom.soff, geom.scnt, geom.sper, geom.scell,
+        m.r_max, ncache_ptr, skin, m.has_polar);
+  }
 
   KSpaceGeometry kg;
   RView1D d_ta, d_tb;
@@ -1627,7 +1745,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     auto ae = m.atomic_energies;
     auto spec = g.species;
     auto aoff = kg.atom_offsets;
-    const int tsz = (kWarpSize > 1) ? 256 : 1;
+    const int tsz = graph_team_size(B);
     Kokkos::parallel_for(
         "mp::e0_sum", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
           const int b = team.league_rank();
@@ -1996,7 +2114,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     auto shift_sp = m.shift_per_species;
     auto spec = g.species;
     auto aoff = kg.atom_offsets;
-    const int tsz = (kWarpSize > 1) ? 256 : 1;
+    const int tsz = graph_team_size(B);
     Kokkos::parallel_for(
         "mp::inter_e", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
           const int b = team.league_rank();
@@ -2059,7 +2177,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     {
       auto aoff = kg.atom_offsets;
       auto pos = g.positions;
-      const int tsz = (kWarpSize > 1) ? 256 : 1;
+      const int tsz = graph_team_size(B);
       Kokkos::parallel_for(
           "mp::bary", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
             const int b = team.league_rank();
@@ -2244,7 +2362,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       View2D le_node = radial_mlp_fwd(ws, "mp:le_mlp", le_cat, le.mlp,
                                       compute_forces ? &le_mlp_cache : nullptr);
       auto aoff = kg.atom_offsets;
-      const int tsz = (kWarpSize > 1) ? 256 : 1;
+      const int tsz = graph_team_size(B);
       Kokkos::parallel_for(
           "mp::le_sum", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
             const int b = team.league_rank();
@@ -2273,7 +2391,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     {
       auto pos = g.positions;
       auto aoff = kg.atom_offsets;
-      const int tsz = (kWarpSize > 1) ? 256 : 1;
+      const int tsz = graph_team_size(B);
       Kokkos::parallel_for(
           "mp::dipole", TeamPolicy(B * 3, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
             const int lr = team.league_rank();
@@ -2485,7 +2603,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
           auto aoff = kg.atom_offsets;
           auto pos = g.positions;
           auto is_pbc = kg.graph_is_pbc;
-          const int tsz = (kWarpSize > 1) ? 256 : 1;
+          const int tsz = graph_team_size(B);
           Kokkos::parallel_for(
               "mp::ext_bary_bwd", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
                 const int b = team.league_rank();
