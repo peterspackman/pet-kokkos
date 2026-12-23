@@ -41,7 +41,8 @@ set(MLIP_WITH_VESIN   "AUTO" CACHE STRING "Use vesin for PET host neighbour list
 set_property(CACHE MLIP_WITH_VESIN PROPERTY STRINGS AUTO ON OFF)
 set(MLIP_WITH_CUTLASS "AUTO" CACHE STRING "Fused PET GEMM kernels on CUTLASS (CUDA only): AUTO | ON | OFF")
 set_property(CACHE MLIP_WITH_CUTLASS PROPERTY STRINGS AUTO ON OFF)
-option(MLIP_WITH_FFT  "Enable KokkosFFT PME for MACE-POLAR reciprocal electrostatics" OFF)
+set(MLIP_WITH_FFT "AUTO" CACHE STRING "KokkosFFT smooth-PME for MACE-POLAR electrostatics: AUTO | ON | OFF")
+set_property(CACHE MLIP_WITH_FFT PROPERTY STRINGS AUTO ON OFF)
 
 option(MLIP_ARCH_NATIVE "Optimize for the building machine's CPU (-march=native)" ON)
 option(MLIP_USE_BLAS    "Host builds: route GEMMs through CBLAS when available"   ON)
@@ -190,16 +191,68 @@ if(MLIP_ENABLE_PET AND NOT MLIP_WITH_VESIN STREQUAL "OFF")
     endif()
 endif()
 
-# --- KokkosFFT (optional, MACE-POLAR) ----------------------------------------
+# --- KokkosFFT (optional, MACE-POLAR smooth-PME) -----------------------------
 
 set(MACE_POLAR_HAVE_FFT OFF)
-if(MLIP_ENABLE_MACE AND MLIP_WITH_FFT)
-    find_package(KokkosFFT QUIET)
-    if(KokkosFFT_FOUND)
+if(MLIP_ENABLE_MACE AND NOT MLIP_WITH_FFT STREQUAL "OFF")
+    if(TARGET KokkosFFT::fft)
         set(MACE_POLAR_HAVE_FFT ON)
-        message(STATUS "mlip-kokkos: KokkosFFT found for MACE-POLAR PME")
+        message(STATUS "mlip-kokkos: using consumer's KokkosFFT::fft for MACE-POLAR PME")
     else()
-        message(WARNING "mlip-kokkos: MLIP_WITH_FFT=ON but KokkosFFT not found; falling back to direct Ewald")
+        # KokkosFFT v2.0 requires Kokkos >= 5.0 and C++20 (e.g. skipped under LAMMPS's bundled Kokkos 4.6)
+        set(_mlip_fft_kokkos_ok ON)
+        if(CMAKE_CXX_STANDARD LESS 20)
+            set(_mlip_fft_kokkos_ok OFF)
+        elseif(DEFINED Kokkos_VERSION AND Kokkos_VERSION VERSION_LESS 5.0.0)
+            set(_mlip_fft_kokkos_ok OFF)
+        endif()
+
+        if(_mlip_fft_kokkos_ok)
+            set(_mlip_fft_can_fetch OFF)
+            if(MLIP_BACKEND STREQUAL "cuda")
+                set(KokkosFFT_ENABLE_CUFFT ON  CACHE BOOL "" FORCE)
+                set(KokkosFFT_ENABLE_FFTW  OFF CACHE BOOL "" FORCE)
+                set(_mlip_fft_can_fetch ON)
+            elseif(MLIP_BACKEND STREQUAL "hip")
+                set(KokkosFFT_ENABLE_HIPFFT ON  CACHE BOOL "" FORCE)
+                set(KokkosFFT_ENABLE_FFTW   OFF CACHE BOOL "" FORCE)
+                set(_mlip_fft_can_fetch ON)
+            else()
+                find_package(PkgConfig QUIET)
+                if(PkgConfig_FOUND)
+                    pkg_check_modules(FFTW3 QUIET fftw3 fftw3f)
+                endif()
+                if(FFTW3_FOUND)
+                    set(KokkosFFT_ENABLE_FFTW ON CACHE BOOL "" FORCE)
+                    set(_mlip_fft_can_fetch ON)
+                endif()
+            endif()
+
+            if(_mlip_fft_can_fetch)
+                CPMAddPackage(
+                    NAME KokkosFFT
+                    GITHUB_REPOSITORY kokkos/kokkos-fft
+                    GIT_TAG v2.0.0
+                    OPTIONS
+                        "KokkosFFT_ENABLE_INTERNAL_KOKKOS OFF"
+                        "KokkosFFT_ENABLE_EXAMPLES OFF"
+                        "KokkosFFT_ENABLE_TESTS OFF"
+                        "KokkosFFT_ENABLE_BENCHMARK OFF"
+                )
+                if(TARGET KokkosFFT::fft)
+                    set(MACE_POLAR_HAVE_FFT ON)
+                    message(STATUS "mlip-kokkos: KokkosFFT v2.0.0 enabled for MACE-POLAR smooth-PME (${MLIP_BACKEND})")
+                endif()
+            endif()
+        endif()
+
+        if(NOT MACE_POLAR_HAVE_FFT)
+            if(MLIP_WITH_FFT STREQUAL "ON")
+                message(FATAL_ERROR "mlip-kokkos: MLIP_WITH_FFT=ON but KokkosFFT could not be enabled (requires Kokkos >= 5, C++20, and cuFFT/hipFFT/FFTW3)")
+            else()
+                message(STATUS "mlip-kokkos: KokkosFFT not enabled; MACE-POLAR will use direct Ewald")
+            endif()
+        endif()
     endif()
 endif()
 

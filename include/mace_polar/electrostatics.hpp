@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <vector>
 
 #include "mace_polar/kokkos.hpp"
@@ -9,9 +10,11 @@
 
 namespace mace_polar {
 
-// Precomputed per-graph k-vector list + cached trig/Gaussian tables on device.
-// Reused across all recursion steps, both spin channels, energy, and backward
-// so cos(k.r), sin(k.r), and exp(-0.5*sig^2*k^2) are evaluated ONLY ONCE per eval!
+struct PmeState;
+
+// Precomputed per-graph k-vector list + cached trig/Gaussian tables on device
+// (or smooth-PME plans/splines when KokkosFFT PME is active).
+// Reused across all recursion steps, both spin channels, energy, and backward.
 struct KSpaceGeometry {
   int n_graphs = 0;
   int n_k = 0;
@@ -19,6 +22,8 @@ struct KSpaceGeometry {
   bool has_cached_trig = false;
   bool any_open = false;
   bool any_pbc = false;
+  bool use_pme = false;
+  std::shared_ptr<PmeState> pme;
 
   std::vector<int> k_offsets;  // [n_graphs + 1]
   RView2D k_vecs;              // [n_k, 3]

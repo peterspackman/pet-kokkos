@@ -1,8 +1,15 @@
 #include "mace_polar/electrostatics.hpp"
 #include "mace_polar/gemm.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+
+#if defined(MACE_POLAR_HAVE_FFT)
+#include <KokkosFFT.hpp>
+#endif
 
 namespace mace_polar {
 
@@ -78,7 +85,655 @@ struct Sum7 {
   KOKKOS_INLINE_FUNCTION void operator+=(const Sum7& o) { for (int i = 0; i < 7; ++i) v[i] += o.v[i]; }
 };
 
+int query_pme_env() {
+  const char* e = std::getenv("MLIP_PME");
+  if (!e || !e[0]) e = std::getenv("MACE_POLAR_PME");
+  if (!e || !e[0]) return -1;  // auto
+  if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0 || std::strcmp(e, "true") == 0) return 1;
+  if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0) return 0;
+  return -1;
+}
+
 }  // namespace
+
+#if defined(MACE_POLAR_HAVE_FFT)
+namespace pme_detail {
+
+constexpr int kPmeOrder = 6;
+constexpr int64_t kPmeAutoPairThreshold = 65536;
+
+using D1 = Kokkos::View<double*, LR, MemSpace>;
+using D2 = Kokkos::View<double**, LR, MemSpace>;
+using D3 = Kokkos::View<double***, LR, MemSpace>;
+using C3 = Kokkos::View<Kokkos::complex<double>***, LR, MemSpace>;
+
+inline bool is_nice_fft_len(int k) {
+  if (k <= 0) return false;
+  for (int f : {2, 3, 5}) {
+    while (k % f == 0) k /= f;
+  }
+  return k == 1;
+}
+
+inline std::vector<double> bspline_at_integers(int p) {
+  std::vector<double> m(p + 1, 0.0);
+  m[1] = 1.0;
+  for (int q = 3; q <= p; ++q) {
+    std::vector<double> n(p + 1, 0.0);
+    for (int x = 1; x < q; ++x) n[x] = (x * m[x] + (q - x) * m[x - 1]) / (q - 1);
+    m = std::move(n);
+  }
+  return m;
+}
+
+KOKKOS_INLINE_FUNCTION
+void eval_bspline_tables(double w, double T[kPmeOrder + 1][kPmeOrder]) {
+  for (int n = 0; n <= kPmeOrder; ++n)
+    for (int j = 0; j < kPmeOrder; ++j) T[n][j] = 0.0;
+  T[2][0] = w;
+  T[2][1] = 1.0 - w;
+  for (int n = 3; n <= kPmeOrder; ++n) {
+    for (int j = 0; j < n; ++j) {
+      const double x = w + j;
+      const double a = (j < n - 1) ? T[n - 1][j] : 0.0;
+      const double b = (j >= 1) ? T[n - 1][j - 1] : 0.0;
+      T[n][j] = (x * a + (n - x) * b) / (n - 1);
+    }
+  }
+}
+
+struct PmeGraph {
+  bool active = false;
+  int a0 = 0;
+  int na = 0;
+  std::array<int, 3> K{0, 0, 0};
+  double vol = 0.0;
+  double kcut2 = 0.0;
+  std::array<double, 9> rcell{};     // rows = 2*pi * cell^{-T}
+  std::array<double, 9> cell_inv{};  // rows = cell^{-T} = rcell / (2*pi)
+
+  D1 bmod[3];
+  IView2D base;   // [na, 3]
+  D2 theta;       // [na, 9 * kPmeOrder]
+
+  D3 grid;        // [K0, K1, K2]
+  C3 spec;        // [K0, K1, H2] scratch for c2r (may be clobbered by cuFFT/FFTW)
+  C3 spec_q;      // [K0, K1, H2] holds F[Q]
+  C3 spec_d;      // [K0, K1, H2] scratch for F[D_s]
+  C3 spec_d_sum;  // [K0, K1, H2] accumulates sum_s G_s * F[D_s]
+
+  std::unique_ptr<KokkosFFT::Plan<ExecSpace, D3, C3, 3>> fwd;
+  std::unique_ptr<KokkosFFT::Plan<ExecSpace, C3, D3, 3>> bwd;
+
+  void init(int a0_in, int na_in, const std::array<double, 9>& cell,
+            const std::array<double, 9>& rcell_in, double vol_in, double kcut) {
+    active = true;
+    a0 = a0_in;
+    na = na_in;
+    vol = vol_in;
+    kcut2 = kcut * kcut;
+    rcell = rcell_in;
+    const double inv_2pi = 1.0 / (2.0 * kPi);
+    for (int i = 0; i < 9; ++i) cell_inv[i] = rcell[i] * inv_2pi;
+
+    // Choose grid spacing h <= min(0.65 A, 2*pi*0.19 / k_cut) so m/K <= 0.19 -> ~1e-9 spline accuracy
+    const double h_target = std::min(0.65, (2.0 * kPi * 0.19) / std::max(kcut, 0.5));
+    for (int d = 0; d < 3; ++d) {
+      const double ax = cell[3 * d + 0], ay = cell[3 * d + 1], az = cell[3 * d + 2];
+      const double len = std::sqrt(ax * ax + ay * ay + az * az);
+      int kd = std::max(kPmeOrder + 2, static_cast<int>(std::ceil(len / h_target)));
+      while (!is_nice_fft_len(kd)) ++kd;
+      K[d] = kd;
+    }
+
+    const int K0 = K[0], K1 = K[1], K2 = K[2];
+    const int H2 = K2 / 2 + 1;
+    grid = D3(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:grid"), K0, K1, K2);
+    spec = C3(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:spec"), K0, K1, H2);
+    spec_q = C3(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:spec_q"), K0, K1, H2);
+    spec_d = C3(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:spec_d"), K0, K1, H2);
+    spec_d_sum = C3(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:spec_ds"), K0, K1, H2);
+
+    fwd = std::make_unique<KokkosFFT::Plan<ExecSpace, D3, C3, 3>>(
+        ExecSpace(), grid, spec_q, KokkosFFT::Direction::forward, KokkosFFT::axis_type<3>{0, 1, 2});
+    bwd = std::make_unique<KokkosFFT::Plan<ExecSpace, C3, D3, 3>>(
+        ExecSpace(), spec, grid, KokkosFFT::Direction::backward, KokkosFFT::axis_type<3>{0, 1, 2});
+
+    const std::vector<double> mi = bspline_at_integers(kPmeOrder);
+    for (int d = 0; d < 3; ++d) {
+      const int Kd = K[d];
+      bmod[d] = D1(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:bmod"), Kd);
+      auto h = Kokkos::create_mirror_view(bmod[d]);
+      for (int m = 0; m < Kd; ++m) {
+        double re = 0.0, im = 0.0;
+        for (int j = 0; j <= kPmeOrder - 2; ++j) {
+          const double ph = 2.0 * kPi * m * j / Kd;
+          re += mi[j + 1] * std::cos(ph);
+          im += mi[j + 1] * std::sin(ph);
+        }
+        const double den = re * re + im * im;
+        h(m) = (den > 1e-10) ? (1.0 / den) : 0.0;
+      }
+      Kokkos::deep_copy(bmod[d], h);
+    }
+
+    base = IView2D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:base"), na, 3);
+    theta = D2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:theta"), na, 9 * kPmeOrder);
+  }
+
+  void update_splines(RView2D pos) {
+    if (!active || na == 0) return;
+    const int a0_l = a0;
+    const int K0 = K[0], K1 = K[1], K2 = K[2];
+    const double ci0 = cell_inv[0], ci1 = cell_inv[1], ci2 = cell_inv[2];
+    const double ci3 = cell_inv[3], ci4 = cell_inv[4], ci5 = cell_inv[5];
+    const double ci6 = cell_inv[6], ci7 = cell_inv[7], ci8 = cell_inv[8];
+    auto b_v = base;
+    auto th_v = theta;
+
+    Kokkos::parallel_for(
+        "mp::pme_splines", RangePolicy(0, na), KOKKOS_LAMBDA(const int al) {
+          const int i = a0_l + al;
+          const double rx = static_cast<double>(pos(i, 0));
+          const double ry = static_cast<double>(pos(i, 1));
+          const double rz = static_cast<double>(pos(i, 2));
+          const double f[3] = {
+              ci0 * rx + ci1 * ry + ci2 * rz,
+              ci3 * rx + ci4 * ry + ci5 * rz,
+              ci6 * rx + ci7 * ry + ci8 * rz,
+          };
+          const int Kd[3] = {K0, K1, K2};
+          double T[kPmeOrder + 1][kPmeOrder];
+          for (int d = 0; d < 3; ++d) {
+            double u = Kd[d] * f[d];
+            u -= Kd[d] * Kokkos::floor(u / Kd[d]);
+            int bd = static_cast<int>(Kokkos::floor(u));
+            const double w = u - bd;
+            if (bd >= Kd[d]) bd -= Kd[d];
+            if (bd < 0) bd += Kd[d];
+            b_v(al, d) = bd;
+            eval_bspline_tables(w, T);
+            for (int j = 0; j < kPmeOrder; ++j) {
+              th_v(al, (d * 3 + 0) * kPmeOrder + j) = T[kPmeOrder][j];
+              th_v(al, (d * 3 + 1) * kPmeOrder + j) =
+                  T[kPmeOrder - 1][j] - (j >= 1 ? T[kPmeOrder - 1][j - 1] : 0.0);
+              th_v(al, (d * 3 + 2) * kPmeOrder + j) =
+                  T[kPmeOrder - 2][j] - 2.0 * (j >= 1 ? T[kPmeOrder - 2][j - 1] : 0.0) +
+                  (j >= 2 ? T[kPmeOrder - 2][j - 2] : 0.0);
+            }
+          }
+        });
+  }
+
+  void spread_and_rfft(RView2D src, int col_q0, int col_py, double sc0, double sc1, C3 out_spec) {
+    const int K0 = K[0], K1 = K[1], K2 = K[2];
+    const int a0_l = a0;
+    const double A00 = K0 * cell_inv[0], A01 = K0 * cell_inv[1], A02 = K0 * cell_inv[2];
+    const double A10 = K1 * cell_inv[3], A11 = K1 * cell_inv[4], A12 = K1 * cell_inv[5];
+    const double A20 = K2 * cell_inv[6], A21 = K2 * cell_inv[7], A22 = K2 * cell_inv[8];
+    auto g_v = grid;
+    auto b_v = base;
+    auto th_v = theta;
+
+    Kokkos::deep_copy(ExecSpace(), g_v, 0.0);
+    if (na > 0) {
+      constexpr int P = kPmeOrder;
+      constexpr int PP = P * P;
+      Kokkos::parallel_for(
+          "mp::pme_spread", RangePolicy(0, na * PP), KOKKOS_LAMBDA(const int idx) {
+            const int al = idx / PP;
+            const int rem = idx - al * PP;
+            const int j0 = rem / P;
+            const int j1 = rem - j0 * P;
+            const int i = a0_l + al;
+
+            const double q0 = sc0 * static_cast<double>(src(i, col_q0));
+            const double py = sc1 * static_cast<double>(src(i, col_py + 0));
+            const double pz = sc1 * static_cast<double>(src(i, col_py + 1));
+            const double px = sc1 * static_cast<double>(src(i, col_py + 2));
+            const double pu0 = px * A00 + py * A01 + pz * A02;
+            const double pu1 = px * A10 + py * A11 + pz * A12;
+            const double pu2 = px * A20 + py * A21 + pz * A22;
+
+            int g0 = b_v(al, 0) - j0; if (g0 < 0) g0 += K0;
+            int g1 = b_v(al, 1) - j1; if (g1 < 0) g1 += K1;
+            const int b2 = b_v(al, 2);
+
+            const double t0 = th_v(al, j0), d0 = th_v(al, P + j0);
+            const double t1 = th_v(al, 3 * P + j1), d1 = th_v(al, 4 * P + j1);
+            const double c_val = q0 * t0 * t1 + pu0 * d0 * t1 + pu1 * t0 * d1;
+            const double c_d2 = pu2 * t0 * t1;
+
+            for (int j2 = 0; j2 < P; ++j2) {
+              int g2 = b2 - j2; if (g2 < 0) g2 += K2;
+              const double v = c_val * th_v(al, 6 * P + j2) + c_d2 * th_v(al, 7 * P + j2);
+              Kokkos::atomic_add(&g_v(g0, g1, g2), v);
+            }
+          });
+    }
+    KokkosFFT::execute(*fwd, g_v, out_spec, KokkosFFT::Normalization::none);
+  }
+
+  void interp_features_fwd(RView2D out_feat, int n_sig, int s, double c1s) const {
+    if (na == 0) return;
+    const int K0 = K[0], K1 = K[1], K2 = K[2];
+    const int a0_l = a0;
+    const double A00 = K0 * cell_inv[0], A01 = K0 * cell_inv[1], A02 = K0 * cell_inv[2];
+    const double A10 = K1 * cell_inv[3], A11 = K1 * cell_inv[4], A12 = K1 * cell_inv[5];
+    const double A20 = K2 * cell_inv[6], A21 = K2 * cell_inv[7], A22 = K2 * cell_inv[8];
+    auto g_v = grid;
+    auto b_v = base;
+    auto th_v = theta;
+
+    constexpr int P = kPmeOrder;
+    Kokkos::parallel_for(
+        "mp::pme_interp_feat", RangePolicy(0, na), KOKKOS_LAMBDA(const int al) {
+          const int i = a0_l + al;
+          const int b0 = b_v(al, 0), b1 = b_v(al, 1), b2 = b_v(al, 2);
+          double p0 = 0.0, p1_0 = 0.0, p1_1 = 0.0, p1_2 = 0.0;
+          for (int j0 = 0; j0 < P; ++j0) {
+            int g0 = b0 - j0; if (g0 < 0) g0 += K0;
+            const double t0 = th_v(al, j0), d0 = th_v(al, P + j0);
+            double s0 = 0.0, s1_1 = 0.0, s1_2 = 0.0;
+            for (int j1 = 0; j1 < P; ++j1) {
+              int g1 = b1 - j1; if (g1 < 0) g1 += K1;
+              const double t1 = th_v(al, 3 * P + j1), d1 = th_v(al, 4 * P + j1);
+              double r0 = 0.0, r1 = 0.0;
+              for (int j2 = 0; j2 < P; ++j2) {
+                int g2 = b2 - j2; if (g2 < 0) g2 += K2;
+                const double gv = g_v(g0, g1, g2);
+                r0 += gv * th_v(al, 6 * P + j2);
+                r1 += gv * th_v(al, 7 * P + j2);
+              }
+              s0 += t1 * r0;
+              s1_1 += d1 * r0;
+              s1_2 += t1 * r1;
+            }
+            p0 += t0 * s0;
+            p1_0 += d0 * s0;
+            p1_1 += t0 * s1_1;
+            p1_2 += t0 * s1_2;
+          }
+          const double fx = A00 * p1_0 + A10 * p1_1 + A20 * p1_2;
+          const double fy = A01 * p1_0 + A11 * p1_1 + A21 * p1_2;
+          const double fz = A02 * p1_0 + A12 * p1_1 + A22 * p1_2;
+          out_feat(i, s) = static_cast<Real>(kTwoSqrtPi * p0);
+          out_feat(i, n_sig + s * 3 + 0) = static_cast<Real>(c1s * fy);
+          out_feat(i, n_sig + s * 3 + 1) = static_cast<Real>(c1s * fz);
+          out_feat(i, n_sig + s * 3 + 2) = static_cast<Real>(c1s * fx);
+        });
+  }
+
+  void interp_bwd(RView2D src, int col_q0, int col_py, double sc0, double sc1,
+                  RView2D d_q, bool write_dq, RView2D d_pos, RView2D d_strain, int b) const {
+    if (na == 0) return;
+    const int K0 = K[0], K1 = K[1], K2 = K[2];
+    const int a0_l = a0;
+    const int na_l = na;
+    const double A00 = K0 * cell_inv[0], A01 = K0 * cell_inv[1], A02 = K0 * cell_inv[2];
+    const double A10 = K1 * cell_inv[3], A11 = K1 * cell_inv[4], A12 = K1 * cell_inv[5];
+    const double A20 = K2 * cell_inv[6], A21 = K2 * cell_inv[7], A22 = K2 * cell_inv[8];
+    auto g_v = grid;
+    auto b_v = base;
+    auto th_v = theta;
+
+    constexpr int P = kPmeOrder;
+    const int tsz = (kWarpSize > 1) ? 128 : 1;
+    const int n_blks = (kWarpSize > 1)
+                           ? std::min(256, std::max(1, (na_l + tsz - 1) / tsz))
+                           : std::min(64, std::max(1, na_l));
+    Kokkos::parallel_for(
+        "mp::pme_interp_bwd", TeamPolicy(n_blks, tsz),
+        KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+          const int blk = team.league_rank();
+          const int chunk = (na_l + n_blks - 1) / n_blks;
+          const int lo = blk * chunk;
+          const int hi = (lo + chunk < na_l) ? (lo + chunk) : na_l;
+          Sum6 wd;
+          Kokkos::parallel_reduce(
+              Kokkos::TeamThreadRange(team, lo, hi),
+              [&](const int al, Sum6& acc) {
+                const int i = a0_l + al;
+                const int b0 = b_v(al, 0), b1 = b_v(al, 1), b2 = b_v(al, 2);
+                double p0 = 0.0, p1_0 = 0.0, p1_1 = 0.0, p1_2 = 0.0;
+                double p2_00 = 0.0, p2_11 = 0.0, p2_22 = 0.0;
+                double p2_01 = 0.0, p2_02 = 0.0, p2_12 = 0.0;
+                for (int j0 = 0; j0 < P; ++j0) {
+                  int g0 = b0 - j0; if (g0 < 0) g0 += K0;
+                  const double t0 = th_v(al, j0), d0 = th_v(al, P + j0), e0 = th_v(al, 2 * P + j0);
+                  double s0 = 0.0, s1_1 = 0.0, s1_2 = 0.0;
+                  double s2_11 = 0.0, s2_12 = 0.0, s2_22 = 0.0;
+                  for (int j1 = 0; j1 < P; ++j1) {
+                    int g1 = b1 - j1; if (g1 < 0) g1 += K1;
+                    const double t1 = th_v(al, 3 * P + j1), d1 = th_v(al, 4 * P + j1),
+                                 e1 = th_v(al, 5 * P + j1);
+                    double r0 = 0.0, r1 = 0.0, r2 = 0.0;
+                    for (int j2 = 0; j2 < P; ++j2) {
+                      int g2 = b2 - j2; if (g2 < 0) g2 += K2;
+                      const double gv = g_v(g0, g1, g2);
+                      r0 += gv * th_v(al, 6 * P + j2);
+                      r1 += gv * th_v(al, 7 * P + j2);
+                      r2 += gv * th_v(al, 8 * P + j2);
+                    }
+                    s0 += t1 * r0;
+                    s1_1 += d1 * r0;
+                    s1_2 += t1 * r1;
+                    s2_11 += e1 * r0;
+                    s2_12 += d1 * r1;
+                    s2_22 += t1 * r2;
+                  }
+                  p0 += t0 * s0;
+                  p1_0 += d0 * s0;
+                  p1_1 += t0 * s1_1;
+                  p1_2 += t0 * s1_2;
+                  p2_00 += e0 * s0;
+                  p2_01 += d0 * s1_1;
+                  p2_02 += d0 * s1_2;
+                  p2_11 += t0 * s2_11;
+                  p2_12 += t0 * s2_12;
+                  p2_22 += t0 * s2_22;
+                }
+
+                const double gx = A00 * p1_0 + A10 * p1_1 + A20 * p1_2;
+                const double gy = A01 * p1_0 + A11 * p1_1 + A21 * p1_2;
+                const double gz = A02 * p1_0 + A12 * p1_1 + A22 * p1_2;
+                if (write_dq) {
+                  d_q(i, 0) += static_cast<Real>(sc0 * p0);
+                  d_q(i, 1) += static_cast<Real>(sc1 * gy);
+                  d_q(i, 2) += static_cast<Real>(sc1 * gz);
+                  d_q(i, 3) += static_cast<Real>(sc1 * gx);
+                }
+
+                const double q0 = sc0 * static_cast<double>(src(i, col_q0));
+                const double py = sc1 * static_cast<double>(src(i, col_py + 0));
+                const double pz = sc1 * static_cast<double>(src(i, col_py + 1));
+                const double px = sc1 * static_cast<double>(src(i, col_py + 2));
+                const double pu0 = px * A00 + py * A01 + pz * A02;
+                const double pu1 = px * A10 + py * A11 + pz * A12;
+                const double pu2 = px * A20 + py * A21 + pz * A22;
+
+                const double gu0 = q0 * p1_0 + pu0 * p2_00 + pu1 * p2_01 + pu2 * p2_02;
+                const double gu1 = q0 * p1_1 + pu0 * p2_01 + pu1 * p2_11 + pu2 * p2_12;
+                const double gu2 = q0 * p1_2 + pu0 * p2_02 + pu1 * p2_12 + pu2 * p2_22;
+
+                d_pos(i, 0) += static_cast<Real>(A00 * gu0 + A10 * gu1 + A20 * gu2);
+                d_pos(i, 1) += static_cast<Real>(A01 * gu0 + A11 * gu1 + A21 * gu2);
+                d_pos(i, 2) += static_cast<Real>(A02 * gu0 + A12 * gu1 + A22 * gu2);
+
+                acc.v[0] -= gx * px;
+                acc.v[1] -= gy * py;
+                acc.v[2] -= gz * pz;
+                acc.v[3] -= 0.5 * (gx * py + gy * px);
+                acc.v[4] -= 0.5 * (gx * pz + gz * px);
+                acc.v[5] -= 0.5 * (gy * pz + gz * py);
+              },
+              wd);
+          Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            for (int k = 0; k < 6; ++k)
+              Kokkos::atomic_add(&d_strain(b, k), static_cast<Real>(wd.v[k]));
+          });
+        });
+  }
+
+  void convolve_and_irfft_feat(double half_sig2_sum) {
+    const int K0 = K[0], K1 = K[1], K2 = K[2];
+    const int H2 = K2 / 2 + 1;
+    const double pref = kFieldConst / vol;
+    const double kc2 = kcut2;
+    const double r0 = rcell[0], r1 = rcell[1], r2 = rcell[2];
+    const double r3 = rcell[3], r4 = rcell[4], r5 = rcell[5];
+    const double r6 = rcell[6], r7 = rcell[7], r8 = rcell[8];
+    auto bm0 = bmod[0], bm1 = bmod[1], bm2 = bmod[2];
+    auto sq = spec_q;
+    auto sp = spec;
+
+    Kokkos::parallel_for(
+        "mp::pme_conv_feat", RangePolicy(0, K0 * K1 * H2), KOKKOS_LAMBDA(const int idx) {
+          const int i0 = idx / (K1 * H2);
+          const int rem = idx - i0 * (K1 * H2);
+          const int i1 = rem / H2;
+          const int i2 = rem - i1 * H2;
+          const int m0 = (i0 <= K0 / 2) ? i0 : (i0 - K0);
+          const int m1 = (i1 <= K1 / 2) ? i1 : (i1 - K1);
+          const int m2 = i2;
+          if ((m0 == 0 && m1 == 0 && m2 == 0) ||
+              (2 * i0 == K0) || (2 * i1 == K1) || (2 * i2 == K2)) {
+            sp(i0, i1, i2) = Kokkos::complex<double>(0.0, 0.0);
+            return;
+          }
+          const double kx = m0 * r0 + m1 * r3 + m2 * r6;
+          const double ky = m0 * r1 + m1 * r4 + m2 * r7;
+          const double kz = m0 * r2 + m1 * r5 + m2 * r8;
+          const double k2 = kx * kx + ky * ky + kz * kz;
+          if (k2 > kc2) {
+            sp(i0, i1, i2) = Kokkos::complex<double>(0.0, 0.0);
+            return;
+          }
+          const double G = (pref / k2) * Kokkos::exp(-half_sig2_sum * k2) * bm0(i0) * bm1(i1) * bm2(i2);
+          sp(i0, i1, i2) = sq(i0, i1, i2) * G;
+        });
+    KokkosFFT::execute(*bwd, sp, grid, KokkosFFT::Normalization::none);
+  }
+
+  void convolve_feat_bwd_step(double sig2_sum, RView2D d_strain, int b, bool first_s) {
+    const int K0 = K[0], K1 = K[1], K2 = K[2];
+    const int H2 = K2 / 2 + 1;
+    const double pref = kFieldConst / vol;
+    const double half_sig2 = 0.5 * sig2_sum;
+    const double kc2 = kcut2;
+    const double r0 = rcell[0], r1 = rcell[1], r2 = rcell[2];
+    const double r3 = rcell[3], r4 = rcell[4], r5 = rcell[5];
+    const double r6 = rcell[6], r7 = rcell[7], r8 = rcell[8];
+    auto bm0 = bmod[0], bm1 = bmod[1], bm2 = bmod[2];
+    auto sq = spec_q;
+    auto sd = spec_d;
+    auto sds = spec_d_sum;
+    auto sp = spec;
+
+    const int total = K0 * K1 * H2;
+    const int tsz = (kWarpSize > 1) ? 256 : 1;
+    const int n_blks = (kWarpSize > 1)
+                           ? std::min(256, std::max(1, (total + tsz - 1) / tsz))
+                           : std::min(64, std::max(1, total));
+    Kokkos::parallel_for(
+        "mp::pme_conv_fbwd", TeamPolicy(n_blks, tsz),
+        KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+          const int blk = team.league_rank();
+          const int chunk = (total + n_blks - 1) / n_blks;
+          const int lo = blk * chunk;
+          const int hi = (lo + chunk < total) ? (lo + chunk) : total;
+          Sum6 wk;
+          Kokkos::parallel_reduce(
+              Kokkos::TeamThreadRange(team, lo, hi),
+              [&](const int idx, Sum6& acc) {
+                const int i0 = idx / (K1 * H2);
+                const int rem = idx - i0 * (K1 * H2);
+                const int i1 = rem / H2;
+                const int i2 = rem - i1 * H2;
+                const int m0 = (i0 <= K0 / 2) ? i0 : (i0 - K0);
+                const int m1 = (i1 <= K1 / 2) ? i1 : (i1 - K1);
+                const int m2 = i2;
+                if ((m0 == 0 && m1 == 0 && m2 == 0) ||
+                    (2 * i0 == K0) || (2 * i1 == K1) || (2 * i2 == K2)) {
+                  sp(i0, i1, i2) = Kokkos::complex<double>(0.0, 0.0);
+                  if (first_s) sds(i0, i1, i2) = Kokkos::complex<double>(0.0, 0.0);
+                  return;
+                }
+                const double kx = m0 * r0 + m1 * r3 + m2 * r6;
+                const double ky = m0 * r1 + m1 * r4 + m2 * r7;
+                const double kz = m0 * r2 + m1 * r5 + m2 * r8;
+                const double k2 = kx * kx + ky * ky + kz * kz;
+                if (k2 > kc2) {
+                  sp(i0, i1, i2) = Kokkos::complex<double>(0.0, 0.0);
+                  if (first_s) sds(i0, i1, i2) = Kokkos::complex<double>(0.0, 0.0);
+                  return;
+                }
+                const double G = (pref / k2) * Kokkos::exp(-half_sig2 * k2) * bm0(i0) * bm1(i1) * bm2(i2);
+                const auto Qm = sq(i0, i1, i2);
+                const auto Dm = sd(i0, i1, i2);
+                sp(i0, i1, i2) = Qm * G;
+                if (first_s) sds(i0, i1, i2) = Dm * G;
+                else sds(i0, i1, i2) += Dm * G;
+
+                const double wt = (i2 == 0 || (K2 % 2 == 0 && i2 == K2 / 2)) ? 1.0 : 2.0;
+                const double val = wt * G * (Dm.real() * Qm.real() + Dm.imag() * Qm.imag());
+                const double fac = (2.0 / k2 + sig2_sum) * val;
+                acc.v[0] += fac * kx * kx - val;
+                acc.v[1] += fac * ky * ky - val;
+                acc.v[2] += fac * kz * kz - val;
+                acc.v[3] += fac * kx * ky;
+                acc.v[4] += fac * kx * kz;
+                acc.v[5] += fac * ky * kz;
+              },
+              wk);
+          Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            for (int k = 0; k < 6; ++k)
+              Kokkos::atomic_add(&d_strain(b, k), static_cast<Real>(wk.v[k]));
+          });
+        });
+    KokkosFFT::execute(*bwd, sp, grid, KokkosFFT::Normalization::none);
+  }
+
+  void irfft_spec_d_sum() {
+    Kokkos::deep_copy(ExecSpace(), spec, spec_d_sum);
+    KokkosFFT::execute(*bwd, spec, grid, KokkosFFT::Normalization::none);
+  }
+
+  void energy_fwd_from_spec(double sig_d2, RView1D energy, int b) const {
+    const int K0 = K[0], K1 = K[1], K2 = K[2];
+    const int H2 = K2 / 2 + 1;
+    const double pref = 0.5 * kFieldConst / vol;
+    const double kc2 = kcut2;
+    const double r0 = rcell[0], r1 = rcell[1], r2 = rcell[2];
+    const double r3 = rcell[3], r4 = rcell[4], r5 = rcell[5];
+    const double r6 = rcell[6], r7 = rcell[7], r8 = rcell[8];
+    auto bm0 = bmod[0], bm1 = bmod[1], bm2 = bmod[2];
+    auto sq = spec_q;
+
+    const int total = K0 * K1 * H2;
+    const int tsz = (kWarpSize > 1) ? 256 : 1;
+    const int n_blks = (kWarpSize > 1)
+                           ? std::min(256, std::max(1, (total + tsz - 1) / tsz))
+                           : std::min(64, std::max(1, total));
+    Kokkos::parallel_for(
+        "mp::pme_efwd", TeamPolicy(n_blks, tsz),
+        KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+          const int blk = team.league_rank();
+          const int chunk = (total + n_blks - 1) / n_blks;
+          const int lo = blk * chunk;
+          const int hi = (lo + chunk < total) ? (lo + chunk) : total;
+          double esum = 0.0;
+          Kokkos::parallel_reduce(
+              Kokkos::TeamThreadRange(team, lo, hi),
+              [&](const int idx, double& acc) {
+                const int i0 = idx / (K1 * H2);
+                const int rem = idx - i0 * (K1 * H2);
+                const int i1 = rem / H2;
+                const int i2 = rem - i1 * H2;
+                const int m0 = (i0 <= K0 / 2) ? i0 : (i0 - K0);
+                const int m1 = (i1 <= K1 / 2) ? i1 : (i1 - K1);
+                const int m2 = i2;
+                if ((m0 == 0 && m1 == 0 && m2 == 0) ||
+                    (2 * i0 == K0) || (2 * i1 == K1) || (2 * i2 == K2)) {
+                  return;
+                }
+                const double kx = m0 * r0 + m1 * r3 + m2 * r6;
+                const double ky = m0 * r1 + m1 * r4 + m2 * r7;
+                const double kz = m0 * r2 + m1 * r5 + m2 * r8;
+                const double k2 = kx * kx + ky * ky + kz * kz;
+                if (k2 > kc2) return;
+                const double C = (pref / k2) * Kokkos::exp(-sig_d2 * k2) * bm0(i0) * bm1(i1) * bm2(i2);
+                const double wt = (i2 == 0 || (K2 % 2 == 0 && i2 == K2 / 2)) ? 1.0 : 2.0;
+                const auto Qm = sq(i0, i1, i2);
+                acc += wt * C * (Qm.real() * Qm.real() + Qm.imag() * Qm.imag());
+              },
+              esum);
+          Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            Kokkos::atomic_add(&energy(b), static_cast<Real>(esum));
+          });
+        });
+  }
+
+  void energy_bwd_convolve(double sig_d2, RView2D d_strain, int b) {
+    const int K0 = K[0], K1 = K[1], K2 = K[2];
+    const int H2 = K2 / 2 + 1;
+    const double pref = kFieldConst / vol;
+    const double kc2 = kcut2;
+    const double r0 = rcell[0], r1 = rcell[1], r2 = rcell[2];
+    const double r3 = rcell[3], r4 = rcell[4], r5 = rcell[5];
+    const double r6 = rcell[6], r7 = rcell[7], r8 = rcell[8];
+    auto bm0 = bmod[0], bm1 = bmod[1], bm2 = bmod[2];
+    auto sq = spec_q;
+    auto sp = spec;
+
+    const int total = K0 * K1 * H2;
+    const int tsz = (kWarpSize > 1) ? 256 : 1;
+    const int n_blks = (kWarpSize > 1)
+                           ? std::min(256, std::max(1, (total + tsz - 1) / tsz))
+                           : std::min(64, std::max(1, total));
+    Kokkos::parallel_for(
+        "mp::pme_ebwd", TeamPolicy(n_blks, tsz),
+        KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+          const int blk = team.league_rank();
+          const int chunk = (total + n_blks - 1) / n_blks;
+          const int lo = blk * chunk;
+          const int hi = (lo + chunk < total) ? (lo + chunk) : total;
+          Sum6 wk;
+          Kokkos::parallel_reduce(
+              Kokkos::TeamThreadRange(team, lo, hi),
+              [&](const int idx, Sum6& acc) {
+                const int i0 = idx / (K1 * H2);
+                const int rem = idx - i0 * (K1 * H2);
+                const int i1 = rem / H2;
+                const int i2 = rem - i1 * H2;
+                const int m0 = (i0 <= K0 / 2) ? i0 : (i0 - K0);
+                const int m1 = (i1 <= K1 / 2) ? i1 : (i1 - K1);
+                const int m2 = i2;
+                if ((m0 == 0 && m1 == 0 && m2 == 0) ||
+                    (2 * i0 == K0) || (2 * i1 == K1) || (2 * i2 == K2)) {
+                  sp(i0, i1, i2) = Kokkos::complex<double>(0.0, 0.0);
+                  return;
+                }
+                const double kx = m0 * r0 + m1 * r3 + m2 * r6;
+                const double ky = m0 * r1 + m1 * r4 + m2 * r7;
+                const double kz = m0 * r2 + m1 * r5 + m2 * r8;
+                const double k2 = kx * kx + ky * ky + kz * kz;
+                if (k2 > kc2) {
+                  sp(i0, i1, i2) = Kokkos::complex<double>(0.0, 0.0);
+                  return;
+                }
+                const double G = (pref / k2) * Kokkos::exp(-sig_d2 * k2) * bm0(i0) * bm1(i1) * bm2(i2);
+                const auto Qm = sq(i0, i1, i2);
+                sp(i0, i1, i2) = Qm * G;
+
+                const double wt = (i2 == 0 || (K2 % 2 == 0 && i2 == K2 / 2)) ? 1.0 : 2.0;
+                const double ek = 0.5 * wt * G * (Qm.real() * Qm.real() + Qm.imag() * Qm.imag());
+                const double fac = 2.0 * (1.0 / k2 + sig_d2) * ek;
+                acc.v[0] += fac * kx * kx - ek;
+                acc.v[1] += fac * ky * ky - ek;
+                acc.v[2] += fac * kz * kz - ek;
+                acc.v[3] += fac * kx * ky;
+                acc.v[4] += fac * kx * kz;
+                acc.v[5] += fac * ky * kz;
+              },
+              wk);
+          Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            for (int k = 0; k < 6; ++k)
+              Kokkos::atomic_add(&d_strain(b, k), static_cast<Real>(wk.v[k]));
+          });
+        });
+    KokkosFFT::execute(*bwd, sp, grid, KokkosFFT::Normalization::none);
+  }
+};
+
+}  // namespace pme_detail
+
+struct PmeState {
+  std::vector<pme_detail::PmeGraph> graphs;
+};
+#else
+struct PmeState {};
+#endif  // MACE_POLAR_HAVE_FFT
 
 KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const PolarParams& p) {
   KSpaceGeometry kg;
@@ -92,7 +747,6 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
   const double kcut2 = p.kspace_cutoff * p.kspace_cutoff;
 
   for (int b = 0; b < g.n_graphs; ++b) {
-    kg.k_offsets[b] = static_cast<int>(hk_graph.size());
     const bool p0 = g.pbcs[b][0] != 0, p1 = g.pbcs[b][1] != 0, p2 = g.pbcs[b][2] != 0;
     const bool all_pbc = (p0 && p1 && p2);
     const bool any_pbc_b = (p0 || p1 || p2);
@@ -100,13 +754,61 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
       throw std::invalid_argument("PolarMACE k-space electrostatics requires all-periodic or all-open PBC");
     if (all_pbc && g.volumes[b] <= 1e-12)
       throw std::invalid_argument("PolarMACE k-space electrostatics requires positive 3D cell volume");
-    const bool is_pbc = all_pbc;
-    h_is_pbc[b] = is_pbc ? 1 : 0;
-    if (is_pbc)
+    h_is_pbc[b] = all_pbc ? 1 : 0;
+    if (all_pbc)
       kg.any_pbc = true;
     else
       kg.any_open = true;
-    if (!is_pbc) continue;
+  }
+
+#if defined(MACE_POLAR_HAVE_FFT)
+  {
+    const int pme_env = query_pme_env();
+    bool want_pme = false;
+    if (kg.any_pbc && pme_env != 0) {
+      if (pme_env == 1) {
+        want_pme = true;
+      } else {
+        int64_t max_est_pairs = 0;
+        const double k3 = p.kspace_cutoff * p.kspace_cutoff * p.kspace_cutoff;
+        const double nk_per_vol = k3 / (12.0 * kPi * kPi);
+        for (int b = 0; b < g.n_graphs; ++b) {
+          if (!h_is_pbc[b]) continue;
+          const int64_t na = g.atom_offsets[b + 1] - g.atom_offsets[b];
+          const int64_t est_nk = std::max<int64_t>(1, static_cast<int64_t>(nk_per_vol * g.volumes[b]));
+          max_est_pairs = std::max(max_est_pairs, na * est_nk);
+        }
+        want_pme = (max_est_pairs > pme_detail::kPmeAutoPairThreshold);
+      }
+    }
+    if (want_pme) {
+      kg.use_pme = true;
+      kg.volumes = ws.r1("ks:vol", g.n_graphs);
+      kg.graph_is_pbc = ws.i1("ks:ispbc", g.n_graphs);
+      kg.atom_offsets = ws.i1("ks:aoff", g.n_graphs + 1);
+      kg.k_offsets_dev = ws.i1("ks:koff", g.n_graphs + 1);
+      upload_into_1d(kg.volumes, g.volumes);
+      upload_into_1d(kg.graph_is_pbc, h_is_pbc);
+      upload_into_1d(kg.atom_offsets, g.atom_offsets);
+      upload_into_1d(kg.k_offsets_dev, kg.k_offsets);
+
+      kg.pme = std::make_shared<PmeState>();
+      kg.pme->graphs.resize(static_cast<std::size_t>(g.n_graphs));
+      for (int b = 0; b < g.n_graphs; ++b) {
+        if (!h_is_pbc[b]) continue;
+        const int a0 = g.atom_offsets[b];
+        const int na = g.atom_offsets[b + 1] - a0;
+        kg.pme->graphs[b].init(a0, na, g.cells[b], g.rcells[b], g.volumes[b], p.kspace_cutoff);
+      }
+      update_kspace_trig(kg, g);
+      return kg;
+    }
+  }
+#endif
+
+  for (int b = 0; b < g.n_graphs; ++b) {
+    kg.k_offsets[b] = static_cast<int>(hk_graph.size());
+    if (!h_is_pbc[b]) continue;
 
     const auto& cell = g.cells[b];
     const auto& rcell = g.rcells[b];
@@ -203,6 +905,14 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
 }
 
 void update_kspace_trig(KSpaceGeometry& kg, const BatchedGraph& g) {
+#if defined(MACE_POLAR_HAVE_FFT)
+  if (kg.use_pme && kg.pme) {
+    for (auto& pg : kg.pme->graphs) {
+      if (pg.active) pg.update_splines(g.positions);
+    }
+    return;
+  }
+#endif
   if (!kg.has_cached_trig || kg.n_k <= 0) return;
   auto k_vecs = kg.k_vecs;
   auto k_graph = kg.k_graph;
@@ -326,6 +1036,35 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
   }
 
   if (kg.any_pbc) {
+#if defined(MACE_POLAR_HAVE_FFT)
+    if (kg.use_pme && kg.pme) {
+      for (int b = 0; b < g.n_graphs; ++b) {
+        auto& pg = kg.pme->graphs[b];
+        if (!pg.active || pg.na == 0) continue;
+        pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q);
+        for (int s = 0; s < n_sig; ++s) {
+          const double sr = p.field_feature_widths[s];
+          const double half_sig2 = 0.5 * (sig_d * sig_d + sr * sr);
+          pg.convolve_and_irfft_feat(half_sig2);
+          pg.interp_features_fwd(out_feat, n_sig, s, c1_arr[s]);
+        }
+        if (!field_si) {
+          const int a0_l = pg.a0;
+          Kokkos::parallel_for(
+              "mp::pme_feat_sub_si", RangePolicy(0, pg.na), KOKKOS_LAMBDA(const int al) {
+                const int i = a0_l + al;
+                for (int s = 0; s < n_sig; ++s) {
+                  out_feat(i, s) -= feat_si_c(s) * q(i, 0);
+                  out_feat(i, n_sig + s * 3 + 0) -= feat_si_c(n_sig + s * 3 + 0) * q(i, 1);
+                  out_feat(i, n_sig + s * 3 + 1) -= feat_si_c(n_sig + s * 3 + 1) * q(i, 2);
+                  out_feat(i, n_sig + s * 3 + 2) -= feat_si_c(n_sig + s * 3 + 2) * q(i, 3);
+                }
+              });
+        }
+      }
+      return;
+    }
+#endif
     const int n_k = kg.n_k;
     auto k_vecs = kg.k_vecs;
     auto k_norm2 = kg.k_norm2;
@@ -643,6 +1382,38 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
   }
 
   if (kg.any_pbc) {
+#if defined(MACE_POLAR_HAVE_FFT)
+    if (kg.use_pme && kg.pme) {
+      for (int b = 0; b < g.n_graphs; ++b) {
+        auto& pg = kg.pme->graphs[b];
+        if (!pg.active || pg.na == 0) continue;
+        pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q);
+        for (int s = 0; s < n_sig; ++s) {
+          const double sig2_sum = sig_d * sig_d + sig_r[s] * sig_r[s];
+          pg.spread_and_rfft(d_feat, s, n_sig + s * 3, kTwoSqrtPi, c1_arr[s], pg.spec_d);
+          pg.convolve_feat_bwd_step(sig2_sum, d_strain, b, s == 0);
+          pg.interp_bwd(d_feat, s, n_sig + s * 3, kTwoSqrtPi, c1_arr[s],
+                        d_q, /*write_dq=*/false, d_pos, d_strain, b);
+        }
+        pg.irfft_spec_d_sum();
+        pg.interp_bwd(q, 0, 1, 1.0, 1.0, d_q, /*write_dq=*/true, d_pos, d_strain, b);
+        if (!field_si) {
+          const int a0_l = pg.a0;
+          Kokkos::parallel_for(
+              "mp::pme_fbwd_sub_si", RangePolicy(0, pg.na), KOKKOS_LAMBDA(const int al) {
+                const int i = a0_l + al;
+                for (int s = 0; s < n_sig; ++s) {
+                  d_q(i, 0) -= d_feat(i, s) * feat_si_c(s);
+                  d_q(i, 1) -= d_feat(i, n_sig + s * 3 + 0) * feat_si_c(n_sig + s * 3 + 0);
+                  d_q(i, 2) -= d_feat(i, n_sig + s * 3 + 1) * feat_si_c(n_sig + s * 3 + 1);
+                  d_q(i, 3) -= d_feat(i, n_sig + s * 3 + 2) * feat_si_c(n_sig + s * 3 + 2);
+                }
+              });
+        }
+      }
+      return;
+    }
+#endif
     const int n_k = kg.n_k;
     auto k_vecs = kg.k_vecs;
     auto k_norm2 = kg.k_norm2;
@@ -1191,6 +1962,38 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
   }
 
   if (kg.any_pbc) {
+#if defined(MACE_POLAR_HAVE_FFT)
+    if (kg.use_pme && kg.pme) {
+      const double sd2 = sig_d * sig_d;
+      for (int b = 0; b < g.n_graphs; ++b) {
+        auto& pg = kg.pme->graphs[b];
+        if (!pg.active || pg.na == 0) continue;
+        pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q);
+        pg.energy_fwd_from_spec(sd2, energy, b);
+        if (!incl_si) {
+          const int a0_l = pg.a0;
+          const int na_l = pg.na;
+          const int tsz = (kWarpSize > 1) ? 256 : 1;
+          Kokkos::parallel_for(
+              "mp::pme_efwd_si", TeamPolicy(1, tsz),
+              KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                double sisum = 0.0;
+                Kokkos::parallel_reduce(
+                    Kokkos::TeamThreadRange(team, na_l),
+                    [&](const int al, double& acc) {
+                      const int i = a0_l + al;
+                      double si = 0.0;
+                      for (int m = 0; m < 4; ++m) si += coul_si(m) * q(i, m) * q(i, m);
+                      acc -= 0.5 * si;
+                    },
+                    sisum);
+                Kokkos::single(Kokkos::PerTeam(team), [&]() { energy(b) += static_cast<Real>(sisum); });
+              });
+        }
+      }
+      return;
+    }
+#endif
     const int n_k = kg.n_k;
     auto k_vecs = kg.k_vecs;
     auto k_norm2 = kg.k_norm2;
@@ -1413,6 +2216,27 @@ void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain,
   }
 
   if (kg.any_pbc) {
+#if defined(MACE_POLAR_HAVE_FFT)
+    if (kg.use_pme && kg.pme) {
+      const double sd2 = sig_d * sig_d;
+      for (int b = 0; b < g.n_graphs; ++b) {
+        auto& pg = kg.pme->graphs[b];
+        if (!pg.active || pg.na == 0) continue;
+        pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q);
+        pg.energy_bwd_convolve(sd2, d_strain, b);
+        pg.interp_bwd(q, 0, 1, 1.0, 1.0, d_q, /*write_dq=*/true, d_pos, d_strain, b);
+        if (!incl_si) {
+          const int a0_l = pg.a0;
+          Kokkos::parallel_for(
+              "mp::pme_ebwd_si", RangePolicy(0, pg.na), KOKKOS_LAMBDA(const int al) {
+                const int i = a0_l + al;
+                for (int m = 0; m < 4; ++m) d_q(i, m) -= coul_si(m) * q(i, m);
+              });
+        }
+      }
+      return;
+    }
+#endif
     const int n_k = kg.n_k;
     auto k_vecs = kg.k_vecs;
     auto k_norm2 = kg.k_norm2;

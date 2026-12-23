@@ -41,7 +41,7 @@ endif()
 
 if(MACE_POLAR_HAVE_FFT)
     target_compile_definitions(mace_polar PUBLIC MACE_POLAR_HAVE_FFT)
-    target_link_libraries(mace_polar PRIVATE KokkosFFT::common)
+    target_link_libraries(mace_polar PRIVATE KokkosFFT::fft)
 endif()
 
 if(MLIP_INSTALL)
