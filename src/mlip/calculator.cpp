@@ -150,6 +150,8 @@ struct MaceEdgeSession {
   int n_local = 0;
   int n_raw = 0;
   int periodic = 0;
+  PolarComm* polar_comm = nullptr;
+  Exchange* node_exchange = nullptr;
 
   IView1D z_to_spec;
   int z_to_spec_len = 0;
@@ -198,14 +200,12 @@ struct MaceEdgeSession {
   }
 
   void set_meta(int N, int nloc, int per, double q, double s, const std::array<double, 3>& ef,
-                bool has_polar) {
-    if (has_polar && nloc >= 0 && nloc < N) {
-      throw std::runtime_error(
-          "mlip: MACE-POLAR does not support domain-decomposed ghost mode; use mode images");
-    }
+                PolarComm* pcomm, Exchange* exch) {
     n_atoms = N;
     n_local = (nloc < 0) ? N : nloc;
     periodic = per;
+    polar_comm = pcomm;
+    node_exchange = exch;
     if (static_cast<int>(sid.extent(0)) < N) {
       sid = IView1D("mlip:ms_sid", N);
     }
@@ -231,13 +231,10 @@ struct MaceEdgeSession {
   }
 
   void set_host(const EngineEdgeListView& v, const mace_polar::Model& model) {
-    if (v.exchange != nullptr) {
-      throw std::runtime_error(
-          "mlip: MACE / MACE-POLAR does not support mode exchange; use mode ghosts (MACE) or images");
-    }
     const int N = v.n_atoms;
     const int per = (v.periodic >= 0) ? v.periodic : (v.shifts ? 7 : 0);
-    set_meta(N, v.n_local, per, v.total_charge, v.total_spin, v.external_field, model.has_polar);
+    set_meta(N, v.n_local, per, v.total_charge, v.total_spin, v.external_field, v.polar_comm,
+             v.exchange);
     shifted = (v.shifts != nullptr);
 
     // Map atomic numbers -> species on host
@@ -302,15 +299,12 @@ struct MaceEdgeSession {
   }
 
   void set_device(const DeviceEdgeListView& v, const mace_polar::Model& model) {
-    if (v.exchange != nullptr) {
-      throw std::runtime_error(
-          "mlip: MACE / MACE-POLAR does not support mode exchange; use mode ghosts (MACE) or images");
-    }
     const int N = v.n_atoms;
     const int NC = v.n_centres;
     const bool use_images = (v.image_of != nullptr);
     const int per = (v.periodic >= 0) ? v.periodic : (use_images ? 7 : 0);
-    set_meta(N, v.n_local, per, v.total_charge, v.total_spin, v.external_field, model.has_polar);
+    set_meta(N, v.n_local, per, v.total_charge, v.total_spin, v.external_field, v.polar_comm,
+             v.exchange);
     shifted = use_images;
 
     // 1) Map atomic_numbers -> species on device
@@ -560,6 +554,8 @@ struct MaceEdgeSession {
     mg.Ntot = N;
     mg.B = 1;
     mg.n_local = n_local;
+    mg.polar_comm = polar_comm;
+    mg.node_exchange = node_exchange;
     mg.compute_atom_virial = compute_atom_virial;
     mg.force_virial = !has_polar;
     mg.staged = true;
@@ -577,7 +573,9 @@ struct MaceEdgeSession {
     }
     const int N = n_atoms;
     const int nloc = n_local;
-    if (N == 0) return tot;
+    const bool dist_comm =
+        (polar_comm != nullptr && polar_comm->num_ranks() > 1) || (node_exchange != nullptr);
+    if (N == 0 && !dist_comm) return tot;
 
     const bool compute_forces = (arrays.forces != nullptr);
     const bool want_vatom = compute_forces && (arrays.per_atom_virial != nullptr);
@@ -585,18 +583,20 @@ struct MaceEdgeSession {
 
     // Wrap or convert device positions -> RView2D [N, 3]
     RView2D pos;
-    if constexpr (std::is_same_v<Real, double>) {
-      pos = RView2D(const_cast<double*>(arrays.positions), N, 3);
-    } else {
-      if (static_cast<int>(pos_buf.extent(0)) < N) {
-        pos_buf = RView2D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlip:ms_pos"), N, 3);
+    if (N > 0) {
+      if constexpr (std::is_same_v<Real, double>) {
+        pos = RView2D(const_cast<double*>(arrays.positions), N, 3);
+      } else {
+        if (static_cast<int>(pos_buf.extent(0)) < N) {
+          pos_buf = RView2D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlip:ms_pos"), N, 3);
+        }
+        pos = Kokkos::subview(pos_buf, std::make_pair(0, N), Kokkos::ALL);
+        const double* src_p = arrays.positions;
+        Kokkos::parallel_for(
+            "mlip:ms_pos_cast", RangePolicy(0, N * 3), KOKKOS_LAMBDA(int idx) {
+              pos(idx / 3, idx % 3) = static_cast<Real>(src_p[idx]);
+            });
       }
-      pos = Kokkos::subview(pos_buf, std::make_pair(0, N), Kokkos::ALL);
-      const double* src_p = arrays.positions;
-      Kokkos::parallel_for(
-          "mlip:ms_pos_cast", RangePolicy(0, N * 3), KOKKOS_LAMBDA(int idx) {
-            pos(idx / 3, idx % 3) = static_cast<Real>(src_p[idx]);
-          });
     }
 
     mace_polar::DeviceGeom mg =
@@ -607,7 +607,7 @@ struct MaceEdgeSession {
     bool have_d3 = false;
 #if defined(MLIP_HAVE_PET)
     pet::D3::Out d3o;
-    if (d3 != nullptr) {
+    if (d3 != nullptr && N > 0) {
       pet::D3::Atoms at;
       at.pos = pos;
       at.type = spec;
@@ -619,14 +619,14 @@ struct MaceEdgeSession {
       at.scell = scell;
       at.N = N;
       at.B = 1;
-      at.n_local = (periodic == 0 && nloc < N) ? nloc : -1;
+      at.n_local = (!shifted && nloc >= 0 && nloc < N) ? nloc : -1;
       d3o = d3->evaluate(at, compute_forces, false);
       have_d3 = true;
     }
 #endif
 
     // Accumulate forces (+=) into device array
-    if (compute_forces) {
+    if (compute_forces && N > 0) {
       double* f_out = arrays.forces;
       auto mf = mr.forces;
 #if defined(MLIP_HAVE_PET)
@@ -661,7 +661,7 @@ struct MaceEdgeSession {
     }
 
     // Accumulate per-atom virial (+= virial_scale * v_atom) on all N atoms (incl. ghosts)
-    if (want_vatom) {
+    if (want_vatom && N > 0) {
       double* va_out = arrays.per_atom_virial;
       const double vscale = arrays.virial_scale;
       auto mva = mr.atom_virial;
@@ -738,20 +738,25 @@ struct MaceEdgeSession {
       out.virial.assign(6, 0.0);
       if (want_atom_virial) out.atom_virial.assign(std::size_t(N) * 6, 0.0);
     }
-    if (N == 0) return out;
+    const bool dist_comm =
+        (polar_comm != nullptr && polar_comm->num_ranks() > 1) || (node_exchange != nullptr);
+    if (N == 0 && !dist_comm) return out;
 
     // Upload host positions -> device pos_buf
-    if (static_cast<int>(pos_buf.extent(0)) < N) {
-      pos_buf = RView2D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlip:ms_pos"), N, 3);
+    RView2D pos;
+    if (N > 0) {
+      if (static_cast<int>(pos_buf.extent(0)) < N) {
+        pos_buf = RView2D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlip:ms_pos"), N, 3);
+      }
+      pos = Kokkos::subview(pos_buf, std::make_pair(0, N), Kokkos::ALL);
+      auto h_pos = Kokkos::create_mirror_view(pos);
+      for (int i = 0; i < N; ++i) {
+        h_pos(i, 0) = static_cast<Real>(positions[3 * i + 0]);
+        h_pos(i, 1) = static_cast<Real>(positions[3 * i + 1]);
+        h_pos(i, 2) = static_cast<Real>(positions[3 * i + 2]);
+      }
+      Kokkos::deep_copy(pos, h_pos);
     }
-    auto pos = Kokkos::subview(pos_buf, std::make_pair(0, N), Kokkos::ALL);
-    auto h_pos = Kokkos::create_mirror_view(pos);
-    for (int i = 0; i < N; ++i) {
-      h_pos(i, 0) = static_cast<Real>(positions[3 * i + 0]);
-      h_pos(i, 1) = static_cast<Real>(positions[3 * i + 1]);
-      h_pos(i, 2) = static_cast<Real>(positions[3 * i + 2]);
-    }
-    Kokkos::deep_copy(pos, h_pos);
 
     const bool has_polar = calc.model().has_polar;
     mace_polar::DeviceGeom mg =
@@ -762,7 +767,7 @@ struct MaceEdgeSession {
     bool have_d3 = false;
 #if defined(MLIP_HAVE_PET)
     pet::D3::Out d3o;
-    if (d3 != nullptr) {
+    if (d3 != nullptr && N > 0) {
       pet::D3::Atoms at;
       at.pos = pos;
       at.type = spec;
@@ -774,7 +779,7 @@ struct MaceEdgeSession {
       at.scell = scell;
       at.N = N;
       at.B = 1;
-      at.n_local = (periodic == 0 && nloc < N) ? nloc : -1;
+      at.n_local = (!shifted && nloc >= 0 && nloc < N) ? nloc : -1;
       d3o = d3->evaluate(at, compute_forces, false);
       have_d3 = true;
     }
@@ -1483,10 +1488,14 @@ double Calculator::exchange_ghost_cutoff() const {
   return 0.0;
 }
 
-bool Calculator::supports_exchange() const { return impl_->arch == Architecture::PET; }
+bool Calculator::supports_exchange() const {
+  return impl_->arch == Architecture::PET || impl_->arch == Architecture::MACE ||
+         impl_->arch == Architecture::PolarMACE;
+}
 
 bool Calculator::supports_ghosts() const {
-  return impl_->arch == Architecture::PET || impl_->arch == Architecture::MACE;
+  return impl_->arch == Architecture::PET || impl_->arch == Architecture::MACE ||
+         impl_->arch == Architecture::PolarMACE;
 }
 
 bool Calculator::has_d3() const {

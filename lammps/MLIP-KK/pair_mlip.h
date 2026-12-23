@@ -41,7 +41,7 @@ namespace LAMMPS_NS {
 // Three domain-decomposition modes (see pair_mlip.cpp):
 //   images   : single-rank periodic images of owned atoms (PET, MACE, PolarMACE)
 //   exchange : multi-rank 1-cutoff ghosts + edge/atom MPI exchange (PET)
-//   ghosts   : multi-rank deep ghost shell, no edge exchange (PET, MACE)
+//   ghosts   : multi-rank deep ghost shell, no edge exchange (PET, MACE, PolarMACE)
 class PairMLIP : public Pair {
  public:
   PairMLIP(class LAMMPS *);
@@ -55,6 +55,8 @@ class PairMLIP : public Pair {
   // Mode exchange: mlip::Exchange's moves over LAMMPS's comm, and its hooks.
   virtual void atoms_forward(mlip::RView1D a);
   virtual void atoms_reverse(mlip::RView1D a);
+  virtual void nodes_forward(mlip::View2D f);
+  virtual void nodes_reverse(mlip::View2D f);
   void set_live(mlip::IView1D live);
   void edges(mlip::View2D out, mlip::View2D in);
   int pack_forward_comm(int, int *, double *, int, int *) override;
@@ -122,6 +124,8 @@ class PairMLIP : public Pair {
   Kokkos::View<char *, mlip::MemSpace> d_mpi_send, d_mpi_recv;
   Kokkos::View<int *, Kokkos::SharedHostPinnedSpace> h_counts, h_arrive;
   std::vector<double> atom_buf;
+  std::vector<double> node_buf;
+  int node_comm_width = 0;
   struct Link : mlip::Exchange {
     PairMLIP *p;
     explicit Link(PairMLIP *pair) : p(pair) {}
@@ -129,7 +133,30 @@ class PairMLIP : public Pair {
     void atoms_reverse(mlip::RView1D a) override { p->atoms_reverse(a); }
     void set_live(mlip::IView1D live) override { p->set_live(live); }
     void edges(mlip::View2D out, mlip::View2D in) override { p->edges(out, in); }
+    void nodes_forward(mlip::View2D f) override { p->nodes_forward(f); }
+    void nodes_reverse(mlip::View2D f) override { p->nodes_reverse(f); }
   } link{this};
+
+  // Mode ghosts collective bridge for distributed MACE-POLAR electrostatics / Fukui.
+  Kokkos::View<double *, Kokkos::SharedHostPinnedSpace> h_polar_buf;
+  void polar_allreduce_device(double *data, std::size_t count);
+  void polar_allreduce_host(double *data, std::size_t count);
+  int polar_num_ranks() const;
+  int polar_rank() const;
+  int polar_global_natoms() const;
+  struct PolarLink : mlip::PolarComm {
+    PairMLIP *p;
+    explicit PolarLink(PairMLIP *pair) : p(pair) {}
+    int num_ranks() const override { return p->polar_num_ranks(); }
+    int rank() const override { return p->polar_rank(); }
+    int global_n_atoms() const override { return p->polar_global_natoms(); }
+    void allreduce_sum_host(double *data, std::size_t count) override {
+      p->polar_allreduce_host(data, count);
+    }
+    void allreduce_sum_device(double *data, std::size_t count) override {
+      p->polar_allreduce_device(data, count);
+    }
+  } polar_link{this};
   std::vector<int> peers;
   void set_peers();
   void exchange_rows(const void *out, void *in, int width, const std::vector<int> &sc,

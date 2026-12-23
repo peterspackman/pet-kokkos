@@ -35,6 +35,7 @@ struct EngineEdgeListView {
   double total_spin = 1.0;
   std::array<double, 3> external_field{0.0, 0.0, 0.0};
   Exchange* exchange = nullptr;         // MPI 1-cutoff exchange hook (PET)
+  PolarComm* polar_comm = nullptr;      // MPI collective hook (distributed MACE-POLAR)
   int periodic = -1;                    // bitmask of periodic axes; -1 = infer from shifts
 };
 
@@ -62,6 +63,7 @@ struct DeviceEdgeListView {
   double total_spin = 1.0;
   std::array<double, 3> external_field{0.0, 0.0, 0.0};
   Exchange* exchange = nullptr;         // MPI 1-cutoff exchange hook (PET)
+  PolarComm* polar_comm = nullptr;      // MPI collective hook (distributed MACE-POLAR)
   int periodic = -1;                    // bitmask of periodic axes; -1 = infer from image_of
 };
 

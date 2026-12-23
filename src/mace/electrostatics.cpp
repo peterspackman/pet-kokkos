@@ -1,5 +1,6 @@
 #include "mace_polar/electrostatics.hpp"
 #include "mace_polar/gemm.hpp"
+#include "mlip/exchange.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -64,6 +65,29 @@ void upload_into_2d(V dst, const std::vector<T>& src, int R, int C) {
     for (int c = 0; c < C; ++c)
       h(r, c) = static_cast<typename V::non_const_value_type>(src[std::size_t(r) * C + c]);
   Kokkos::deep_copy(dst, h);
+}
+
+inline int polar_owned_count(const BatchedGraph& g, int b) {
+  const int a0 = g.atom_offsets[b], a1 = g.atom_offsets[b + 1];
+  if (g.n_graphs == 1 && g.n_local >= 0 && g.n_local < (a1 - a0)) return g.n_local;
+  return a1 - a0;
+}
+
+inline bool is_distributed(const BatchedGraph& g) {
+  return g.polar_comm != nullptr && g.polar_comm->num_ranks() > 1;
+}
+
+inline double kspace_rank_share(const BatchedGraph& g, int na_own) {
+  if (!is_distributed(g)) return 1.0;
+  const int ng = g.polar_comm->global_n_atoms();
+  return (ng > 0) ? (static_cast<double>(na_own) / static_cast<double>(ng)) : 0.0;
+}
+
+inline void allreduce_rview_sum(mlip::PolarComm* comm, RView2D v, int rows, int cols) {
+  if (!comm || comm->num_ranks() <= 1 || rows <= 0 || cols <= 0) return;
+  ExecSpace().fence();
+  static_assert(std::is_same_v<Real, double>, "PolarComm expects double Real");
+  comm->allreduce_sum_device(v.data(), static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
 }
 
 // Helper for team-parallel 8-double reduction
@@ -163,6 +187,18 @@ struct PmeGraph {
   C3 spec_q;      // [K0, K1, H2] holds F[Q]
   C3 spec_d;      // [K0, K1, H2] scratch for F[D_s]
   C3 spec_d_sum;  // [K0, K1, H2] accumulates sum_s G_s * F[D_s]
+  std::vector<C3> cached_spec_q;  // per-(step, spin) cached global F[Q] reused in backward!
+
+  C3 get_or_alloc_slot(int slot) {
+    if (static_cast<int>(cached_spec_q.size()) <= slot)
+      cached_spec_q.resize(static_cast<std::size_t>(slot + 1));
+    if (cached_spec_q[slot].extent(0) == 0) {
+      const int H2 = K[2] / 2 + 1;
+      cached_spec_q[slot] =
+          C3(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:spec_c"), K[0], K[1], H2);
+    }
+    return cached_spec_q[slot];
+  }
 
   std::unique_ptr<KokkosFFT::Plan<ExecSpace, D3, C3, 3>> fwd;
   std::unique_ptr<KokkosFFT::Plan<ExecSpace, C3, D3, 3>> bwd;
@@ -197,6 +233,15 @@ struct PmeGraph {
       if (K[d] > kPmeOrder + 2 && h < h_target * 0.60) return false;
     }
     return true;
+  }
+
+  void update_atoms(int a0_in, int na_in) {
+    a0 = a0_in;
+    na = na_in;
+    if (static_cast<int>(base.extent(0)) < na) {
+      base = IView2D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:base"), na, 3);
+      theta = D2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pme:theta"), na, 9 * kPmeOrder);
+    }
   }
 
   void update_cell(const std::array<double, 9>& rcell_in, double vol_in, double kcut) {
@@ -294,7 +339,8 @@ struct PmeGraph {
         });
   }
 
-  void spread_and_rfft(RView2D src, int col_q0, int col_py, double sc0, double sc1, C3 out_spec) {
+  void spread_and_rfft(RView2D src, int col_q0, int col_py, double sc0, double sc1, C3 out_spec,
+                       mlip::PolarComm* comm = nullptr, bool do_allreduce = false) {
     const int K0 = K[0], K1 = K[1], K2 = K[2];
     const int a0_l = a0;
     const double A00 = K0 * cell_inv[0], A01 = K0 * cell_inv[1], A02 = K0 * cell_inv[2];
@@ -339,6 +385,10 @@ struct PmeGraph {
               Kokkos::atomic_add(&g_v(g0, g1, g2), v);
             }
           });
+    }
+    if (do_allreduce && comm && comm->num_ranks() > 1) {
+      ExecSpace().fence();
+      comm->allreduce_sum_device(g_v.data(), static_cast<std::size_t>(K0) * K1 * K2);
     }
     KokkosFFT::execute(*fwd, g_v, out_spec, KokkosFFT::Normalization::none);
   }
@@ -544,7 +594,8 @@ struct PmeGraph {
     KokkosFFT::execute(*bwd, sp, grid, KokkosFFT::Normalization::none);
   }
 
-  void convolve_feat_bwd_step(double sig2_sum, RView2D d_strain, int b, bool first_s) {
+  void convolve_feat_bwd_step(double sig2_sum, RView2D d_strain, int b, bool first_s,
+                              C3 sq_override = C3()) {
     const int K0 = K[0], K1 = K[1], K2 = K[2];
     const int H2 = K2 / 2 + 1;
     const double pref = kFieldConst / vol;
@@ -554,7 +605,7 @@ struct PmeGraph {
     const double r3 = rcell[3], r4 = rcell[4], r5 = rcell[5];
     const double r6 = rcell[6], r7 = rcell[7], r8 = rcell[8];
     auto bm0 = bmod[0], bm1 = bmod[1], bm2 = bmod[2];
-    auto sq = spec_q;
+    auto sq = (sq_override.extent(0) > 0) ? sq_override : spec_q;
     auto sd = spec_d;
     auto sds = spec_d_sum;
     auto sp = spec;
@@ -628,7 +679,8 @@ struct PmeGraph {
     KokkosFFT::execute(*bwd, spec, grid, KokkosFFT::Normalization::none);
   }
 
-  void energy_fwd_from_spec(double sig_d2, RView1D energy, int b) const {
+  void energy_fwd_from_spec(double sig_d2, RView1D energy, int b, double share,
+                            RView1D per_atom_e) const {
     const int K0 = K[0], K1 = K[1], K2 = K[2];
     const int H2 = K2 / 2 + 1;
     const double pref = 0.5 * kFieldConst / vol;
@@ -678,12 +730,19 @@ struct PmeGraph {
               },
               esum);
           Kokkos::single(Kokkos::PerTeam(team), [&]() {
-            Kokkos::atomic_add(&energy(b), static_cast<Real>(esum));
+            Kokkos::atomic_add(&energy(b), static_cast<Real>(share * esum));
           });
         });
+    if (per_atom_e.extent(0) > 0 && na > 0) {
+      const int a0_l = a0, na_l = na;
+      Kokkos::parallel_for(
+          "mp::pme_efwd_pa", RangePolicy(0, na_l), KOKKOS_LAMBDA(const int al) {
+            per_atom_e(a0_l + al) += energy(b) / static_cast<Real>(na_l);
+          });
+    }
   }
 
-  void energy_bwd_convolve(double sig_d2, RView2D d_strain, int b) {
+  void energy_bwd_convolve(double sig_d2, RView2D d_strain, int b, double share) {
     const int K0 = K[0], K1 = K[1], K2 = K[2];
     const int H2 = K2 / 2 + 1;
     const double pref = kFieldConst / vol;
@@ -748,7 +807,7 @@ struct PmeGraph {
               wk);
           Kokkos::single(Kokkos::PerTeam(team), [&]() {
             for (int k = 0; k < 6; ++k)
-              Kokkos::atomic_add(&d_strain(b, k), static_cast<Real>(wk.v[k]));
+              Kokkos::atomic_add(&d_strain(b, k), static_cast<Real>(share * wk.v[k]));
           });
         });
     KokkosFFT::execute(*bwd, sp, grid, KokkosFFT::Normalization::none);
@@ -790,6 +849,21 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
       kg.any_open = true;
   }
 
+  if (is_distributed(g)) {
+    if (g.n_graphs != 1 || !kg.any_pbc || kg.any_open)
+      throw std::invalid_argument(
+          "PolarMACE distributed MPI electrostatics requires a single 3D-periodic simulation box");
+  }
+
+  // Owned atom offsets for polar block (in ghost mode B == 1: [0, n_local))
+  std::vector<int> h_own_aoff(g.n_graphs + 1, 0);
+  if (g.n_graphs == 1 && g.n_local >= 0 && g.n_local < g.n_atoms) {
+    h_own_aoff[0] = 0;
+    h_own_aoff[1] = g.n_local;
+  } else {
+    h_own_aoff = g.atom_offsets;
+  }
+
 #if defined(MACE_POLAR_HAVE_FFT)
   {
     const int pme_env = query_pme_env();
@@ -803,7 +877,8 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
         const double nk_per_vol = k3 / (12.0 * kPi * kPi);
         for (int b = 0; b < g.n_graphs; ++b) {
           if (!h_is_pbc[b]) continue;
-          const int64_t na = g.atom_offsets[b + 1] - g.atom_offsets[b];
+          const int64_t na = is_distributed(g) ? int64_t(g.polar_comm->global_n_atoms())
+                                               : int64_t(h_own_aoff[b + 1] - h_own_aoff[b]);
           const int64_t est_nk = std::max<int64_t>(1, static_cast<int64_t>(nk_per_vol * g.volumes[b]));
           max_est_pairs = std::max(max_est_pairs, na * est_nk);
         }
@@ -818,15 +893,15 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
       kg.k_offsets_dev = ws.i1("ks:koff", g.n_graphs + 1);
       upload_into_1d(kg.volumes, g.volumes);
       upload_into_1d(kg.graph_is_pbc, h_is_pbc);
-      upload_into_1d(kg.atom_offsets, g.atom_offsets);
+      upload_into_1d(kg.atom_offsets, h_own_aoff);
       upload_into_1d(kg.k_offsets_dev, kg.k_offsets);
 
       kg.pme = std::make_shared<PmeState>();
       kg.pme->graphs.resize(static_cast<std::size_t>(g.n_graphs));
       for (int b = 0; b < g.n_graphs; ++b) {
         if (!h_is_pbc[b]) continue;
-        const int a0 = g.atom_offsets[b];
-        const int na = g.atom_offsets[b + 1] - a0;
+        const int a0 = h_own_aoff[b];
+        const int na = h_own_aoff[b + 1] - a0;
         kg.pme->graphs[b].init(a0, na, g.cells[b], g.rcells[b], g.volumes[b], p.kspace_cutoff);
       }
       update_kspace_trig(kg, g);
@@ -887,7 +962,7 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
   upload_into_1d(kg.k_graph, hk_graph);
   upload_into_1d(kg.volumes, g.volumes);
   upload_into_1d(kg.graph_is_pbc, h_is_pbc);
-  upload_into_1d(kg.atom_offsets, g.atom_offsets);
+  upload_into_1d(kg.atom_offsets, h_own_aoff);
   upload_into_1d(kg.k_offsets_dev, kg.k_offsets);
 
   // Precompute per-k Gaussian factors and (k, atom) cos/sin table ONCE per eval!
@@ -915,18 +990,20 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
     for (int b = 0; b < g.n_graphs; ++b) {
       h_poff[b] = static_cast<int>(total_p);
       total_p += int64_t(kg.k_offsets[b + 1] - kg.k_offsets[b]) *
-                 int64_t(g.atom_offsets[b + 1] - g.atom_offsets[b]);
+                 int64_t(h_own_aoff[b + 1] - h_own_aoff[b]);
     }
     h_poff[g.n_graphs] = static_cast<int>(total_p);
 
-    if (total_p > 0 && total_p <= kMaxCachedTrigPairs) {
+    const bool dist = is_distributed(g);
+    const int64_t check_p = dist ? (int64_t(kg.n_k) * int64_t(g.polar_comm->global_n_atoms())) : total_p;
+    if ((dist && kg.n_k > 0) || (check_p > 0 && check_p <= kMaxCachedTrigPairs)) {
       kg.has_cached_trig = true;
       kg.total_pairs = static_cast<int>(total_p);
       kg.pair_offsets_host = h_poff;
       kg.pair_offsets = ws.i1("ks:poff", g.n_graphs + 1);
       upload_into_1d(kg.pair_offsets, h_poff);
-      kg.cos_kr = ws.r1("ks:cos", kg.total_pairs);
-      kg.sin_kr = ws.r1("ks:sin", kg.total_pairs);
+      kg.cos_kr = ws.r1("ks:cos", std::max(kg.total_pairs, 1));
+      kg.sin_kr = ws.r1("ks:sin", std::max(kg.total_pairs, 1));
       update_kspace_trig(kg, g);
     }
   }
@@ -983,15 +1060,21 @@ bool try_update_kspace_cell(KSpaceGeometry& kg, const BatchedGraph& g, const Pol
     if (all_pbc != pg.active) return false;
     if (!all_pbc) continue;
     if (g.volumes[b] <= 1e-12) return false;
-    const int a0 = g.atom_offsets[b];
-    const int na = g.atom_offsets[b + 1] - a0;
-    if (pg.a0 != a0 || pg.na != na) return false;
     if (!pg.grid_valid_for_cell(g.cells[b], p.kspace_cutoff)) return false;
   }
+  std::vector<int> h_own_aoff(g.n_graphs + 1, 0);
   for (int b = 0; b < g.n_graphs; ++b) {
+    const int a0 = g.atom_offsets[b];
+    const int na = polar_owned_count(g, b);
+    h_own_aoff[b] = a0;
+    h_own_aoff[b + 1] = a0 + na;
     auto& pg = kg.pme->graphs[b];
-    if (pg.active) pg.update_cell(g.rcells[b], g.volumes[b], p.kspace_cutoff);
+    if (pg.active) {
+      pg.update_atoms(a0, na);
+      pg.update_cell(g.rcells[b], g.volumes[b], p.kspace_cutoff);
+    }
   }
+  upload_into_1d(kg.atom_offsets, h_own_aoff);
   upload_into_1d(kg.volumes, g.volumes);
   update_kspace_trig(kg, g);
   return true;
@@ -1007,10 +1090,10 @@ bool try_update_kspace_cell(KSpaceGeometry& kg, const BatchedGraph& g, const Pol
 // GTO Electrostatic Features: Forward
 // -----------------------------------------------------------------------------
 void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedGraph& g,
-                      const KSpaceGeometry& kg, const PolarParams& p) {
-  Kokkos::deep_copy(ExecSpace(), out_feat, Real(0));
+                      const KSpaceGeometry& kg, const PolarParams& p, int cache_slot) {
+  if (out_feat.extent(0) > 0) Kokkos::deep_copy(ExecSpace(), out_feat, Real(0));
   const int N = g.n_atoms;
-  if (N == 0) return;
+  if (N == 0 && !is_distributed(g)) return;
 
   const int n_sig = static_cast<int>(p.field_feature_widths.size());
   if (n_sig > 8) throw std::runtime_error("gto_features_fwd supports up to 8 feature widths");
@@ -1101,8 +1184,12 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
     if (kg.use_pme && kg.pme) {
       for (int b = 0; b < g.n_graphs; ++b) {
         auto& pg = kg.pme->graphs[b];
-        if (!pg.active || pg.na == 0) continue;
-        pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q);
+        if (!pg.active || (pg.na == 0 && !is_distributed(g))) continue;
+        pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q, g.polar_comm, /*do_allreduce=*/true);
+        if (pg.na == 0) continue;
+        if (cache_slot >= 0) {
+          Kokkos::deep_copy(ExecSpace(), pg.get_or_alloc_slot(cache_slot), pg.spec_q);
+        }
         for (int s = 0; s < n_sig; ++s) {
           const double sr = p.field_feature_widths[s];
           const double half_sig2 = 0.5 * (sig_d * sig_d + sr * sr);
@@ -1154,25 +1241,39 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
 
       for (int b = 0; b < g.n_graphs; ++b) {
         if (!(g.pbcs[b][0] && g.pbcs[b][1] && g.pbcs[b][2])) continue;
-        const int a0 = g.atom_offsets[b], a1 = g.atom_offsets[b + 1];
-        const int na = a1 - a0;
+        const int a0 = g.atom_offsets[b];
+        const int na = polar_owned_count(g, b);
+        const int a1 = a0 + na;
         const int k0 = kg.k_offsets[b], k1 = kg.k_offsets[b + 1];
         const int nk = k1 - k0;
-        if (na == 0) continue;
+        if (na == 0 && !is_distributed(g)) continue;
 
         if (nk > 0) {
-          const int pb = kg.pair_offsets_host[b];
-          RView2D C_mat(cos_kr.data() + pb, nk, na);
-          RView2D S_mat(sin_kr.data() + pb, nk, na);
-          auto Q_sub = Kokkos::subview(q, Kokkos::make_pair(a0, a1), Kokkos::ALL);
           auto Qc_sub = Kokkos::subview(Qc, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Qs_sub = Kokkos::subview(Qs, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Ac_sub = Kokkos::subview(Ac, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto As_sub = Kokkos::subview(As, Kokkos::make_pair(0, nk), Kokkos::ALL);
-          auto out_sub = Kokkos::subview(out_feat, Kokkos::make_pair(a0, a1), Kokkos::ALL);
+          if (na > 0) {
+            const int pb = kg.pair_offsets_host[b];
+            RView2D C_mat(cos_kr.data() + pb, nk, na);
+            RView2D S_mat(sin_kr.data() + pb, nk, na);
+            auto Q_sub = Kokkos::subview(q, Kokkos::make_pair(a0, a1), Kokkos::ALL);
+            gemm_real(Qc_sub, C_mat, Q_sub, Real(1), Real(0), false, false);
+            gemm_real(Qs_sub, S_mat, Q_sub, Real(1), Real(0), false, false);
+          } else {
+            Kokkos::deep_copy(ExecSpace(), Qc_sub, Real(0));
+            Kokkos::deep_copy(ExecSpace(), Qs_sub, Real(0));
+          }
+          if (is_distributed(g)) {
+            allreduce_rview_sum(g.polar_comm, Qc, nk, 4);
+            allreduce_rview_sum(g.polar_comm, Qs, nk, 4);
+          }
+          if (na == 0) continue;
 
-          gemm_real(Qc_sub, C_mat, Q_sub, Real(1), Real(0), false, false);
-          gemm_real(Qs_sub, S_mat, Q_sub, Real(1), Real(0), false, false);
+          const int pb = kg.pair_offsets_host[b];
+          RView2D C_mat(cos_kr.data() + pb, nk, na);
+          RView2D S_mat(sin_kr.data() + pb, nk, na);
+          auto out_sub = Kokkos::subview(out_feat, Kokkos::make_pair(a0, a1), Kokkos::ALL);
 
           const double pref = 2.0 * kFieldConst / g.volumes[b];
           Kokkos::parallel_for(
@@ -1328,9 +1429,9 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
 // -----------------------------------------------------------------------------
 void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain, RView2D d_feat,
                       RView2D q, const BatchedGraph& g, const KSpaceGeometry& kg,
-                      const PolarParams& p) {
+                      const PolarParams& p, int cache_slot) {
   const int N = g.n_atoms;
-  if (N == 0) return;
+  if (N == 0 && !is_distributed(g)) return;
 
   const int n_sig = static_cast<int>(p.field_feature_widths.size());
   const double sig_d = p.atomic_multipoles_smearing_width;
@@ -1445,18 +1546,39 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
   if (kg.any_pbc) {
 #if defined(MACE_POLAR_HAVE_FFT)
     if (kg.use_pme && kg.pme) {
+      const bool dist = is_distributed(g);
       for (int b = 0; b < g.n_graphs; ++b) {
         auto& pg = kg.pme->graphs[b];
-        if (!pg.active || pg.na == 0) continue;
-        pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q);
-        for (int s = 0; s < n_sig; ++s) {
-          const double sig2_sum = sig_d * sig_d + sig_r[s] * sig_r[s];
-          pg.spread_and_rfft(d_feat, s, n_sig + s * 3, kTwoSqrtPi, c1_arr[s], pg.spec_d);
-          pg.convolve_feat_bwd_step(sig2_sum, d_strain, b, s == 0);
-          pg.interp_bwd(d_feat, s, n_sig + s * 3, kTwoSqrtPi, c1_arr[s],
-                        d_q, /*write_dq=*/false, d_pos, d_strain, b);
+        if (!pg.active || (pg.na == 0 && !dist)) continue;
+        const bool use_cached = (cache_slot >= 0 && cache_slot < static_cast<int>(pg.cached_spec_q.size()) &&
+                                 pg.cached_spec_q[cache_slot].extent(0) > 0);
+        if (!use_cached) {
+          if (cache_slot < 0) {
+            pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q, g.polar_comm, /*do_allreduce=*/true);
+          }
         }
-        pg.irfft_spec_d_sum();
+        if (pg.na > 0) {
+          auto sq_use = use_cached ? pg.cached_spec_q[cache_slot] : pg.spec_q;
+          for (int s = 0; s < n_sig; ++s) {
+            const double sig2_sum = sig_d * sig_d + sig_r[s] * sig_r[s];
+            // Local D_r(k) (no MPI per s!): Re(D_r * Q_global^*) sums across ranks to exact strain!
+            pg.spread_and_rfft(d_feat, s, n_sig + s * 3, kTwoSqrtPi, c1_arr[s], pg.spec_d,
+                               nullptr, /*do_allreduce=*/false);
+            pg.convolve_feat_bwd_step(sig2_sum, d_strain, b, s == 0, sq_use);
+            pg.interp_bwd(d_feat, s, n_sig + s * 3, kTwoSqrtPi, c1_arr[s],
+                          d_q, /*write_dq=*/false, d_pos, d_strain, b);
+          }
+          pg.irfft_spec_d_sum();
+        } else {
+          Kokkos::deep_copy(ExecSpace(), pg.grid, 0.0);
+        }
+        if (dist) {
+          ExecSpace().fence();
+          const std::size_t n_grid =
+              static_cast<std::size_t>(pg.K[0]) * pg.K[1] * pg.K[2];
+          g.polar_comm->allreduce_sum_device(pg.grid.data(), n_grid);
+        }
+        if (pg.na == 0) continue;
         pg.interp_bwd(q, 0, 1, 1.0, 1.0, d_q, /*write_dq=*/true, d_pos, d_strain, b);
         if (!field_si) {
           const int a0_l = pg.a0;
@@ -1495,7 +1617,7 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
       for (int b = 0; b < g.n_graphs; ++b) {
         if (g.pbcs[b][0] && g.pbcs[b][1] && g.pbcs[b][2]) {
           max_nk = std::max(max_nk, kg.k_offsets[b + 1] - kg.k_offsets[b]);
-          max_na = std::max(max_na, g.atom_offsets[b + 1] - g.atom_offsets[b]);
+          max_na = std::max(max_na, polar_owned_count(g, b));
         }
       }
       RView2D Qc = ws.r2("ks:bf_qc", std::max(max_nk, 1), 4);
@@ -1508,30 +1630,50 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
 
       for (int b = 0; b < g.n_graphs; ++b) {
         if (!(g.pbcs[b][0] && g.pbcs[b][1] && g.pbcs[b][2])) continue;
-        const int a0 = g.atom_offsets[b], a1 = g.atom_offsets[b + 1];
-        const int na = a1 - a0;
+        const int a0 = g.atom_offsets[b];
+        const int na = polar_owned_count(g, b);
+        const int a1 = a0 + na;
         const int k0 = kg.k_offsets[b], k1 = kg.k_offsets[b + 1];
         const int nk = k1 - k0;
-        if (na == 0) continue;
+        if (na == 0 && !is_distributed(g)) continue;
 
         if (nk > 0) {
-          const int pb = kg.pair_offsets_host[b];
-          RView2D C_mat(cos_kr.data() + pb, nk, na);
-          RView2D S_mat(sin_kr.data() + pb, nk, na);
-          auto Q_sub = Kokkos::subview(q, Kokkos::make_pair(a0, a1), Kokkos::ALL);
-          auto Df_sub = Kokkos::subview(d_feat, Kokkos::make_pair(a0, a1), Kokkos::ALL);
           auto Qc_sub = Kokkos::subview(Qc, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Qs_sub = Kokkos::subview(Qs, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Dc_sub = Kokkos::subview(Dc, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Ds_sub = Kokkos::subview(Ds, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Bc_sub = Kokkos::subview(Bc, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Bs_sub = Kokkos::subview(Bs, Kokkos::make_pair(0, nk), Kokkos::ALL);
-          auto G_sub = Kokkos::subview(G, Kokkos::make_pair(0, na), Kokkos::ALL);
 
-          gemm_real(Qc_sub, C_mat, Q_sub, Real(1), Real(0), false, false);
-          gemm_real(Qs_sub, S_mat, Q_sub, Real(1), Real(0), false, false);
-          gemm_real(Dc_sub, C_mat, Df_sub, Real(1), Real(0), false, false);
-          gemm_real(Ds_sub, S_mat, Df_sub, Real(1), Real(0), false, false);
+          if (na > 0) {
+            const int pb = kg.pair_offsets_host[b];
+            RView2D C_mat(cos_kr.data() + pb, nk, na);
+            RView2D S_mat(sin_kr.data() + pb, nk, na);
+            auto Q_sub = Kokkos::subview(q, Kokkos::make_pair(a0, a1), Kokkos::ALL);
+            auto Df_sub = Kokkos::subview(d_feat, Kokkos::make_pair(a0, a1), Kokkos::ALL);
+            gemm_real(Qc_sub, C_mat, Q_sub, Real(1), Real(0), false, false);
+            gemm_real(Qs_sub, S_mat, Q_sub, Real(1), Real(0), false, false);
+            gemm_real(Dc_sub, C_mat, Df_sub, Real(1), Real(0), false, false);
+            gemm_real(Ds_sub, S_mat, Df_sub, Real(1), Real(0), false, false);
+          } else {
+            Kokkos::deep_copy(ExecSpace(), Qc_sub, Real(0));
+            Kokkos::deep_copy(ExecSpace(), Qs_sub, Real(0));
+            Kokkos::deep_copy(ExecSpace(), Dc_sub, Real(0));
+            Kokkos::deep_copy(ExecSpace(), Ds_sub, Real(0));
+          }
+          if (is_distributed(g)) {
+            allreduce_rview_sum(g.polar_comm, Qc, nk, 4);
+            allreduce_rview_sum(g.polar_comm, Qs, nk, 4);
+            allreduce_rview_sum(g.polar_comm, Dc, nk, fdim);
+            allreduce_rview_sum(g.polar_comm, Ds, nk, fdim);
+          }
+          if (na == 0) continue;
+
+          const int pb = kg.pair_offsets_host[b];
+          RView2D C_mat(cos_kr.data() + pb, nk, na);
+          RView2D S_mat(sin_kr.data() + pb, nk, na);
+          auto G_sub = Kokkos::subview(G, Kokkos::make_pair(0, na), Kokkos::ALL);
+          const double share = kspace_rank_share(g, na);
 
           const double vol = g.volumes[b];
           const double pref = 2.0 * kFieldConst / vol;
@@ -1659,7 +1801,7 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
                     },
                     st);
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                  for (int k = 0; k < 6; ++k) d_strain(b, k) += st.v[k];
+                  for (int k = 0; k < 6; ++k) d_strain(b, k) += static_cast<Real>(share * st.v[k]);
                 });
               });
 
@@ -1954,11 +2096,11 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
 // GTO Electrostatic Coulomb Energy: Forward
 // -----------------------------------------------------------------------------
 void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph& g,
-                    const KSpaceGeometry& kg, const PolarParams& p) {
+                    const KSpaceGeometry& kg, const PolarParams& p, RView1D per_atom_e) {
   (void)ws;
   Kokkos::deep_copy(ExecSpace(), energy, Real(0));
   const int N = g.n_atoms;
-  if (N == 0) return;
+  if (N == 0 && !is_distributed(g)) return;
 
   const double sig_d = p.atomic_multipoles_smearing_width;
   const double off = p.realspace_energy_offset;
@@ -2018,6 +2160,7 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
             for (int m = 0; m < 4; ++m) si += coul_si(m) * q(j, m) * q(j, m);
             ej += 0.5 * si;
           }
+          if (per_atom_e.extent(0) > 0) per_atom_e(j) += static_cast<Real>(ej);
           Kokkos::atomic_add(&energy(b), ej);
         });
   }
@@ -2026,11 +2169,14 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
 #if defined(MACE_POLAR_HAVE_FFT)
     if (kg.use_pme && kg.pme) {
       const double sd2 = sig_d * sig_d;
+      const bool dist = is_distributed(g);
       for (int b = 0; b < g.n_graphs; ++b) {
         auto& pg = kg.pme->graphs[b];
-        if (!pg.active || pg.na == 0) continue;
-        pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q);
-        pg.energy_fwd_from_spec(sd2, energy, b);
+        if (!pg.active || (pg.na == 0 && !dist)) continue;
+        pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q, g.polar_comm, /*do_allreduce=*/true);
+        if (pg.na == 0) continue;
+        const double share = kspace_rank_share(g, pg.na);
+        pg.energy_fwd_from_spec(sd2, energy, b, share, per_atom_e);
         if (!incl_si) {
           const int a0_l = pg.a0;
           const int na_l = pg.na;
@@ -2045,7 +2191,9 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
                       const int i = a0_l + al;
                       double si = 0.0;
                       for (int m = 0; m < 4; ++m) si += coul_si(m) * q(i, m) * q(i, m);
-                      acc -= 0.5 * si;
+                      const double d_si = -0.5 * si;
+                      if (per_atom_e.extent(0) > 0) per_atom_e(i) += static_cast<Real>(d_si);
+                      acc += d_si;
                     },
                     sisum);
                 Kokkos::single(Kokkos::PerTeam(team), [&]() { energy(b) += static_cast<Real>(sisum); });
@@ -2078,23 +2226,35 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
 
       for (int b = 0; b < g.n_graphs; ++b) {
         if (!(g.pbcs[b][0] && g.pbcs[b][1] && g.pbcs[b][2])) continue;
-        const int a0 = g.atom_offsets[b], a1 = g.atom_offsets[b + 1];
-        const int na = a1 - a0;
+        const int a0 = g.atom_offsets[b];
+        const int na = polar_owned_count(g, b);
+        const int a1 = a0 + na;
         const int k0 = kg.k_offsets[b], k1 = kg.k_offsets[b + 1];
         const int nk = k1 - k0;
-        if (na == 0) continue;
+        if (na == 0 && !is_distributed(g)) continue;
 
         if (nk > 0) {
-          const int pb = kg.pair_offsets_host[b];
-          RView2D C_mat(cos_kr.data() + pb, nk, na);
-          RView2D S_mat(sin_kr.data() + pb, nk, na);
-          auto Q_sub = Kokkos::subview(q, Kokkos::make_pair(a0, a1), Kokkos::ALL);
           auto Qc_sub = Kokkos::subview(Qc, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Qs_sub = Kokkos::subview(Qs, Kokkos::make_pair(0, nk), Kokkos::ALL);
-          gemm_real(Qc_sub, C_mat, Q_sub, Real(1), Real(0), false, false);
-          gemm_real(Qs_sub, S_mat, Q_sub, Real(1), Real(0), false, false);
+          if (na > 0) {
+            const int pb = kg.pair_offsets_host[b];
+            RView2D C_mat(cos_kr.data() + pb, nk, na);
+            RView2D S_mat(sin_kr.data() + pb, nk, na);
+            auto Q_sub = Kokkos::subview(q, Kokkos::make_pair(a0, a1), Kokkos::ALL);
+            gemm_real(Qc_sub, C_mat, Q_sub, Real(1), Real(0), false, false);
+            gemm_real(Qs_sub, S_mat, Q_sub, Real(1), Real(0), false, false);
+          } else {
+            Kokkos::deep_copy(ExecSpace(), Qc_sub, Real(0));
+            Kokkos::deep_copy(ExecSpace(), Qs_sub, Real(0));
+          }
+          if (is_distributed(g)) {
+            allreduce_rview_sum(g.polar_comm, Qc, nk, 4);
+            allreduce_rview_sum(g.polar_comm, Qs, nk, 4);
+          }
+          if (na == 0) continue;
 
           const double inv_vol = kFieldConst / g.volumes[b];
+          const double share = kspace_rank_share(g, na);
           Kokkos::parallel_for(
               "mp::ks_efwd_sum", TeamPolicy(1, (kWarpSize > 1) ? 256 : 1),
               KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
@@ -2110,10 +2270,16 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
                       acc += inv_vol * (ed * ed / k_norm2(ki)) * (raw_r * raw_r + raw_i * raw_i);
                     },
                     esum);
-                Kokkos::single(Kokkos::PerTeam(team), [&]() { energy(b) += esum; });
+                Kokkos::single(Kokkos::PerTeam(team), [&]() { energy(b) += static_cast<Real>(share * esum); });
               });
+          if (per_atom_e.extent(0) > 0) {
+            Kokkos::parallel_for(
+                "mp::ks_efwd_pa", RangePolicy(0, na), KOKKOS_LAMBDA(const int al) {
+                  per_atom_e(a0 + al) += energy(b) / static_cast<Real>(na);
+                });
+          }
         }
-        if (!incl_si) {
+        if (!incl_si && na > 0) {
           Kokkos::parallel_for(
               "mp::ks_efwd_si", TeamPolicy(1, (kWarpSize > 1) ? 256 : 1),
               KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
@@ -2124,7 +2290,9 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
                       const int i = a0 + al;
                       double si = 0.0;
                       for (int m = 0; m < 4; ++m) si += coul_si(m) * q(i, m) * q(i, m);
-                      acc -= 0.5 * si;
+                      const double d_si = -0.5 * si;
+                      if (per_atom_e.extent(0) > 0) per_atom_e(i) += static_cast<Real>(d_si);
+                      acc += d_si;
                     },
                     sisum);
                 Kokkos::single(Kokkos::PerTeam(team), [&]() { energy(b) += sisum; });
@@ -2175,6 +2343,16 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
           });
         });
 
+    if (per_atom_e.extent(0) > 0 && N > 0) {
+      Kokkos::parallel_for(
+          "mp::ks_energy_pa", RangePolicy(0, N), KOKKOS_LAMBDA(const int i) {
+            const int b = batch(i);
+            if (!is_pbc(b)) return;
+            const int na_b = aoff(b + 1) - aoff(b);
+            if (na_b > 0) per_atom_e(i) += energy(b) / static_cast<Real>(na_b);
+          });
+    }
+
     if (!incl_si) {
       Kokkos::parallel_for(
           "mp::ks_energy_sub_si", RangePolicy(0, N), KOKKOS_LAMBDA(const int i) {
@@ -2182,7 +2360,9 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
             if (!is_pbc(b)) return;
             double si = 0.0;
             for (int m = 0; m < 4; ++m) si += coul_si(m) * q(i, m) * q(i, m);
-            Kokkos::atomic_add(&energy(b), -0.5 * si);
+            const double d_si = -0.5 * si;
+            if (per_atom_e.extent(0) > 0) per_atom_e(i) += static_cast<Real>(d_si);
+            Kokkos::atomic_add(&energy(b), d_si);
           });
     }
   }
@@ -2192,9 +2372,10 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
 // GTO Electrostatic Coulomb Energy: Exact Analytic Backward
 // -----------------------------------------------------------------------------
 void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain, RView2D q,
-                    const BatchedGraph& g, const KSpaceGeometry& kg, const PolarParams& p) {
+                    const BatchedGraph& g, const KSpaceGeometry& kg, const PolarParams& p,
+                    bool reuse_fwd_spec) {
   const int N = g.n_atoms;
-  if (N == 0) return;
+  if (N == 0 && !is_distributed(g)) return;
 
   const double sig_d = p.atomic_multipoles_smearing_width;
   const double off = p.realspace_energy_offset;
@@ -2280,11 +2461,16 @@ void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain,
 #if defined(MACE_POLAR_HAVE_FFT)
     if (kg.use_pme && kg.pme) {
       const double sd2 = sig_d * sig_d;
+      const bool dist = is_distributed(g);
       for (int b = 0; b < g.n_graphs; ++b) {
         auto& pg = kg.pme->graphs[b];
-        if (!pg.active || pg.na == 0) continue;
-        pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q);
-        pg.energy_bwd_convolve(sd2, d_strain, b);
+        if (!pg.active || (pg.na == 0 && !dist)) continue;
+        if (!reuse_fwd_spec) {
+          pg.spread_and_rfft(q, 0, 1, 1.0, 1.0, pg.spec_q, g.polar_comm, /*do_allreduce=*/true);
+        }
+        if (pg.na == 0) continue;
+        const double share = kspace_rank_share(g, pg.na);
+        pg.energy_bwd_convolve(sd2, d_strain, b, share);
         pg.interp_bwd(q, 0, 1, 1.0, 1.0, d_q, /*write_dq=*/true, d_pos, d_strain, b);
         if (!incl_si) {
           const int a0_l = pg.a0;
@@ -2316,7 +2502,7 @@ void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain,
       for (int b = 0; b < g.n_graphs; ++b) {
         if (g.pbcs[b][0] && g.pbcs[b][1] && g.pbcs[b][2]) {
           max_nk = std::max(max_nk, kg.k_offsets[b + 1] - kg.k_offsets[b]);
-          max_na = std::max(max_na, g.atom_offsets[b + 1] - g.atom_offsets[b]);
+          max_na = std::max(max_na, polar_owned_count(g, b));
         }
       }
       RView2D Qc = ws.r2("ks:be_qc", std::max(max_nk, 1), 4);
@@ -2327,25 +2513,41 @@ void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain,
 
       for (int b = 0; b < g.n_graphs; ++b) {
         if (!(g.pbcs[b][0] && g.pbcs[b][1] && g.pbcs[b][2])) continue;
-        const int a0 = g.atom_offsets[b], a1 = g.atom_offsets[b + 1];
-        const int na = a1 - a0;
+        const int a0 = g.atom_offsets[b];
+        const int na = polar_owned_count(g, b);
+        const int a1 = a0 + na;
         const int k0 = kg.k_offsets[b], k1 = kg.k_offsets[b + 1];
         const int nk = k1 - k0;
-        if (na == 0) continue;
+        if (na == 0 && !is_distributed(g)) continue;
 
         if (nk > 0) {
-          const int pb = kg.pair_offsets_host[b];
-          RView2D C_mat(cos_kr.data() + pb, nk, na);
-          RView2D S_mat(sin_kr.data() + pb, nk, na);
-          auto Q_sub = Kokkos::subview(q, Kokkos::make_pair(a0, a1), Kokkos::ALL);
           auto Qc_sub = Kokkos::subview(Qc, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Qs_sub = Kokkos::subview(Qs, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Bc_sub = Kokkos::subview(Bc, Kokkos::make_pair(0, nk), Kokkos::ALL);
           auto Bs_sub = Kokkos::subview(Bs, Kokkos::make_pair(0, nk), Kokkos::ALL);
-          auto G_sub = Kokkos::subview(G, Kokkos::make_pair(0, na), Kokkos::ALL);
 
-          gemm_real(Qc_sub, C_mat, Q_sub, Real(1), Real(0), false, false);
-          gemm_real(Qs_sub, S_mat, Q_sub, Real(1), Real(0), false, false);
+          if (na > 0) {
+            const int pb = kg.pair_offsets_host[b];
+            RView2D C_mat(cos_kr.data() + pb, nk, na);
+            RView2D S_mat(sin_kr.data() + pb, nk, na);
+            auto Q_sub = Kokkos::subview(q, Kokkos::make_pair(a0, a1), Kokkos::ALL);
+            gemm_real(Qc_sub, C_mat, Q_sub, Real(1), Real(0), false, false);
+            gemm_real(Qs_sub, S_mat, Q_sub, Real(1), Real(0), false, false);
+          } else {
+            Kokkos::deep_copy(ExecSpace(), Qc_sub, Real(0));
+            Kokkos::deep_copy(ExecSpace(), Qs_sub, Real(0));
+          }
+          if (is_distributed(g)) {
+            allreduce_rview_sum(g.polar_comm, Qc, nk, 4);
+            allreduce_rview_sum(g.polar_comm, Qs, nk, 4);
+          }
+          if (na == 0) continue;
+
+          const int pb = kg.pair_offsets_host[b];
+          RView2D C_mat(cos_kr.data() + pb, nk, na);
+          RView2D S_mat(sin_kr.data() + pb, nk, na);
+          auto G_sub = Kokkos::subview(G, Kokkos::make_pair(0, na), Kokkos::ALL);
+          const double share = kspace_rank_share(g, na);
 
           const double inv_vol = kFieldConst / g.volumes[b];
           Kokkos::parallel_for(
@@ -2397,7 +2599,7 @@ void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain,
                     },
                     st);
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                  for (int k = 0; k < 6; ++k) d_strain(b, k) += st.v[k];
+                  for (int k = 0; k < 6; ++k) d_strain(b, k) += static_cast<Real>(share * st.v[k]);
                 });
               });
 

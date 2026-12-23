@@ -51,20 +51,27 @@ void update_kspace_trig(KSpaceGeometry& kg, const BatchedGraph& g);
 bool try_update_kspace_cell(KSpaceGeometry& kg, const BatchedGraph& g, const PolarParams& p);
 
 // Forward GTO electrostatic features for a single spin channel.
+// When cache_slot >= 0 and smooth-PME is active, caches the global F[Q] spectrum for reuse in backward.
 void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedGraph& g,
-                      const KSpaceGeometry& kgeom, const PolarParams& p);
+                      const KSpaceGeometry& kgeom, const PolarParams& p, int cache_slot = -1);
 
 // Exact analytic VJP of gto_features_fwd.
+// When cache_slot >= 0 and smooth-PME is active, reuses the cached global F[Q] spectrum from forward.
 void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain, RView2D d_feat,
                       RView2D q, const BatchedGraph& g, const KSpaceGeometry& kgeom,
-                      const PolarParams& p);
+                      const PolarParams& p, int cache_slot = -1);
 
 // Forward GTO electrostatic Coulomb energy.
+// If per_atom_e is non-empty, accumulates per-owned-atom electrostatic energy share
+// (E_kspace / N_global - E_self_i) so sum_i per_atom_e(i) == energy(b) across ranks.
 void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph& g,
-                    const KSpaceGeometry& kgeom, const PolarParams& p);
+                    const KSpaceGeometry& kgeom, const PolarParams& p,
+                    RView1D per_atom_e = RView1D());
 
 // Exact analytic VJP of gto_energy_fwd.
+// When reuse_fwd_spec is true and smooth-PME is active, reuses pg.spec_q from gto_energy_fwd.
 void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain, RView2D q,
-                    const BatchedGraph& g, const KSpaceGeometry& kgeom, const PolarParams& p);
+                    const BatchedGraph& g, const KSpaceGeometry& kgeom, const PolarParams& p,
+                    bool reuse_fwd_spec = false);
 
 }  // namespace mace_polar

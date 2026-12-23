@@ -72,6 +72,8 @@ template <class DeviceType> class PairMLIPKokkos : public PairMLIP, public Kokko
   // (or direct P2P), never staging through host unnecessarily.
   void atoms_forward(mlip::RView1D a) override;
   void atoms_reverse(mlip::RView1D a) override;
+  void nodes_forward(mlip::View2D f) override;
+  void nodes_reverse(mlip::View2D f) override;
   int pack_forward_comm_kokkos(int, DAT::tdual_int_1d, CommBuf &, int, int *) override;
   void unpack_forward_comm_kokkos(int, int, CommBuf &) override;
   int pack_reverse_comm_kokkos(int, int, CommBuf &) override;
@@ -89,12 +91,14 @@ template <class DeviceType> class PairMLIPKokkos : public PairMLIP, public Kokko
 
  private:
   Kokkos::View<double *[3], Kokkos::LayoutRight, DeviceType> x_rows;
+  Kokkos::View<double *[6], Kokkos::LayoutRight, DeviceType> v_rows;
   Kokkos::View<int *, DeviceType> d_type_z, d_z, d_owned_by_tag, d_image_of;
   bool mpi_gpu_aware() const override;
   mlip::RView1D d_atom;
   bool p2p_atoms = false;
   mlip::IView1D d_gh_order, d_srv_idx, d_rev_off, d_rev_pos;
   mlip::RView1D d_val_out, d_val_in;
+  mlip::View2D d_node_out, d_node_in;
   std::vector<int> gh_sc, gh_sd, srv_sc, srv_sd;
   void lammps_forward(mlip::RView1D a);
 };

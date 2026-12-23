@@ -32,7 +32,7 @@
 //   exchange : multi-rank 1-cutoff ghosts + edge/atom MPI exchange (default on
 //              >1 ranks for PET).
 //   ghosts   : multi-rank deep ghost shell, no edge exchange (default on >1
-//              ranks for short-range MACE; also supported for PET).
+//              ranks for MACE and MACE-POLAR; also supported for PET).
 
 #include "pair_mlip.h"
 
@@ -287,6 +287,11 @@ void PairMLIP::set_exchange(const List &l)
   for (int ii = 0; ii < l.n; ++ii) {
     const int i = l.ilist[ii];
     for (int k = 0; k < l.numneigh[i]; ++k) nbr[off[i] + k] = l.neighbor(i, k);
+  }
+  // MACE / PolarMACE exchange node features (not edges), so skip edge-partner matching.
+  if (calc->architecture() != mlip::Architecture::PET) {
+    set(nall, false);
+    return;
   }
 
   atom_buf.assign(nall, comm->me);
@@ -567,38 +572,143 @@ void PairMLIP::atoms_reverse(mlip::RView1D a)
   Kokkos::deep_copy(a, h);
 }
 
+void PairMLIP::nodes_forward(mlip::View2D f)
+{
+  const int nall = atom->nlocal + atom->nghost;
+  const int D = static_cast<int>(f.extent(1));
+  if (D <= 0) return;
+  const auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), f);
+  node_buf.resize(std::size_t(nall) * D);
+  for (int i = 0; i < nall; ++i)
+    for (int d = 0; d < D; ++d) node_buf[std::size_t(i) * D + d] = static_cast<double>(h(i, d));
+  node_comm_width = D;
+  const ExecutionSpace space = execution_space;
+  execution_space = Host;
+  comm->forward_comm(this, D);
+  execution_space = space;
+  node_comm_width = 0;
+  for (int i = 0; i < nall; ++i)
+    for (int d = 0; d < D; ++d) h(i, d) = static_cast<mlip::Net>(node_buf[std::size_t(i) * D + d]);
+  Kokkos::deep_copy(f, h);
+}
+
+void PairMLIP::nodes_reverse(mlip::View2D f)
+{
+  const int nlocal = atom->nlocal, nall = nlocal + atom->nghost;
+  const int D = static_cast<int>(f.extent(1));
+  if (D <= 0) return;
+  const auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), f);
+  node_buf.resize(std::size_t(nall) * D);
+  for (int i = 0; i < nall; ++i)
+    for (int d = 0; d < D; ++d) node_buf[std::size_t(i) * D + d] = static_cast<double>(h(i, d));
+  node_comm_width = D;
+  const ExecutionSpace space = execution_space;
+  execution_space = Host;
+  comm->reverse_comm(this, D);
+  execution_space = space;
+  node_comm_width = 0;
+  for (int i = 0; i < nall; ++i)
+    for (int d = 0; d < D; ++d)
+      h(i, d) = (i < nlocal) ? static_cast<mlip::Net>(node_buf[std::size_t(i) * D + d]) : mlip::Net(0);
+  Kokkos::deep_copy(f, h);
+}
+
 int PairMLIP::pack_forward_comm(int n, int *list, double *buf, int, int *)
 {
+  if (node_comm_width > 0) {
+    const int W = node_comm_width;
+    for (int k = 0; k < n; ++k)
+      std::memcpy(&buf[std::size_t(k) * W], &node_buf[std::size_t(list[k]) * W], W * sizeof(double));
+    return n * W;
+  }
   for (int k = 0; k < n; ++k) buf[k] = atom_buf[list[k]];
   return n;
 }
 
 void PairMLIP::unpack_forward_comm(int n, int first, double *buf)
 {
+  if (node_comm_width > 0) {
+    const int W = node_comm_width;
+    for (int k = 0; k < n; ++k)
+      std::memcpy(&node_buf[std::size_t(first + k) * W], &buf[std::size_t(k) * W], W * sizeof(double));
+    return;
+  }
   for (int k = 0; k < n; ++k) atom_buf[first + k] = buf[k];
 }
 
 int PairMLIP::pack_reverse_comm(int n, int first, double *buf)
 {
+  if (node_comm_width > 0) {
+    const int W = node_comm_width;
+    for (int k = 0; k < n; ++k)
+      std::memcpy(&buf[std::size_t(k) * W], &node_buf[std::size_t(first + k) * W], W * sizeof(double));
+    return n * W;
+  }
   for (int k = 0; k < n; ++k) buf[k] = atom_buf[first + k];
   return n;
 }
 
 void PairMLIP::unpack_reverse_comm(int n, int *list, double *buf)
 {
+  if (node_comm_width > 0) {
+    const int W = node_comm_width;
+    for (int k = 0; k < n; ++k)
+      for (int d = 0; d < W; ++d)
+        node_buf[std::size_t(list[k]) * W + d] += buf[std::size_t(k) * W + d];
+    return;
+  }
   for (int k = 0; k < n; ++k) atom_buf[list[k]] += buf[k];
+}
+
+int PairMLIP::polar_num_ranks() const { return comm->nprocs; }
+int PairMLIP::polar_rank() const { return comm->me; }
+int PairMLIP::polar_global_natoms() const { return static_cast<int>(atom->natoms); }
+
+void PairMLIP::polar_allreduce_host(double *data, std::size_t count)
+{
+  if (count == 0 || comm->nprocs <= 1) return;
+  MPI_Allreduce(MPI_IN_PLACE, data, static_cast<int>(count), MPI_DOUBLE, MPI_SUM, world);
+}
+
+void PairMLIP::polar_allreduce_device(double *data, std::size_t count)
+{
+  if (count == 0 || comm->nprocs <= 1) return;
+  if constexpr (std::is_same_v<mlip::MemSpace, Kokkos::HostSpace>) {
+    MPI_Allreduce(MPI_IN_PLACE, data, static_cast<int>(count), MPI_DOUBLE, MPI_SUM, world);
+    return;
+  }
+  if (gpu_aware) {
+    MPI_Allreduce(MPI_IN_PLACE, data, static_cast<int>(count), MPI_DOUBLE, MPI_SUM, world);
+    return;
+  }
+  if (h_polar_buf.extent(0) < count)
+    h_polar_buf =
+        Kokkos::View<double *, Kokkos::SharedHostPinnedSpace>("mlip:h_polar", count + count / 2);
+  using DevView = Kokkos::View<double *, mlip::MemSpace, Kokkos::MemoryUnmanaged>;
+  const mlip::ExecSpace exec;
+  auto hsub = Kokkos::subview(h_polar_buf, std::make_pair(std::size_t(0), count));
+  Kokkos::deep_copy(exec, hsub, DevView(data, count));
+  exec.fence("mlip: polar allreduce D2H");
+  MPI_Allreduce(MPI_IN_PLACE, h_polar_buf.data(), static_cast<int>(count), MPI_DOUBLE, MPI_SUM,
+                world);
+  Kokkos::deep_copy(exec, DevView(data, count), hsub);
+  exec.fence("mlip: polar allreduce H2D");
 }
 
 void PairMLIP::set(int n, bool half)
 {
   z.resize(n);
   for (int i = 0; i < n; ++i) z[i] = type_z[atom->type[i]];
+  const bool polar_dist =
+      ((mode == Mode::Ghosts || mode == Mode::Exchange) &&
+       calc->architecture() == mlip::Architecture::PolarMACE);
   mlip::EngineEdgeListView v;
   v.n_atoms = n, v.n_local = atom->nlocal, v.half = half;
   v.exchange = mode == Mode::Exchange ? &link : nullptr;
+  v.polar_comm = (polar_dist && comm->nprocs > 1) ? &polar_link : nullptr;
   v.atomic_numbers = z.data(), v.offsets = off.data(), v.neighbors = nbr.data();
   v.shifts = shift.empty() ? nullptr : shift.data();
-  v.periodic = mode == Mode::Images ? periodic_axes() : 0;
+  v.periodic = (mode == Mode::Images || polar_dist) ? periodic_axes() : 0;
   v.total_charge = total_charge;
   v.total_spin = total_spin;
   v.external_field = external_field;
@@ -811,8 +921,18 @@ void PairMLIP::init_style()
 {
   gpu_aware = aware == Aware::Yes || (aware == Aware::Auto && mpi_gpu_aware());
   if (mode == Mode::Exchange && comm->nprocs > 1 && comm->me == 0)
-    utils::logmesg(lmp, "pair_style {}: edge rows cross {}\n", force->pair_style,
+    utils::logmesg(lmp, "pair_style {}: {} halo crosses {}\n", force->pair_style,
+                   calc->architecture() == mlip::Architecture::PET ? "edge" : "node-feature",
                    gpu_aware ? "from device memory (GPU-aware MPI)" : "through pinned host memory");
+  if ((mode == Mode::Ghosts || mode == Mode::Exchange) &&
+      calc->architecture() == mlip::Architecture::PolarMACE && comm->nprocs > 1) {
+    if (periodic_axes() != 7)
+      error->all(FLERR, "pair_style {}: multi-rank MACE-POLAR requires 3D periodic boundaries (boundary p p p)",
+                 force->pair_style);
+    if (comm->me == 0)
+      utils::logmesg(lmp, "pair_style {}: distributed MACE-POLAR electrostatics via {}\n",
+                     force->pair_style, gpu_aware ? "GPU-aware MPI" : "pinned host MPI");
+  }
   if (strcmp(update->unit_style, "metal") != 0)
     error->all(FLERR, "Pair style {} requires metal units", force->pair_style);
   if (force->newton_pair == 0 && !(mode == Mode::Images && full_list))

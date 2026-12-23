@@ -1476,8 +1476,9 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
     for (auto& g : d_node_up.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
   }
   const int N = d_node_up.n_nodes;
+  const int N_dst = d_msg.n_nodes;
   const int E = static_cast<int>(edge_src.extent(0));
-  if (E == 0) return;
+  if (E == 0 || N_dst == 0) return;
 
   auto cg_m1 = tp.cg_m1;
   auto cg_m2 = tp.cg_m2;
@@ -1522,9 +1523,9 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
             x0, dx0, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff, cg_val,
             edge_dist, d_edge_dr, edge_src, dst_offsets, dst_edges, edge_pair};
         if (tsz <= 128)
-          Kokkos::parallel_for("mp::conv_tp_l0_bwd_dst", FusedBwdTeam128(N, tsz), fn);
+          Kokkos::parallel_for("mp::conv_tp_l0_bwd_dst", FusedBwdTeam128(N_dst, tsz), fn);
         else
-          Kokkos::parallel_for("mp::conv_tp_l0_bwd_dst", FusedBwdTeam256(N, tsz), fn);
+          Kokkos::parallel_for("mp::conv_tp_l0_bwd_dst", FusedBwdTeam256(N_dst, tsz), fn);
       };
       if (compute_d_node_up) launch_l0(std::true_type{});
       else                   launch_l0(std::false_type{});
@@ -1807,8 +1808,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
               1, mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
               x0_v, x1_v, dx0, dx1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
               edge_dist, d_edge_dr, edge_src, dst_offsets, dst_edges, edge_pair};
-          Kokkos::parallel_for("mp::conv_tp_l1_bwd_dst01", FusedBwdTeam128(N, tsz), f01);
-          Kokkos::parallel_for("mp::conv_tp_l1_bwd_dst23", FusedBwdTeam128(N, tsz), f23);
+          Kokkos::parallel_for("mp::conv_tp_l1_bwd_dst01", FusedBwdTeam128(N_dst, tsz), f01);
+          Kokkos::parallel_for("mp::conv_tp_l1_bwd_dst23", FusedBwdTeam128(N_dst, tsz), f23);
         };
         if (compute_d_node_up) launch_l1_dst(std::true_type{});
         else                   launch_l1_dst(std::false_type{});

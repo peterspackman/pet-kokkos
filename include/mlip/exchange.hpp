@@ -7,6 +7,8 @@
 
 #include "mlip/kokkos.hpp"
 
+#include <stdexcept>
+
 namespace mlip {
 
 class Exchange {
@@ -28,6 +30,31 @@ class Exchange {
   // `out` to the rank owning that ghost, where it belongs to the partner edge;
   // fill `in` with the partner edges' rows in the same order.
   virtual void edges(View2D out, View2D in) = 0;
+
+  // Multi-channel node-feature halo exchange (1-cutoff mode exchange for multi-layer MACE / PolarMACE).
+  // nodes_forward: fill ghost rows [n_local, N) from their owning ranks [0, n_local).
+  // nodes_reverse: reverse-sum ghost rows [n_local, N) into owners [0, n_local) and zero ghosts.
+  virtual void nodes_forward(View2D /*f*/) {
+    throw std::runtime_error("mlip::Exchange::nodes_forward not implemented");
+  }
+  virtual void nodes_reverse(View2D /*f*/) {
+    throw std::runtime_error("mlip::Exchange::nodes_reverse not implemented");
+  }
+};
+
+// Collective reduction hook for distributed long-range MACE-POLAR across MPI
+// ranks (global Fukui charge/spin equilibration, external-field barycenter,
+// and distributed reciprocal-space PME / Ewald electrostatics).
+class PolarComm {
+ public:
+  virtual ~PolarComm() = default;
+  virtual int num_ranks() const = 0;
+  virtual int rank() const = 0;
+  virtual int global_n_atoms() const = 0;
+  // Sum `count` doubles in-place across all ranks (HOST memory).
+  virtual void allreduce_sum_host(double* buf, std::size_t count) = 0;
+  // Sum `count` doubles in-place across all ranks (DEVICE / MemSpace memory).
+  virtual void allreduce_sum_device(double* buf, std::size_t count) = 0;
 };
 
 }  // namespace mlip

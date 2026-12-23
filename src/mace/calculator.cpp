@@ -4,6 +4,7 @@
 #include "mace_polar/neighbors.hpp"
 #include "mace_polar/ops.hpp"
 #include "mace_polar/spherical_harmonics.hpp"
+#include "mlip/exchange.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -20,6 +21,120 @@
 namespace mace_polar {
 
 namespace {
+
+// Zero-copy slice of the first n_sub nodes of an IrrepTensor.
+IrrepTensor slice_nodes(const IrrepTensor& t, int n_sub) {
+  if (n_sub == t.n_nodes) return t;
+  IrrepTensor s;
+  s.n_nodes = n_sub;
+  s.spec = t.spec;
+  s.groups.resize(t.groups.size());
+  for (std::size_t i = 0; i < t.groups.size(); ++i) {
+    const int dim = t.spec.groups[i].dim();
+    s.groups[i] = Kokkos::subview(t.groups[i], Kokkos::make_pair(0, n_sub * dim), Kokkos::ALL);
+  }
+  return s;
+}
+
+int irrep_total_width(const IrrepsSpec& spec) {
+  int d = 0;
+  for (const auto& g : spec.groups) d += g.dim() * g.mul;
+  return d;
+}
+
+// Forward halo exchange of an IrrepTensor [N]: owned [0, n_own) -> ghosts [n_own, N).
+void irrep_nodes_forward(Workspace& ws, IrrepTensor& t, int n_own, mlip::Exchange* ex) {
+  const int N = t.n_nodes;
+  const int D = irrep_total_width(t.spec);
+  View2D buf = ws.n2("mp:ex_nf", N, D);
+  if (n_own > 0) {
+    int col_off = 0;
+    for (int grp = 0; grp < t.spec.num_groups(); ++grp) {
+      auto src = t.groups[grp];
+      const int dim = t.spec.groups[grp].dim();
+      const int mul = t.spec.groups[grp].mul;
+      const int dm = dim * mul;
+      const int off = col_off;
+      Kokkos::parallel_for(
+          "mp::ex_pack_f", RangePolicy(0, n_own * dm), KOKKOS_LAMBDA(const int idx) {
+            const int n = idx / dm;
+            const int rem = idx - n * dm;
+            const int m = rem / mul;
+            const int c = rem - m * mul;
+            buf(n, off + rem) = src(n * dim + m, c);
+          });
+      col_off += dm;
+    }
+  }
+  ex->nodes_forward(buf);
+  const int n_gh = N - n_own;
+  if (n_gh > 0) {
+    int col_off = 0;
+    for (int grp = 0; grp < t.spec.num_groups(); ++grp) {
+      auto dst = t.groups[grp];
+      const int dim = t.spec.groups[grp].dim();
+      const int mul = t.spec.groups[grp].mul;
+      const int dm = dim * mul;
+      const int off = col_off;
+      Kokkos::parallel_for(
+          "mp::ex_unpack_f", RangePolicy(0, n_gh * dm), KOKKOS_LAMBDA(const int idx) {
+            const int g = idx / dm;
+            const int n = n_own + g;
+            const int rem = idx - g * dm;
+            const int m = rem / mul;
+            const int c = rem - m * mul;
+            dst(n * dim + m, c) = buf(n, off + rem);
+          });
+      col_off += dm;
+    }
+  }
+}
+
+// Reverse halo exchange of an IrrepTensor [N]: reverse-sum ghosts [n_own, N) -> owners [0, n_own).
+void irrep_nodes_reverse(Workspace& ws, IrrepTensor& t, int n_own, mlip::Exchange* ex) {
+  const int N = t.n_nodes;
+  const int D = irrep_total_width(t.spec);
+  View2D buf = ws.n2("mp:ex_nb", N, D);
+  if (N > 0) {
+    int col_off = 0;
+    for (int grp = 0; grp < t.spec.num_groups(); ++grp) {
+      auto src = t.groups[grp];
+      const int dim = t.spec.groups[grp].dim();
+      const int mul = t.spec.groups[grp].mul;
+      const int dm = dim * mul;
+      const int off = col_off;
+      Kokkos::parallel_for(
+          "mp::ex_pack_r", RangePolicy(0, N * dm), KOKKOS_LAMBDA(const int idx) {
+            const int n = idx / dm;
+            const int rem = idx - n * dm;
+            const int m = rem / mul;
+            const int c = rem - m * mul;
+            buf(n, off + rem) = src(n * dim + m, c);
+          });
+      col_off += dm;
+    }
+  }
+  ex->nodes_reverse(buf);
+  if (n_own > 0) {
+    int col_off = 0;
+    for (int grp = 0; grp < t.spec.num_groups(); ++grp) {
+      auto dst = t.groups[grp];
+      const int dim = t.spec.groups[grp].dim();
+      const int mul = t.spec.groups[grp].mul;
+      const int dm = dim * mul;
+      const int off = col_off;
+      Kokkos::parallel_for(
+          "mp::ex_unpack_r", RangePolicy(0, n_own * dm), KOKKOS_LAMBDA(const int idx) {
+            const int n = idx / dm;
+            const int rem = idx - n * dm;
+            const int m = rem / mul;
+            const int c = rem - m * mul;
+            dst(n * dim + m, c) = buf(n, off + rem);
+          });
+      col_off += dm;
+    }
+  }
+}
 
 // Pack flat spin_charge_density [N, 2, 4] (Real) -> IrrepTensor (charges_irreps: 1x0e+1x1o+1x0e+1x1o)
 void pack_charges_to_ir(IrrepTensor& ir, RView2D q_a, RView2D q_b) {
@@ -119,6 +234,8 @@ struct EquilCache {
   RView2D f_norm;      // [N, 2] normalized Fukui weights
   RView2D f_sum;       // [B, 2] raw Fukui sums
   RView2D delta_q;     // [B, 2] target - sum(q_in)
+  double sf_host[2] = {0.0, 0.0};
+  double dq_host[2] = {0.0, 0.0};
 };
 
 struct Sum4D {
@@ -172,14 +289,85 @@ void fukui_equilibrate_fwd(Workspace& ws, const std::string& pfx,
                            RView1D target_a, RView1D target_b,
                            EquilCache& cache) {
   const int B = g.n_graphs;
-  const int N = g.n_atoms;
-  cache.f_norm = ws.r2(pfx + ".fn", N, 2);
+  const int NP = static_cast<int>(q_a_in.extent(0));
+  cache.f_norm = ws.r2(pfx + ".fn", NP, 2);
   cache.f_sum = ws.r2(pfx + ".fs", B, 2);
   cache.delta_q = ws.r2(pfx + ".dq", B, 2);
 
   auto fn = cache.f_norm;
   auto fs = cache.f_sum;
   auto dq = cache.delta_q;
+
+  const bool dist = (g.polar_comm != nullptr && g.polar_comm->num_ranks() > 1);
+  const int n_own = (B == 1 && g.n_local >= 0 && g.n_local < NP) ? g.n_local : NP;
+
+  if (dist) {
+    RView1D d_red = ws.r1("mp:fk_red", 6);
+    const int tsz = graph_team_size(1);
+    Kokkos::parallel_for(
+        "mp::fukui_fwd_red", TeamPolicy(1, tsz),
+        KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+          Sum4D s;
+          if (n_own > 0) {
+            Kokkos::parallel_reduce(
+                Kokkos::TeamThreadRange(team, 0, n_own),
+                [&](const int i, Sum4D& loc) {
+                  loc.v[0] += static_cast<double>(fukui_raw(i, 0));
+                  loc.v[1] += static_cast<double>(fukui_raw(i, 1));
+                  loc.v[2] += q_a_in(i, 0);
+                  loc.v[3] += q_b_in(i, 0);
+                },
+                s);
+          }
+          Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            d_red(0) = s.v[0];
+            d_red(1) = s.v[1];
+            d_red(2) = s.v[2];
+            d_red(3) = s.v[3];
+            d_red(4) = target_a(0);
+            d_red(5) = target_b(0);
+          });
+        });
+    double h[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    Kokkos::deep_copy(Kokkos::View<double*, HostSpace, Kokkos::MemoryUnmanaged>(h, 6), d_red);
+    g.polar_comm->allreduce_sum_host(h, 4);
+
+    const double sf0 = h[0], sf1 = h[1];
+    const double d0 = (sf0 == 0.0) ? 1.0 : sf0;
+    const double d1 = (sf1 == 0.0) ? 1.0 : sf1;
+    const double del0 = h[4] - h[2];
+    const double del1 = h[5] - h[3];
+    cache.sf_host[0] = sf0;
+    cache.sf_host[1] = sf1;
+    cache.dq_host[0] = del0;
+    cache.dq_host[1] = del1;
+
+    if (NP > 0) {
+      Kokkos::parallel_for(
+          "mp::fukui_fwd_dist", RangePolicy(0, NP), KOKKOS_LAMBDA(const int i) {
+            if (i < n_own) {
+              const double w0 = static_cast<double>(fukui_raw(i, 0)) / d0;
+              const double w1 = static_cast<double>(fukui_raw(i, 1)) / d1;
+              fn(i, 0) = w0;
+              fn(i, 1) = w1;
+              q_a_out(i, 0) = q_a_in(i, 0) + w0 * del0;
+              q_b_out(i, 0) = q_b_in(i, 0) + w1 * del1;
+              for (int m = 1; m < 4; ++m) {
+                q_a_out(i, m) = q_a_in(i, m);
+                q_b_out(i, m) = q_b_in(i, m);
+              }
+            } else {
+              fn(i, 0) = Real(0);
+              fn(i, 1) = Real(0);
+              for (int m = 0; m < 4; ++m) {
+                q_a_out(i, m) = Real(0);
+                q_b_out(i, m) = Real(0);
+              }
+            }
+          });
+    }
+    return;
+  }
 
   const int tsz = graph_team_size(B);
   Kokkos::parallel_for(
@@ -218,16 +406,86 @@ void fukui_equilibrate_fwd(Workspace& ws, const std::string& pfx,
           }
         });
       });
+  if (n_own < NP) {
+    Kokkos::parallel_for(
+        "mp::fukui_fwd_zgh", RangePolicy(n_own, NP), KOKKOS_LAMBDA(const int i) {
+          fn(i, 0) = Real(0);
+          fn(i, 1) = Real(0);
+          for (int m = 0; m < 4; ++m) {
+            q_a_out(i, m) = Real(0);
+            q_b_out(i, m) = Real(0);
+          }
+        });
+  }
 }
 
 // Exact VJP of fukui_equilibrate_fwd (team-parallel over atoms in each graph):
-void fukui_equilibrate_bwd(RView2D d_qa_in, RView2D d_qb_in, View2D d_fukui_raw,
+void fukui_equilibrate_bwd(Workspace& ws, RView2D d_qa_in, RView2D d_qb_in, View2D d_fukui_raw,
                            RView2D d_qa_out, RView2D d_qb_out,
                            const BatchedGraph& g, IView1D aoff, const EquilCache& cache) {
   const int B = g.n_graphs;
+  const int NP = static_cast<int>(d_qa_in.extent(0));
   auto fn = cache.f_norm;
   auto fs = cache.f_sum;
   auto dq = cache.delta_q;
+
+  const bool dist = (g.polar_comm != nullptr && g.polar_comm->num_ranks() > 1);
+  const int n_own = (B == 1 && g.n_local >= 0 && g.n_local < NP) ? g.n_local : NP;
+
+  if (dist) {
+    double gf_h[2] = {0.0, 0.0};
+    if (n_own > 0) {
+      RView1D d_red = ws.r1("mp:fkb_red", 2);
+      const int tsz = graph_team_size(1);
+      Kokkos::parallel_for(
+          "mp::fukui_bwd_red", TeamPolicy(1, tsz),
+          KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+            Sum2D gf;
+            Kokkos::parallel_reduce(
+                Kokkos::TeamThreadRange(team, 0, n_own),
+                [&](const int i, Sum2D& loc) {
+                  loc.v[0] += d_qa_out(i, 0) * fn(i, 0);
+                  loc.v[1] += d_qb_out(i, 0) * fn(i, 1);
+                },
+                gf);
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+              d_red(0) = gf.v[0];
+              d_red(1) = gf.v[1];
+            });
+          });
+      Kokkos::deep_copy(Kokkos::View<double*, HostSpace, Kokkos::MemoryUnmanaged>(gf_h, 2), d_red);
+    }
+    g.polar_comm->allreduce_sum_host(gf_h, 2);
+
+    const double gf0 = gf_h[0], gf1 = gf_h[1];
+    const double sf0 = cache.sf_host[0], sf1 = cache.sf_host[1];
+    const double del0 = cache.dq_host[0], del1 = cache.dq_host[1];
+    if (NP > 0) {
+      Kokkos::parallel_for(
+          "mp::fukui_bwd_dist", RangePolicy(0, NP), KOKKOS_LAMBDA(const int i) {
+            if (i < n_own) {
+              const double g0 = d_qa_out(i, 0) - gf0;
+              const double g1 = d_qb_out(i, 0) - gf1;
+              d_qa_in(i, 0) = g0;
+              d_qb_in(i, 0) = g1;
+              for (int m = 1; m < 4; ++m) {
+                d_qa_in(i, m) = d_qa_out(i, m);
+                d_qb_in(i, m) = d_qb_out(i, m);
+              }
+              d_fukui_raw(i, 0) = static_cast<Net>((sf0 == 0.0) ? (d_qa_out(i, 0) * del0) : (g0 * del0 / sf0));
+              d_fukui_raw(i, 1) = static_cast<Net>((sf1 == 0.0) ? (d_qb_out(i, 0) * del1) : (g1 * del1 / sf1));
+            } else {
+              for (int m = 0; m < 4; ++m) {
+                d_qa_in(i, m) = Real(0);
+                d_qb_in(i, m) = Real(0);
+              }
+              d_fukui_raw(i, 0) = Net(0);
+              d_fukui_raw(i, 1) = Net(0);
+            }
+          });
+    }
+    return;
+  }
 
   const int tsz = graph_team_size(B);
   Kokkos::parallel_for(
@@ -257,6 +515,17 @@ void fukui_equilibrate_bwd(RView2D d_qa_in, RView2D d_qb_in, View2D d_fukui_raw,
           d_fukui_raw(i, 1) = static_cast<Net>((sf1 == 0.0) ? (d_qb_out(i, 0) * del1) : (g1 * del1 / sf1));
         });
       });
+  if (n_own < NP) {
+    Kokkos::parallel_for(
+        "mp::fukui_bwd_zgh", RangePolicy(n_own, NP), KOKKOS_LAMBDA(const int i) {
+          for (int m = 0; m < 4; ++m) {
+            d_qa_in(i, m) = Real(0);
+            d_qb_in(i, m) = Real(0);
+          }
+          d_fukui_raw(i, 0) = Net(0);
+          d_fukui_raw(i, 1) = Net(0);
+        });
+  }
 }
 
 // Helper: polynomial cutoff envelope and derivative on distance r with cutoff r_max and order p.
@@ -1008,7 +1277,9 @@ struct PairSplineCache {
 
 struct KSpaceCache {
   bool valid = false;
+  bool distributed = false;
   int n_graphs = 0;
+  int n_local = -1;
   std::vector<int> n_atoms_per_graph;
   std::vector<std::array<int, 3>> pbcs;
   std::vector<std::array<double, 9>> cells;
@@ -1290,7 +1561,7 @@ struct Calculator::Impl {
   }
 
   // Zero-D2H-copy species cache preparation for compute_device() when species unchanged.
-  void prepare_device_species_caches(IView1D spec, int N,
+  void prepare_device_species_caches(IView1D spec, int N, int N_buckets,
                                      const SpeciesBuckets*& out_buckets,
                                      bool& out_pair_splines) const {
     bool match = (static_cast<int>(sp_buckets_spec.size()) == N) &&
@@ -1302,33 +1573,42 @@ struct Calculator::Impl {
       auto h_spec = Kokkos::create_mirror_view_and_copy(HostSpace(), spec_sub);
       sp_buckets_spec.resize(N);
       for (int i = 0; i < N; ++i) sp_buckets_spec[i] = h_spec(i);
-      build_species_buckets_from_spec(sp_buckets_spec, N);
+      build_species_buckets_from_spec(sp_buckets_spec, N_buckets);
       dev_spec_pair_ok = build_pair_splines_from_spec(sp_buckets_spec, N);
       if (static_cast<int>(dev_spec_cache.extent(0)) != N) {
         dev_spec_cache = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mp:dev_spec"), N);
       }
       Kokkos::deep_copy(ExecSpace(), dev_spec_cache, spec_sub);
+    } else if (sp_buckets.n_nodes != N_buckets) {
+      build_species_buckets_from_spec(sp_buckets_spec, N_buckets);
     }
-    out_buckets = (sp_buckets.n_nodes == N && !sp_buckets.active_species.empty()) ? &sp_buckets : nullptr;
+    out_buckets = (sp_buckets.n_nodes == N_buckets && !sp_buckets.active_species.empty())
+                      ? &sp_buckets
+                      : nullptr;
     out_pair_splines = dev_spec_pair_ok;
   }
 
   KSpaceGeometry get_or_build_kspace(const BatchedGraph& g) const {
-    if (kcache.valid && kcache.n_graphs == g.n_graphs &&
-        kcache.n_atoms_per_graph == g.n_atoms_per_graph &&
+    const bool dist = (g.polar_comm != nullptr && g.polar_comm->num_ranks() > 1);
+    if (kcache.valid && kcache.distributed == dist && kcache.n_graphs == g.n_graphs &&
         kcache.pbcs == g.pbcs) {
-      if (kcache.cells == g.cells) {
+      if (kcache.n_atoms_per_graph == g.n_atoms_per_graph && kcache.n_local == g.n_local &&
+          kcache.cells == g.cells) {
         update_kspace_trig(kcache.kg, g);
         return kcache.kg;
       }
       if (try_update_kspace_cell(kcache.kg, g, model.polar)) {
+        kcache.n_atoms_per_graph = g.n_atoms_per_graph;
+        kcache.n_local = g.n_local;
         kcache.cells = g.cells;
         return kcache.kg;
       }
     }
     kcache.kg = build_kspace_geometry(ws, g, model.polar);
     kcache.valid = true;
+    kcache.distributed = dist;
     kcache.n_graphs = g.n_graphs;
+    kcache.n_local = g.n_local;
     kcache.n_atoms_per_graph = g.n_atoms_per_graph;
     kcache.pbcs = g.pbcs;
     kcache.cells = g.cells;
@@ -1428,6 +1708,8 @@ DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_fo
     g.n_edges = geom.edges.n_edges;
     g.n_local = geom.n_local;
     g.force_virial = geom.force_virial;
+    g.polar_comm = geom.polar_comm;
+    g.node_exchange = geom.node_exchange;
     g.positions = geom.pos;
     g.species = geom.spec;
     g.batch = geom.sid;
@@ -1535,6 +1817,8 @@ DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_fo
         m.r_max, ncache_ptr, skin, m.has_polar);
     g.n_local = geom.n_local;
     g.force_virial = geom.force_virial;
+    g.polar_comm = geom.polar_comm;
+    g.node_exchange = geom.node_exchange;
   }
 
   KSpaceGeometry kg;
@@ -1572,7 +1856,11 @@ DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_fo
 
   const SpeciesBuckets* sp_buckets = nullptr;
   bool use_pair_splines = false;
-  impl_->prepare_device_species_caches(geom.spec, N, sp_buckets, use_pair_splines);
+  const int N_buckets =
+      (geom.node_exchange != nullptr && B == 1 && geom.n_local >= 0 && geom.n_local < N)
+          ? geom.n_local
+          : N;
+  impl_->prepare_device_species_caches(geom.spec, N, N_buckets, sp_buckets, use_pair_splines);
 
   const CoreOutputs out = compute_core_impl(
       m, ws, impl_->pair_splines, g, kg, d_ta, d_tb, d_ef, sp_buckets, use_pair_splines,
@@ -1583,11 +1871,12 @@ DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_fo
   dr.per_atom_energy = out.per_atom_energy;
   dr.atom_virial = out.atom_virial;
   if (m.has_polar) {
-    dr.charges = ws.r1("dr:q", N);
+    dr.charges = ws.r1("dr:q", N, true);
     auto dq = dr.charges;
     auto qt = out.q_tot;
-    Kokkos::parallel_for(
-        "mp::dr_q", RangePolicy(0, N), KOKKOS_LAMBDA(const int i) { dq(i) = qt(i, 0); });
+    const int nq = static_cast<int>(qt.extent(0));
+    if (nq > 0) Kokkos::parallel_for(
+        "mp::dr_q", RangePolicy(0, nq), KOKKOS_LAMBDA(const int i) { dq(i) = qt(i, 0); });
     dr.dipole = out.dipole_graph;
   } else {
     dr.charges = ws.r1("dr:q", N, true);
@@ -1599,7 +1888,7 @@ DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_fo
     dr.virial = ws.r2("dr:v", B, 6);
     auto f = dr.forces;
     auto dp = out.d_pos;
-    Kokkos::parallel_for(
+    if (N > 0) Kokkos::parallel_for(
         "mp::dr_f", RangePolicy(0, N * 3), KOKKOS_LAMBDA(const int idx) {
           const int i = idx / 3, d = idx % 3;
           f(i, d) = -dp(i, d);
@@ -1838,8 +2127,91 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
   const int N = g.n_atoms;
   const int E = g.n_edges;
   const int n_local = g.n_local;
+  const int n_own = (B == 1 && n_local >= 0 && n_local < N) ? n_local : N;
+  const bool dist = (g.polar_comm != nullptr && g.polar_comm->num_ranks() > 1);
+  const bool has_exch = (g.node_exchange != nullptr);
+  const int N_out = has_exch ? n_own : N;
+  const int NP = n_own;
   const int n_sig = m.has_polar ? static_cast<int>(pol.field_feature_widths.size()) : 0;
   const int field_dim = n_sig * 4;
+
+  // Check whether an external electric field is active in distributed mode (identical on all ranks)
+  bool dist_has_efield = false;
+  if (m.has_polar && dist && B > 0) {
+    double ef_h[3] = {0.0, 0.0, 0.0};
+    auto ef0 = Kokkos::subview(d_ef, 0, Kokkos::ALL);
+    Kokkos::deep_copy(Kokkos::View<double*, HostSpace, Kokkos::MemoryUnmanaged>(ef_h, 3), ef0);
+    dist_has_efield = (ef_h[0] != 0.0 || ef_h[1] != 0.0 || ef_h[2] != 0.0);
+  }
+
+  // Empty-rank fast path: skip all node/edge kernels (N == 0) while still participating in
+  // every exchange / PolarComm collective in exact lockstep so vacuum/slab runs never deadlock.
+  if (N == 0) {
+    CoreOutputs out;
+    out.total_e_graph = ws.r1("mp:tot_e", B, true);
+    out.per_atom_energy = ws.r1("mp:pa_e", 0, true);
+    out.inter_e_graph = ws.r1("mp:inter_e", B, true);
+    if (m.has_polar) {
+      out.elec_e_graph = ws.r1("mp:elec_e", B, true);
+      out.le_graph = ws.r1("mp:le_g", B, true);
+      out.dipole_graph = ws.r2("mp:dip", B, 3, true);
+      out.q_tot = ws.r2("mp:q_tot", 0, 4, true);
+      out.s_tot = ws.r2("mp:s_tot", 0, 4, true);
+      out.final_fukui = ws.r2("mp:fn_empty", 0, 2, true);
+    }
+    if (compute_forces) {
+      out.d_pos = ws.r2("mp:d_pos", 0, 3, true);
+      out.d_strain = ws.r2("mp:d_strain", B, 6, true);
+      if (compute_atom_virial) out.atom_virial = ws.r2("mp:atom_v", 0, 6, true);
+    }
+    if (has_exch) {
+      for (int li = 0; li < m.num_interactions - 1; ++li) {
+        const int D = irrep_total_width(m.layers[li].product.linear.out);
+        g.node_exchange->nodes_forward(ws.n2("mp:ex_z", 0, D));
+      }
+    }
+    if (m.has_polar && dist) {
+      double fk0[4] = {0.0, 0.0, 0.0, 0.0};
+      g.polar_comm->allreduce_sum_host(fk0, 4);
+      if (dist_has_efield) {
+        double bary0[3] = {0.0, 0.0, 0.0};
+        g.polar_comm->allreduce_sum_host(bary0, 3);
+      }
+      const int n_steps = pol.num_recursion_steps;
+      for (int st = 0; st < n_steps; ++st) {
+        gto_features_fwd(ws, RView2D(), RView2D(), g, kg, pol, compute_forces ? (st * 2 + 0) : -1);
+        gto_features_fwd(ws, RView2D(), RView2D(), g, kg, pol, compute_forces ? (st * 2 + 1) : -1);
+        double fks[4] = {0.0, 0.0, 0.0, 0.0};
+        g.polar_comm->allreduce_sum_host(fks, 4);
+      }
+      gto_energy_fwd(ws, out.elec_e_graph, RView2D(), g, kg, pol);
+      if (compute_forces) {
+        gto_energy_bwd(ws, RView2D(), RView2D(), out.d_strain, RView2D(), g, kg, pol,
+                       /*reuse_fwd_spec=*/true);
+        for (int st = n_steps - 1; st >= 0; --st) {
+          double gfs[2] = {0.0, 0.0};
+          g.polar_comm->allreduce_sum_host(gfs, 2);
+          if (dist_has_efield) {
+            double dv0 = 0.0;
+            g.polar_comm->allreduce_sum_host(&dv0, 1);
+          }
+          gto_features_bwd(ws, RView2D(), RView2D(), out.d_strain, RView2D(), RView2D(), g, kg, pol,
+                           st * 2 + 0);
+          gto_features_bwd(ws, RView2D(), RView2D(), out.d_strain, RView2D(), RView2D(), g, kg, pol,
+                           st * 2 + 1);
+        }
+        double gf0[2] = {0.0, 0.0};
+        g.polar_comm->allreduce_sum_host(gf0, 2);
+      }
+    }
+    if (compute_forces && has_exch) {
+      for (int li = m.num_interactions - 1; li >= 1; --li) {
+        const int D = irrep_total_width(m.layers[li - 1].product.linear.out);
+        g.node_exchange->nodes_reverse(ws.n2("mp:ex_z", 0, D));
+      }
+    }
+    return out;
+  }
 
   // =========================================================================
   // 1. Atomic energies + Initial node embedding + Edge geometry
@@ -1918,10 +2290,11 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
 
   RView2D q_a_raw, q_b_raw;
   if (m.has_polar) {
-    q_a_raw = ws.r2("mp:qa_raw", N, 4, true);
-    q_b_raw = ws.r2("mp:qb_raw", N, 4, true);
+    q_a_raw = ws.r2("mp:qa_raw", NP, 4, true);
+    q_b_raw = ws.r2("mp:qb_raw", NP, 4, true);
   }
   const bool post_cut = !m.apply_cutoff;
+  const SpeciesBuckets* lbuckets = (sp_buckets && sp_buckets->n_nodes == N_out) ? sp_buckets : nullptr;
 
   for (int li = 0; li < m.num_interactions; ++li) {
     const auto& layer = m.layers[li];
@@ -1935,34 +2308,35 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
          layer.kind == InteractionLayer::Kind::AgnosticResidualNonLinear);
     const bool has_post_skip = !is_residual;
 
-    // Residual skip connection sc = skip_tp(node_feats)
+    // Residual skip connection sc = skip_tp(node_feats[0..N_out))
     IrrepTensor sc;
-    if (is_residual) {
+    if (is_residual && N_out > 0) {
+      auto nf_sub = slice_nodes(node_feats, N_out);
       if (layer.has_species_skip_tp) {
-        sc = IrrepTensor::alloc(ws, lp + ".sc", N, layer.species_skip_tp.out);
-        species_equiv_linear_fwd(ws, sc, node_feats, g.species, layer.species_skip_tp, false,
-                                 sp_buckets);
+        sc = IrrepTensor::alloc(ws, lp + ".sc", N_out, layer.species_skip_tp.out);
+        species_equiv_linear_fwd(ws, sc, nf_sub, g.species, layer.species_skip_tp, false,
+                                 lbuckets);
       } else {
-        sc = IrrepTensor::alloc(ws, lp + ".sc", N, layer.skip_tp.out);
-        equiv_linear_fwd(sc, node_feats, layer.skip_tp, false);
+        sc = IrrepTensor::alloc(ws, lp + ".sc", N_out, layer.skip_tp.out);
+        equiv_linear_fwd(sc, nf_sub, layer.skip_tp, false);
       }
     }
 
-    // node_up = linear_up(node_feats)
+    // node_up = linear_up(node_feats) (all N nodes so 1-hop ghost senders are available)
     auto node_up = IrrepTensor::alloc(ws, lp + ".up", N, layer.linear_up.out);
     equiv_linear_fwd(node_up, node_feats, layer.linear_up, false);
     lc.node_up = node_up;
 
-    // node_res = linear_res(node_up) (only for AgnosticResidualNonLinear)
+    // node_res = linear_res(node_up[0..N_out)) (only for AgnosticResidualNonLinear)
     IrrepTensor node_res;
-    if (layer.has_gate) {
-      node_res = IrrepTensor::alloc(ws, lp + ".res", N, layer.linear_res.out);
-      equiv_linear_fwd(node_res, node_up, layer.linear_res, false);
+    if (layer.has_gate && N_out > 0) {
+      node_res = IrrepTensor::alloc(ws, lp + ".res", N_out, layer.linear_res.out);
+      equiv_linear_fwd(node_res, slice_nodes(node_up, N_out), layer.linear_res, false);
     }
 
     // Edge MLP: conv_tp_weights (skipped completely when 1D cubic Hermite spline is enabled!)
     const RadialSpline* tp_sp = active_tp_spline(li);
-    if (!tp_sp) {
+    if (!tp_sp && E > 0) {
       View2D tp_w_raw =
           layer.has_factored_edge_mlp
               ? factored_edge_mlp_fwd(ws, lp + ".tpw", bessel, g.edge_src, g.edge_dst, g.species,
@@ -1984,11 +2358,11 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       lc.tp_w = tp_w;
     }
 
-    // Optional density_fn -> denom (supports fused active-pair spline!)
+    // Optional density_fn -> denom (only on N_out output nodes!)
     View1D denom;
-    if (layer.has_density) {
+    if (layer.has_density && N_out > 0) {
       const RadialSpline* dn_sp = active_dens_spline(li);
-      View1D density = ws.n1(lp + ".rho", N);
+      View1D density = ws.n1(lp + ".rho", N_out);
       if (dn_sp) {
         auto dst_off = g.dst_offsets;
         auto dst_edges = g.dst_edges;
@@ -2000,7 +2374,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
         const bool sp_sqrt = dn_sp->sqrt_grid;
         const bool has_p = (dn_sp->n_pairs > 1);
         Kokkos::parallel_for(
-            "mp::dens_scat_sp", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
+            "mp::dens_scat_sp", RangePolicy(0, N_out), KOKKOS_LAMBDA(const int n) {
               Net acc = Net(0);
               const int k0 = dst_off(n), k1 = dst_off(n + 1);
               for (int k = k0; k < k1; ++k) {
@@ -2022,17 +2396,20 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
             });
       } else {
         View2D dens_raw =
-            layer.has_factored_edge_mlp
-                ? factored_edge_mlp_fwd(ws, lp + ".dens", bessel, g.edge_src, g.edge_dst, g.species,
-                                        layer.density_fn, compute_forces ? &lc.dens_mlp : nullptr)
-                : radial_mlp_fwd(ws, lp + ".dens", bessel, layer.plain_density_fn,
-                                 compute_forces ? &lc.dens_mlp : nullptr);
+            (E > 0)
+                ? (layer.has_factored_edge_mlp
+                       ? factored_edge_mlp_fwd(ws, lp + ".dens", bessel, g.edge_src, g.edge_dst,
+                                               g.species, layer.density_fn,
+                                               compute_forces ? &lc.dens_mlp : nullptr)
+                       : radial_mlp_fwd(ws, lp + ".dens", bessel, layer.plain_density_fn,
+                                        compute_forces ? &lc.dens_mlp : nullptr))
+                : View2D();
         lc.dens_raw = dens_raw;
 
         auto dst_off = g.dst_offsets;
         auto dst_edges = g.dst_edges;
         Kokkos::parallel_for(
-            "mp::dens_scat", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
+            "mp::dens_scat", RangePolicy(0, N_out), KOKKOS_LAMBDA(const int n) {
               Net acc = Net(0);
               const int k0 = dst_off(n), k1 = dst_off(n + 1);
               for (int k = k0; k < k1; ++k) {
@@ -2044,171 +2421,177 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
               density(n) = acc;
             });
       }
-      denom = ws.n1(lp + ".denom", N);
+      denom = ws.n1(lp + ".denom", N_out);
       {
         const Net alpha = static_cast<Net>(layer.alpha);
         const Net beta = static_cast<Net>(layer.beta);
         Kokkos::parallel_for(
-            "mp::denom", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
+            "mp::denom", RangePolicy(0, N_out), KOKKOS_LAMBDA(const int n) {
               denom(n) = density(n) * beta + alpha;
             });
       }
       lc.denom = denom;
     }
 
-    // conv_tp + scatter (zero-atomic CSR; fused inline spline when enabled!)
-    auto tp0 = do_prof2 ? tic() : t0;
-    auto msg_conv = IrrepTensor::alloc(ws, lp + ".mconv", N, layer.conv_tp.out);
-    if (tp_sp) {
-      conv_tp_scatter_fwd_spline(msg_conv, node_up, sh, g.edge_dist, g.edge_src, g.dst_offsets,
-                                 g.dst_edges, layer.conv_tp, *tp_sp, edge_pair);
-    } else {
-      conv_tp_scatter_fwd(msg_conv, node_up, sh, lc.tp_w, g.edge_src, g.dst_offsets, g.dst_edges,
-                          layer.conv_tp);
-    }
-    if (do_prof2) std::cerr << "  [P2] L" << li << " conv_fwd=" << toc_ms(tp0) << " ms\n";
+    // conv_tp + scatter -> msg_for_sym -> sym_contraction -> product.linear (ONLY on N_out nodes!)
+    const bool need_halo = (has_exch && li < m.num_interactions - 1);
+    auto nf_next = IrrepTensor::alloc(ws, lp + ".nf", need_halo ? N : N_out, layer.product.linear.out);
+    auto nf_out = slice_nodes(nf_next, N_out);
 
-    // linear_1 (fused into species_skip_tp/skip_tp at load time when fused_lin1_into_skip,
-    // or fuse 1/avg_num_neighbors directly into GEMM alpha when !has_gate && !has_density!)
-    IrrepTensor msg_for_sym;
-    if (layer.fused_lin1_into_skip) {
-      if (layer.has_species_skip_tp) {
-        msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N, layer.species_skip_tp.out);
-        species_equiv_linear_fwd(ws, msg_for_sym, msg_conv, g.species, layer.species_skip_tp,
-                                 false, sp_buckets);
+    if (N_out > 0) {
+      auto tp0 = do_prof2 ? tic() : t0;
+      auto msg_conv = IrrepTensor::alloc(ws, lp + ".mconv", N_out, layer.conv_tp.out);
+      if (tp_sp) {
+        conv_tp_scatter_fwd_spline(msg_conv, node_up, sh, g.edge_dist, g.edge_src, g.dst_offsets,
+                                   g.dst_edges, layer.conv_tp, *tp_sp, edge_pair);
       } else {
-        msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N, layer.skip_tp.out);
-        equiv_linear_fwd(msg_for_sym, msg_conv, layer.skip_tp, false);
+        conv_tp_scatter_fwd(msg_conv, node_up, sh, lc.tp_w, g.edge_src, g.dst_offsets, g.dst_edges,
+                            layer.conv_tp);
       }
-    } else {
-      const bool fuse_inv_avg =
-          (!layer.has_gate && !layer.has_density && layer.linear_1.biases.empty());
-      const Net lin1_alpha =
-          fuse_inv_avg ? static_cast<Net>(1.0 / layer.avg_num_neighbors) : Net(1);
-      auto msg_lin1 = IrrepTensor::alloc(ws, lp + ".mlin1", N, layer.linear_1.out);
-      equiv_linear_fwd(msg_lin1, msg_conv, layer.linear_1, false, lin1_alpha);
-      lc.msg_lin1 = msg_lin1;
+      if (do_prof2) std::cerr << "  [P2] L" << li << " conv_fwd=" << toc_ms(tp0) << " ms\n";
 
-      if (layer.has_gate) {
-        // PolarMACE: msg_pre_gate = msg_lin1 / denom + node_res -> gate -> linear_2
-        auto msg_pre_gate = IrrepTensor::alloc(ws, lp + ".mpg", N, layer.linear_1.out);
-        for (int grp = 0; grp < msg_lin1.spec.num_groups(); ++grp) {
-          auto ml = msg_lin1.groups[grp];
-          auto nr = node_res.groups[grp];
-          auto mp = msg_pre_gate.groups[grp];
-          const int dim = msg_lin1.spec.groups[grp].dim();
-          const int mul = msg_lin1.spec.groups[grp].mul;
-          Kokkos::parallel_for(
-              "mp::norm_res", RangePolicy(0, N * dim * mul), KOKKOS_LAMBDA(const int idx) {
-                const int c = idx % mul;
-                const int row = idx / mul;
-                const int n = row / dim;
-                mp(row, c) = ml(row, c) / denom(n) + nr(row, c);
-              });
+      IrrepTensor msg_for_sym;
+      if (layer.fused_lin1_into_skip) {
+        if (layer.has_species_skip_tp) {
+          msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N_out, layer.species_skip_tp.out);
+          species_equiv_linear_fwd(ws, msg_for_sym, msg_conv, g.species, layer.species_skip_tp,
+                                   false, lbuckets);
+        } else {
+          msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N_out, layer.skip_tp.out);
+          equiv_linear_fwd(msg_for_sym, msg_conv, layer.skip_tp, false);
         }
-        lc.msg_pre_gate = msg_pre_gate;
-
-        auto msg_gated = IrrepTensor::alloc(ws, lp + ".mgate", N, layer.gate.out);
-        gate_fwd(msg_gated, msg_pre_gate, layer.gate);
-
-        msg_for_sym = IrrepTensor::alloc(ws, lp + ".mlin2", N, layer.linear_2.out);
-        equiv_linear_fwd(msg_for_sym, msg_gated, layer.linear_2, false);
       } else {
-        // Standard MACE: normalize by denom (density) or avg_num_neighbors (already fused into linear_1!)
-        IrrepTensor msg_norm = msg_lin1;
-        if (layer.has_density) {
-          msg_norm = IrrepTensor::alloc(ws, lp + ".mnorm", N, layer.linear_1.out);
+        const bool fuse_inv_avg =
+            (!layer.has_gate && !layer.has_density && layer.linear_1.biases.empty());
+        const Net lin1_alpha =
+            fuse_inv_avg ? static_cast<Net>(1.0 / layer.avg_num_neighbors) : Net(1);
+        auto msg_lin1 = IrrepTensor::alloc(ws, lp + ".mlin1", N_out, layer.linear_1.out);
+        equiv_linear_fwd(msg_lin1, msg_conv, layer.linear_1, false, lin1_alpha);
+        lc.msg_lin1 = msg_lin1;
+
+        if (layer.has_gate) {
+          auto msg_pre_gate = IrrepTensor::alloc(ws, lp + ".mpg", N_out, layer.linear_1.out);
           for (int grp = 0; grp < msg_lin1.spec.num_groups(); ++grp) {
             auto ml = msg_lin1.groups[grp];
-            auto mn = msg_norm.groups[grp];
+            auto nr = node_res.groups[grp];
+            auto mp = msg_pre_gate.groups[grp];
             const int dim = msg_lin1.spec.groups[grp].dim();
             const int mul = msg_lin1.spec.groups[grp].mul;
             Kokkos::parallel_for(
-                "mp::norm_dens", RangePolicy(0, N * dim * mul), KOKKOS_LAMBDA(const int idx) {
+                "mp::norm_res", RangePolicy(0, N_out * dim * mul), KOKKOS_LAMBDA(const int idx) {
                   const int c = idx % mul;
                   const int row = idx / mul;
                   const int n = row / dim;
-                  mn(row, c) = ml(row, c) / denom(n);
+                  mp(row, c) = ml(row, c) / denom(n) + nr(row, c);
                 });
           }
-        } else if (!fuse_inv_avg) {
-          msg_norm = IrrepTensor::alloc(ws, lp + ".mnorm", N, layer.linear_1.out);
-          const Net inv_avg = static_cast<Net>(1.0 / layer.avg_num_neighbors);
-          for (int grp = 0; grp < msg_lin1.spec.num_groups(); ++grp) {
-            auto ml = msg_lin1.groups[grp];
-            auto mn = msg_norm.groups[grp];
-            const int R = static_cast<int>(ml.extent(0));
-            const int C = static_cast<int>(ml.extent(1));
-            Kokkos::parallel_for(
-                "mp::norm_avg", RangePolicy(0, R * C), KOKKOS_LAMBDA(const int idx) {
-                  const int r = idx / C;
-                  const int c = idx % C;
-                  mn(r, c) = ml(r, c) * inv_avg;
-                });
-          }
-        }
+          lc.msg_pre_gate = msg_pre_gate;
 
-        if (has_post_skip) {
-          if (layer.has_species_skip_tp) {
-            msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N, layer.species_skip_tp.out);
-            species_equiv_linear_fwd(ws, msg_for_sym, msg_norm, g.species, layer.species_skip_tp,
-                                     false, sp_buckets);
-          } else {
-            msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N, layer.skip_tp.out);
-            equiv_linear_fwd(msg_for_sym, msg_norm, layer.skip_tp, false);
-          }
+          auto msg_gated = IrrepTensor::alloc(ws, lp + ".mgate", N_out, layer.gate.out);
+          gate_fwd(msg_gated, msg_pre_gate, layer.gate);
+
+          msg_for_sym = IrrepTensor::alloc(ws, lp + ".mlin2", N_out, layer.linear_2.out);
+          equiv_linear_fwd(msg_for_sym, msg_gated, layer.linear_2, false);
         } else {
-          msg_for_sym = msg_norm;
+          IrrepTensor msg_norm = msg_lin1;
+          if (layer.has_density) {
+            msg_norm = IrrepTensor::alloc(ws, lp + ".mnorm", N_out, layer.linear_1.out);
+            for (int grp = 0; grp < msg_lin1.spec.num_groups(); ++grp) {
+              auto ml = msg_lin1.groups[grp];
+              auto mn = msg_norm.groups[grp];
+              const int dim = msg_lin1.spec.groups[grp].dim();
+              const int mul = msg_lin1.spec.groups[grp].mul;
+              Kokkos::parallel_for(
+                  "mp::norm_dens", RangePolicy(0, N_out * dim * mul), KOKKOS_LAMBDA(const int idx) {
+                    const int c = idx % mul;
+                    const int row = idx / mul;
+                    const int n = row / dim;
+                    mn(row, c) = ml(row, c) / denom(n);
+                  });
+            }
+          } else if (!fuse_inv_avg) {
+            msg_norm = IrrepTensor::alloc(ws, lp + ".mnorm", N_out, layer.linear_1.out);
+            const Net inv_avg = static_cast<Net>(1.0 / layer.avg_num_neighbors);
+            for (int grp = 0; grp < msg_lin1.spec.num_groups(); ++grp) {
+              auto ml = msg_lin1.groups[grp];
+              auto mn = msg_norm.groups[grp];
+              const int R = static_cast<int>(ml.extent(0));
+              const int C = static_cast<int>(ml.extent(1));
+              Kokkos::parallel_for(
+                  "mp::norm_avg", RangePolicy(0, R * C), KOKKOS_LAMBDA(const int idx) {
+                    const int r = idx / C;
+                    const int c = idx % C;
+                    mn(r, c) = ml(r, c) * inv_avg;
+                  });
+            }
+          }
+
+          if (has_post_skip) {
+            if (layer.has_species_skip_tp) {
+              msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N_out, layer.species_skip_tp.out);
+              species_equiv_linear_fwd(ws, msg_for_sym, msg_norm, g.species, layer.species_skip_tp,
+                                       false, lbuckets);
+            } else {
+              msg_for_sym = IrrepTensor::alloc(ws, lp + ".mskip", N_out, layer.skip_tp.out);
+              equiv_linear_fwd(msg_for_sym, msg_norm, layer.skip_tp, false);
+            }
+          } else {
+            msg_for_sym = msg_norm;
+          }
         }
       }
+      lc.msg_for_sym = msg_for_sym;
+
+      // Product basis: sym_contraction + linear + sc
+      auto ts0 = do_prof2 ? tic() : t0;
+      auto sc_out = IrrepTensor::alloc(ws, lp + ".scout", N_out, layer.product.irreps_out);
+      sym_contraction_fwd(sc_out, msg_for_sym, g.species, layer.product);
+      if (do_prof2) std::cerr << "  [P2] L" << li << " sym_fwd=" << toc_ms(ts0) << " ms\n";
+
+      equiv_linear_fwd(nf_out, sc_out, layer.product.linear, false);
+      if (layer.product.use_sc && is_residual) add_irrep_tensors(nf_out, sc);
+
+      // Energy readout (only on N_out nodes)
+      auto ro_out = readout_fwd(ws, lp + ".ro", nf_out, layer.readout,
+                                compute_forces ? &lc.ro_cache : nullptr);
+      {
+        auto re = ro_out.groups[0];
+        Kokkos::parallel_for(
+            "mp::acc_es", RangePolicy(0, N_out), KOKKOS_LAMBDA(const int n) {
+              node_es_acc(n) += static_cast<Real>(re(n, 0));
+            });
+      }
+
+      // Spin-charge density source head (PolarMACE only; strictly on NP = n_own owned nodes!)
+      if (layer.has_lr_source && NP > 0) {
+        auto lr_out = IrrepTensor::alloc(ws, lp + ".lrs", NP, layer.lr_source.out);
+        equiv_linear_fwd(lr_out, slice_nodes(nf_out, NP), layer.lr_source, false);
+        auto g0 = lr_out.groups[0];
+        auto g1 = lr_out.groups[1];
+        auto g2 = lr_out.groups[2];
+        auto g3 = lr_out.groups[3];
+        const bool zc = layer.lr_zero_charges;
+        Kokkos::parallel_for(
+            "mp::acc_q", RangePolicy(0, NP), KOKKOS_LAMBDA(const int n) {
+              if (!zc) q_a_raw(n, 0) += static_cast<Real>(g0(n, 0));
+              q_a_raw(n, 1) += static_cast<Real>(g1(n * 3 + 0, 0));
+              q_a_raw(n, 2) += static_cast<Real>(g1(n * 3 + 1, 0));
+              q_a_raw(n, 3) += static_cast<Real>(g1(n * 3 + 2, 0));
+              q_b_raw(n, 0) += static_cast<Real>(g2(n, 0));
+              q_b_raw(n, 1) += static_cast<Real>(g3(n * 3 + 0, 0));
+              q_b_raw(n, 2) += static_cast<Real>(g3(n * 3 + 1, 0));
+              q_b_raw(n, 3) += static_cast<Real>(g3(n * 3 + 2, 0));
+            });
+      }
     }
-    lc.msg_for_sym = msg_for_sym;
 
-    // Product basis: sym_contraction + linear + sc
-    auto ts0 = do_prof2 ? tic() : t0;
-    auto sc_out = IrrepTensor::alloc(ws, lp + ".scout", N, layer.product.irreps_out);
-    sym_contraction_fwd(sc_out, msg_for_sym, g.species, layer.product);
-    if (do_prof2) std::cerr << "  [P2] L" << li << " sym_fwd=" << toc_ms(ts0) << " ms\n";
-
-    auto nf_next = IrrepTensor::alloc(ws, lp + ".nf", N, layer.product.linear.out);
-    equiv_linear_fwd(nf_next, sc_out, layer.product.linear, false);
-    if (layer.product.use_sc && is_residual) add_irrep_tensors(nf_next, sc);
+    // 1-cutoff mode exchange: halo-exchange owned node_feats -> 1-hop ghosts before next layer!
+    if (need_halo) {
+      irrep_nodes_forward(ws, nf_next, n_own, g.node_exchange);
+    }
 
     node_feats = nf_next;
-    node_feats_list.push_back(node_feats);
-
-    // Energy readout
-    auto ro_out = readout_fwd(ws, lp + ".ro", node_feats, layer.readout,
-                              compute_forces ? &lc.ro_cache : nullptr);
-    {
-      auto re = ro_out.groups[0];
-      Kokkos::parallel_for(
-          "mp::acc_es", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
-            node_es_acc(n) += static_cast<Real>(re(n, 0));
-          });
-    }
-
-    // Spin-charge density source head (PolarMACE only)
-    if (layer.has_lr_source) {
-      auto lr_out = IrrepTensor::alloc(ws, lp + ".lrs", N, layer.lr_source.out);
-      equiv_linear_fwd(lr_out, node_feats, layer.lr_source, false);
-      auto g0 = lr_out.groups[0];
-      auto g1 = lr_out.groups[1];
-      auto g2 = lr_out.groups[2];
-      auto g3 = lr_out.groups[3];
-      const bool zc = layer.lr_zero_charges;
-      Kokkos::parallel_for(
-          "mp::acc_q", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
-            if (!zc) q_a_raw(n, 0) += static_cast<Real>(g0(n, 0));
-            q_a_raw(n, 1) += static_cast<Real>(g1(n * 3 + 0, 0));
-            q_a_raw(n, 2) += static_cast<Real>(g1(n * 3 + 1, 0));
-            q_a_raw(n, 3) += static_cast<Real>(g1(n * 3 + 2, 0));
-            q_b_raw(n, 0) += static_cast<Real>(g2(n, 0));
-            q_b_raw(n, 1) += static_cast<Real>(g3(n * 3 + 0, 0));
-            q_b_raw(n, 2) += static_cast<Real>(g3(n * 3 + 1, 0));
-            q_b_raw(n, 3) += static_cast<Real>(g3(n * 3 + 2, 0));
-          });
-    }
+    node_feats_list.push_back(nf_out);
   }
 
   // Scale-shift interaction energy per graph + per-atom short-range energy (zero-atomic!)
@@ -2268,24 +2651,68 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
           total_e_graph(b) = e0_graph(b) + inter_e_graph(b);
         });
   } else {
-    features_mixed = IrrepTensor::alloc(ws, "mp:fmix", N, pol.feature_mixer[0].out, true);
-    for (int li = 0; li < m.num_interactions; ++li) {
-      equiv_linear_fwd(features_mixed, node_feats_list[li], pol.feature_mixer[li], true);
+    // Polar Block runs strictly on NP = n_own owned atoms (ZERO ghost compute!)
+    features_mixed = IrrepTensor::alloc(ws, "mp:fmix", NP, pol.feature_mixer[0].out, true);
+    if (NP > 0) {
+      for (int li = 0; li < m.num_interactions; ++li) {
+        equiv_linear_fwd(features_mixed, slice_nodes(node_feats_list[li], NP),
+                         pol.feature_mixer[li], true);
+      }
     }
 
-    auto fukui0_ir = readout_fwd(ws, "mp:fukui0", node_feats_list.back(), pol.fukui_source_map,
-                                 compute_forces ? &fukui0_ro_cache : nullptr);
+    auto fukui0_ir =
+        (NP > 0) ? readout_fwd(ws, "mp:fukui0", slice_nodes(node_feats_list.back(), NP),
+                               pol.fukui_source_map, compute_forces ? &fukui0_ro_cache : nullptr)
+                 : IrrepTensor::alloc(ws, "mp:fukui0", 0, pol.fukui_source_map.linear_2.out);
 
-    q_a = ws.r2("mp:qa_0", N, 4);
-    q_b = ws.r2("mp:qb_0", N, 4);
+    q_a = ws.r2("mp:qa_0", NP, 4);
+    q_b = ws.r2("mp:qb_0", NP, 4);
     fukui_equilibrate_fwd(ws, "mp:eq0", q_a, q_b, q_a_raw, q_b_raw, fukui0_ir.groups[0], g,
                           kg.atom_offsets, d_ta, d_tb, equil0);
 
     q_a_0 = q_a;
     q_b_0 = q_b;
 
-    RView2D barycenter = ws.r2("mp:bary", B, 3);
-    {
+    RView2D barycenter = ws.r2("mp:bary", B, 3, true);
+    if (dist) {
+      if (dist_has_efield) {
+        double b_h[3] = {0.0, 0.0, 0.0};
+        if (n_own > 0) {
+          RView1D d_b3 = ws.r1("mp:bary_red", 3);
+          auto pos = g.positions;
+          const int tsz = graph_team_size(1);
+          Kokkos::parallel_for(
+              "mp::bary_red", TeamPolicy(1, tsz),
+              KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                Sum3D s;
+                Kokkos::parallel_reduce(
+                    Kokkos::TeamThreadRange(team, 0, n_own),
+                    [&](const int i, Sum3D& loc) {
+                      loc.v[0] += pos(i, 0);
+                      loc.v[1] += pos(i, 1);
+                      loc.v[2] += pos(i, 2);
+                    },
+                    s);
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                  d_b3(0) = s.v[0];
+                  d_b3(1) = s.v[1];
+                  d_b3(2) = s.v[2];
+                });
+              });
+          Kokkos::deep_copy(Kokkos::View<double*, HostSpace, Kokkos::MemoryUnmanaged>(b_h, 3), d_b3);
+        }
+        g.polar_comm->allreduce_sum_host(b_h, 3);
+        const int ng = g.polar_comm->global_n_atoms();
+        const double inv = (ng > 0) ? (1.0 / static_cast<double>(ng)) : 0.0;
+        const double bx = b_h[0] * inv, by = b_h[1] * inv, bz = b_h[2] * inv;
+        Kokkos::parallel_for(
+            "mp::bary_set", RangePolicy(0, 1), KOKKOS_LAMBDA(int) {
+              barycenter(0, 0) = bx;
+              barycenter(0, 1) = by;
+              barycenter(0, 2) = bz;
+            });
+      }
+    } else {
       auto aoff = kg.atom_offsets;
       auto pos = g.positions;
       const int tsz = graph_team_size(B);
@@ -2313,7 +2740,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
 
     const int n_steps = pol.num_recursion_steps;
     step_caches.resize(n_steps);
-    pot_ir = IrrepTensor::alloc(ws, "mp:pot_init", N, pol.potential_irreps, true);
+    pot_ir = IrrepTensor::alloc(ws, "mp:pot_init", NP, pol.potential_irreps, true);
     final_fukui = equil0.f_norm;
 
     for (int st = 0; st < n_steps; ++st) {
@@ -2323,107 +2750,113 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       sc.q_a_in = q_a;
       sc.q_b_in = q_b;
 
-      RView2D fa = ws.r2(sp + ".fa", N, field_dim);
-      RView2D fb = ws.r2(sp + ".fb", N, field_dim);
-      gto_features_fwd(ws, fa, q_a, g, kg, pol);
-      gto_features_fwd(ws, fb, q_b, g, kg, pol);
+      RView2D fa = ws.r2(sp + ".fa", NP, field_dim);
+      RView2D fb = ws.r2(sp + ".fb", NP, field_dim);
+      gto_features_fwd(ws, fa, q_a, g, kg, pol, compute_forces ? (st * 2 + 0) : -1);
+      gto_features_fwd(ws, fb, q_b, g, kg, pol, compute_forces ? (st * 2 + 1) : -1);
 
-      {
-        auto pos = g.positions;
-        auto batch = g.batch;
-        auto ext_m = pol.d_external_field_matrix;
-        auto norms = pol.d_field_feature_norms;
-        Kokkos::parallel_for(
-            "mp::ext_norm", RangePolicy(0, N), KOKKOS_LAMBDA(const int i) {
-              const int b = batch(i);
-              const double ex = d_ef(b, 0), ey = d_ef(b, 1), ez = d_ef(b, 2);
-              const double v_disp = (pos(i, 0) - barycenter(b, 0)) * ex +
-                                    (pos(i, 1) - barycenter(b, 1)) * ey +
-                                    (pos(i, 2) - barycenter(b, 2)) * ez;
-              const double nf[4] = {v_disp, ez, ex, ey};
-              for (int d = 0; d < field_dim; ++d) {
-                double he = 0.0;
-                for (int f = 0; f < 4; ++f) he += ext_m(d, f) * nf[f];
-                he *= 0.5;
-                const double inv_n = 1.0 / norms(d);
-                fa(i, d) = (fa(i, d) + he) * inv_n;
-                fb(i, d) = (fb(i, d) + he) * inv_n;
-              }
-            });
+      RView2D qa_pre = ws.r2(sp + ".qa_pre", NP, 4);
+      RView2D qb_pre = ws.r2(sp + ".qb_pre", NP, 4);
+      View2D upd_fk;
+
+      if (NP > 0) {
+        {
+          auto pos = g.positions;
+          auto batch = g.batch;
+          auto ext_m = pol.d_external_field_matrix;
+          auto norms = pol.d_field_feature_norms;
+          Kokkos::parallel_for(
+              "mp::ext_norm", RangePolicy(0, NP), KOKKOS_LAMBDA(const int i) {
+                const int b = batch(i);
+                const double ex = d_ef(b, 0), ey = d_ef(b, 1), ez = d_ef(b, 2);
+                const double v_disp = (pos(i, 0) - barycenter(b, 0)) * ex +
+                                      (pos(i, 1) - barycenter(b, 1)) * ey +
+                                      (pos(i, 2) - barycenter(b, 2)) * ez;
+                const double nf[4] = {v_disp, ez, ex, ey};
+                for (int d = 0; d < field_dim; ++d) {
+                  double he = 0.0;
+                  for (int f = 0; f < 4; ++f) he += ext_m(d, f) * nf[f];
+                  he *= 0.5;
+                  const double inv_n = 1.0 / norms(d);
+                  fa(i, d) = (fa(i, d) + he) * inv_n;
+                  fb(i, d) = (fb(i, d) + he) * inv_n;
+                }
+              });
+        }
+
+        pot_ir = IrrepTensor::alloc(ws, sp + ".pot_ir", NP, pol.potential_irreps);
+        pack_pot_to_ir(pot_ir, fa, fb, n_sig);
+        sc.pot_ir = pot_ir;
+
+        auto q_ir = IrrepTensor::alloc(ws, sp + ".q_ir", NP, pol.charges_irreps);
+        pack_charges_to_ir(q_ir, q_a, q_b);
+        sc.q_ir = q_ir;
+
+        auto mixed = IrrepTensor::alloc(ws, sp + ".mix", NP, fu.pe_node_feats.out);
+        equiv_linear_fwd(mixed, pot_ir, fu.pe_potential, false);
+        equiv_linear_fwd(mixed, features_mixed, fu.pe_node_feats, true);
+        equiv_linear_fwd(mixed, q_ir, fu.pe_charge, true);
+        sc.mixed_feats = mixed;
+
+        auto invar_ir = IrrepTensor::alloc(ws, sp + ".invar", NP, fu.dot_products.out);
+        sparse_uvu_tp_fwd(ws, sp + ".dot", invar_ir, features_mixed, mixed, fu.dot_products,
+                          compute_forces ? &sc.dot_cache : nullptr);
+
+        const int C = fu.dot_products.out.groups[0].mul;
+        View2D cat_in = ws.n2(sp + ".cat", NP, 2 * C);
+        {
+          auto inv_g = invar_ir.groups[0];
+          auto stbl = fu.source_emb_table;
+          auto spec = g.species;
+          Kokkos::parallel_for(
+              "mp::fu_cat", RangePolicy(0, NP * C), KOKKOS_LAMBDA(const int idx) {
+                const int n = idx / C;
+                const int c = idx % C;
+                cat_in(n, c) = inv_g(n, c);
+                cat_in(n, C + c) = stbl(spec(n), c);
+              });
+        }
+
+        View2D nonlin_out = radial_mlp_fwd(ws, sp + ".mlp", cat_in, fu.nonlinearity,
+                                           compute_forces ? &sc.nonlin_mlp : nullptr);
+        sc.nonlin_out = nonlin_out;
+
+        IrrepTensor nonlin_ir;
+        nonlin_ir.n_nodes = NP;
+        nonlin_ir.spec = fu.tp_out.in2;
+        nonlin_ir.groups = {nonlin_out};
+
+        auto new_feats = IrrepTensor::alloc(ws, sp + ".newf", NP, fu.tp_out.out);
+        sparse_uvu_tp_fwd(ws, sp + ".tpo", new_feats, features_mixed, nonlin_ir, fu.tp_out,
+                          compute_forces ? &sc.tpo_cache : nullptr);
+
+        auto upd_out = readout_fwd(ws, sp + ".ro", new_feats, fu.readout,
+                                   compute_forces ? &sc.ro_cache : nullptr);
+        upd_fk = upd_out.groups[4];
+        {
+          auto g0 = upd_out.groups[0];
+          auto g1 = upd_out.groups[1];
+          auto g2 = upd_out.groups[2];
+          auto g3 = upd_out.groups[3];
+          Kokkos::parallel_for(
+              "mp::add_dq", RangePolicy(0, NP), KOKKOS_LAMBDA(const int n) {
+                qa_pre(n, 0) = q_a(n, 0) + static_cast<Real>(g0(n, 0));
+                qa_pre(n, 1) = q_a(n, 1) + static_cast<Real>(g1(n * 3 + 0, 0));
+                qa_pre(n, 2) = q_a(n, 2) + static_cast<Real>(g1(n * 3 + 1, 0));
+                qa_pre(n, 3) = q_a(n, 3) + static_cast<Real>(g1(n * 3 + 2, 0));
+                qb_pre(n, 0) = q_b(n, 0) + static_cast<Real>(g2(n, 0));
+                qb_pre(n, 1) = q_b(n, 1) + static_cast<Real>(g3(n * 3 + 0, 0));
+                qb_pre(n, 2) = q_b(n, 2) + static_cast<Real>(g3(n * 3 + 1, 0));
+                qb_pre(n, 3) = q_b(n, 3) + static_cast<Real>(g3(n * 3 + 2, 0));
+              });
+        }
+      } else {
+        upd_fk = ws.n2(sp + ".updfk", 0, 2);
       }
 
-      pot_ir = IrrepTensor::alloc(ws, sp + ".pot_ir", N, pol.potential_irreps);
-      pack_pot_to_ir(pot_ir, fa, fb, n_sig);
-      sc.pot_ir = pot_ir;
-
-      auto q_ir = IrrepTensor::alloc(ws, sp + ".q_ir", N, pol.charges_irreps);
-      pack_charges_to_ir(q_ir, q_a, q_b);
-      sc.q_ir = q_ir;
-
-      auto mixed = IrrepTensor::alloc(ws, sp + ".mix", N, fu.pe_node_feats.out);
-      equiv_linear_fwd(mixed, pot_ir, fu.pe_potential, false);
-      equiv_linear_fwd(mixed, features_mixed, fu.pe_node_feats, true);
-      equiv_linear_fwd(mixed, q_ir, fu.pe_charge, true);
-      sc.mixed_feats = mixed;
-
-      auto invar_ir = IrrepTensor::alloc(ws, sp + ".invar", N, fu.dot_products.out);
-      sparse_uvu_tp_fwd(ws, sp + ".dot", invar_ir, features_mixed, mixed, fu.dot_products,
-                        compute_forces ? &sc.dot_cache : nullptr);
-
-      const int C = fu.dot_products.out.groups[0].mul;
-      View2D cat_in = ws.n2(sp + ".cat", N, 2 * C);
-      {
-        auto inv_g = invar_ir.groups[0];
-        auto stbl = fu.source_emb_table;
-        auto spec = g.species;
-        Kokkos::parallel_for(
-            "mp::fu_cat", RangePolicy(0, N * C), KOKKOS_LAMBDA(const int idx) {
-              const int n = idx / C;
-              const int c = idx % C;
-              cat_in(n, c) = inv_g(n, c);
-              cat_in(n, C + c) = stbl(spec(n), c);
-            });
-      }
-
-      View2D nonlin_out = radial_mlp_fwd(ws, sp + ".mlp", cat_in, fu.nonlinearity,
-                                         compute_forces ? &sc.nonlin_mlp : nullptr);
-      sc.nonlin_out = nonlin_out;
-
-      IrrepTensor nonlin_ir;
-      nonlin_ir.n_nodes = N;
-      nonlin_ir.spec = fu.tp_out.in2;
-      nonlin_ir.groups = {nonlin_out};
-
-      auto new_feats = IrrepTensor::alloc(ws, sp + ".newf", N, fu.tp_out.out);
-      sparse_uvu_tp_fwd(ws, sp + ".tpo", new_feats, features_mixed, nonlin_ir, fu.tp_out,
-                        compute_forces ? &sc.tpo_cache : nullptr);
-
-      auto upd_out = readout_fwd(ws, sp + ".ro", new_feats, fu.readout,
-                                 compute_forces ? &sc.ro_cache : nullptr);
-
-      RView2D qa_pre = ws.r2(sp + ".qa_pre", N, 4);
-      RView2D qb_pre = ws.r2(sp + ".qb_pre", N, 4);
-      {
-        auto g0 = upd_out.groups[0];
-        auto g1 = upd_out.groups[1];
-        auto g2 = upd_out.groups[2];
-        auto g3 = upd_out.groups[3];
-        Kokkos::parallel_for(
-            "mp::add_dq", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
-              qa_pre(n, 0) = q_a(n, 0) + static_cast<Real>(g0(n, 0));
-              qa_pre(n, 1) = q_a(n, 1) + static_cast<Real>(g1(n * 3 + 0, 0));
-              qa_pre(n, 2) = q_a(n, 2) + static_cast<Real>(g1(n * 3 + 1, 0));
-              qa_pre(n, 3) = q_a(n, 3) + static_cast<Real>(g1(n * 3 + 2, 0));
-              qb_pre(n, 0) = q_b(n, 0) + static_cast<Real>(g2(n, 0));
-              qb_pre(n, 1) = q_b(n, 1) + static_cast<Real>(g3(n * 3 + 0, 0));
-              qb_pre(n, 2) = q_b(n, 2) + static_cast<Real>(g3(n * 3 + 1, 0));
-              qb_pre(n, 3) = q_b(n, 3) + static_cast<Real>(g3(n * 3 + 2, 0));
-            });
-      }
-
-      RView2D qa_next = ws.r2(sp + ".qa_out", N, 4);
-      RView2D qb_next = ws.r2(sp + ".qb_out", N, 4);
-      fukui_equilibrate_fwd(ws, sp + ".eq", qa_next, qb_next, qa_pre, qb_pre, upd_out.groups[4],
+      RView2D qa_next = ws.r2(sp + ".qa_out", NP, 4);
+      RView2D qb_next = ws.r2(sp + ".qb_out", NP, 4);
+      fukui_equilibrate_fwd(ws, sp + ".eq", qa_next, qb_next, qa_pre, qb_pre, upd_fk,
                             g, kg.atom_offsets, d_ta, d_tb, sc.equil);
       q_a = qa_next;
       q_b = qb_next;
@@ -2432,40 +2865,41 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
 
     le_graph = ws.r1("mp:le_g", B, true);
     View2D le_node;
-    if (pol.add_local_electron_energy) {
+    if (pol.add_local_electron_energy && NP > 0) {
       const auto& le = pol.local_electron_energy;
-      RView2D qa_sum = ws.r2("mp:le_qas", N, 4);
-      RView2D qb_sum = ws.r2("mp:le_qbs", N, 4);
+      RView2D qa_sum = ws.r2("mp:le_qas", NP, 4);
+      RView2D qb_sum = ws.r2("mp:le_qbs", NP, 4);
       Kokkos::parallel_for(
-          "mp::le_qsum", RangePolicy(0, N * 4), KOKKOS_LAMBDA(const int idx) {
+          "mp::le_qsum", RangePolicy(0, NP * 4), KOKKOS_LAMBDA(const int idx) {
             const int n = idx / 4, k = idx % 4;
             qa_sum(n, k) = q_a(n, k) + q_a_0(n, k);
             qb_sum(n, k) = q_b(n, k) + q_b_0(n, k);
           });
-      auto q_sum_ir = IrrepTensor::alloc(ws, "mp:le_qir", N, pol.charges_irreps);
+      auto q_sum_ir = IrrepTensor::alloc(ws, "mp:le_qir", NP, pol.charges_irreps);
       pack_charges_to_ir(q_sum_ir, qa_sum, qb_sum);
 
-      le_q_up = IrrepTensor::alloc(ws, "mp:le_qup", N, le.linear_up_q.out);
+      le_q_up = IrrepTensor::alloc(ws, "mp:le_qup", NP, le.linear_up_q.out);
       equiv_linear_fwd(le_q_up, q_sum_ir, le.linear_up_q, false);
 
-      le_v_up = IrrepTensor::alloc(ws, "mp:le_vup", N, le.linear_up_v.out);
+      le_v_up = IrrepTensor::alloc(ws, "mp:le_vup", NP, le.linear_up_v.out);
       equiv_linear_fwd(le_v_up, pot_ir, le.linear_up_v, false);
 
-      auto dq_ir = IrrepTensor::alloc(ws, "mp:le_dq", N, le.dot_products_q.out);
-      sparse_uvu_tp_fwd(ws, "mp:le_dotq", dq_ir, node_feats_list.back(), le_q_up, le.dot_products_q,
+      auto nf_last_p = slice_nodes(node_feats_list.back(), NP);
+      auto dq_ir = IrrepTensor::alloc(ws, "mp:le_dq", NP, le.dot_products_q.out);
+      sparse_uvu_tp_fwd(ws, "mp:le_dotq", dq_ir, nf_last_p, le_q_up, le.dot_products_q,
                         compute_forces ? &le_dotq_cache : nullptr);
 
-      auto dv_ir = IrrepTensor::alloc(ws, "mp:le_dv", N, le.dot_products_v.out);
-      sparse_uvu_tp_fwd(ws, "mp:le_dotv", dv_ir, node_feats_list.back(), le_v_up, le.dot_products_v,
+      auto dv_ir = IrrepTensor::alloc(ws, "mp:le_dv", NP, le.dot_products_v.out);
+      sparse_uvu_tp_fwd(ws, "mp:le_dotv", dv_ir, nf_last_p, le_v_up, le.dot_products_v,
                         compute_forces ? &le_dotv_cache : nullptr);
 
       const int C = le.dot_products_q.out.groups[0].mul;
-      View2D le_cat = ws.n2("mp:le_cat", N, 2 * C);
+      View2D le_cat = ws.n2("mp:le_cat", NP, 2 * C);
       {
         auto gq = dq_ir.groups[0];
         auto gv = dv_ir.groups[0];
         Kokkos::parallel_for(
-            "mp::le_cat", RangePolicy(0, N * C), KOKKOS_LAMBDA(const int idx) {
+            "mp::le_cat", RangePolicy(0, NP * C), KOKKOS_LAMBDA(const int idx) {
               const int n = idx / C, c = idx % C;
               le_cat(n, c) = gq(n, c);
               le_cat(n, C + c) = gv(n, c);
@@ -2487,20 +2921,20 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
           });
     }
 
-    q_tot = ws.r2("mp:q_tot", N, 4);
-    s_tot = ws.r2("mp:s_tot", N, 4);
-    Kokkos::parallel_for(
-        "mp::qs_tot", RangePolicy(0, N * 4), KOKKOS_LAMBDA(const int idx) {
+    q_tot = ws.r2("mp:q_tot", NP, 4);
+    s_tot = ws.r2("mp:s_tot", NP, 4);
+    if (NP > 0) Kokkos::parallel_for(
+        "mp::qs_tot", RangePolicy(0, NP * 4), KOKKOS_LAMBDA(const int idx) {
           const int n = idx / 4, k = idx % 4;
           q_tot(n, k) = q_a(n, k) + q_b(n, k);
           s_tot(n, k) = q_a(n, k) - q_b(n, k);
         });
 
     elec_e_graph = ws.r1("mp:elec_e", B, true);
-    gto_energy_fwd(ws, elec_e_graph, q_tot, g, kg, pol);
+    gto_energy_fwd(ws, elec_e_graph, q_tot, g, kg, pol, per_atom_energy);
 
-    dipole_graph = ws.r2("mp:dip", B, 3);
-    {
+    dipole_graph = ws.r2("mp:dip", B, 3, true);
+    if (NP > 0) {
       auto pos = g.positions;
       auto aoff = kg.atom_offsets;
       const int tsz = graph_team_size(B);
@@ -2527,18 +2961,16 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
           total_e_graph(b) = e0_graph(b) + inter_e_graph(b) + le_graph(b) + elec_e_graph(b) + ext_e;
         });
 
-    // Fold polar energy terms into per_atom_energy so sum_n per_atom_energy(n) == total_e_graph(b).
-    {
+    // Fold local electron + external-field dipole energy into owned per_atom_energy
+    // (electrostatic per-atom share E_kspace/N_global - E_self_i was folded in gto_energy_fwd).
+    if (NP > 0) {
       auto pos = g.positions;
       auto batch = g.batch;
-      auto aoff = kg.atom_offsets;
       const bool has_le = pol.add_local_electron_energy;
       Kokkos::parallel_for(
-          "mp::pa_e_pol", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
+          "mp::pa_e_pol", RangePolicy(0, NP), KOKKOS_LAMBDA(const int n) {
             const int b = batch(n);
-            const int na_b = aoff(b + 1) - aoff(b);
-            double de = (na_b > 0) ? (static_cast<double>(elec_e_graph(b)) / double(na_b)) : 0.0;
-            if (has_le) de += static_cast<double>(le_node(n, 0));
+            double de = has_le ? static_cast<double>(le_node(n, 0)) : 0.0;
             de += d_ef(b, 0) * (q_tot(n, 0) * pos(n, 0) + q_tot(n, 3)) +
                   d_ef(b, 1) * (q_tot(n, 0) * pos(n, 1) + q_tot(n, 1)) +
                   d_ef(b, 2) * (q_tot(n, 0) * pos(n, 2) + q_tot(n, 2));
@@ -2559,10 +2991,10 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     d_pos = ws.r2("mp:d_pos", N, 3, true);
     d_strain = ws.r2("mp:d_strain", B, 6, true);
     if (compute_atom_virial) atom_virial = ws.r2("mp:atom_v", N, 6, E == 0);
-    // Allocate accumulated gradients on node_feats_list[li]
+    // Allocate accumulated gradients on node_feats_list[li] (N_out nodes!)
     std::vector<IrrepTensor> d_nf_list(m.num_interactions);
     for (int li = 0; li < m.num_interactions; ++li) {
-      d_nf_list[li] = IrrepTensor::alloc(ws, "mp:dnf_" + std::to_string(li), N,
+      d_nf_list[li] = IrrepTensor::alloc(ws, "mp:dnf_" + std::to_string(li), N_out,
                                          node_feats_list[li].spec, true);
     }
 
@@ -2570,22 +3002,22 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     IrrepTensor d_lrs_ir;
 
     if (m.has_polar) {
-      RView2D d_qa = ws.r2("mp:d_qa", N, 4, true);
-      RView2D d_qb = ws.r2("mp:d_qb", N, 4, true);
-      RView2D d_qa_0 = ws.r2("mp:d_qa_0", N, 4, true);
-      RView2D d_qb_0 = ws.r2("mp:d_qb_0", N, 4, true);
-      RView2D d_qtot = ws.r2("mp:d_qtot", N, 4, true);
+      RView2D d_qa = ws.r2("mp:d_qa", NP, 4, true);
+      RView2D d_qb = ws.r2("mp:d_qb", NP, 4, true);
+      RView2D d_qa_0 = ws.r2("mp:d_qa_0", NP, 4, true);
+      RView2D d_qb_0 = ws.r2("mp:d_qb_0", NP, 4, true);
+      RView2D d_qtot = ws.r2("mp:d_qtot", NP, 4, true);
 
-      // 7.1 Coulomb energy backward
-      gto_energy_bwd(ws, d_qtot, d_pos, d_strain, q_tot, g, kg, pol);
+      // 7.1 Coulomb energy backward (reuses global spec_q from gto_energy_fwd in smooth-PME!)
+      gto_energy_bwd(ws, d_qtot, d_pos, d_strain, q_tot, g, kg, pol, /*reuse_fwd_spec=*/true);
 
-      // 7.2 External field . dipole backward
-      {
+      // 7.2 External field . dipole backward (owned atoms only)
+      if (NP > 0) {
         auto pos = g.positions;
         auto batch = g.batch;
         auto is_pbc = kg.graph_is_pbc;
         Kokkos::parallel_for(
-            "mp::ext_dip_bwd", RangePolicy(0, N), KOKKOS_LAMBDA(const int i) {
+            "mp::ext_dip_bwd", RangePolicy(0, NP), KOKKOS_LAMBDA(const int i) {
               const int b = batch(i);
               const double ex = d_ef(b, 0), ey = d_ef(b, 1), ez = d_ef(b, 2);
               d_qtot(i, 0) += ex * pos(i, 0) + ey * pos(i, 1) + ez * pos(i, 2);
@@ -2608,48 +3040,51 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
             });
       }
 
-      Kokkos::parallel_for(
-          "mp::split_dqtot", RangePolicy(0, N * 4), KOKKOS_LAMBDA(const int idx) {
+      if (NP > 0) Kokkos::parallel_for(
+          "mp::split_dqtot", RangePolicy(0, NP * 4), KOKKOS_LAMBDA(const int idx) {
             const int n = idx / 4, k = idx % 4;
             d_qa(n, k) = d_qtot(n, k);
             d_qb(n, k) = d_qtot(n, k);
           });
 
-      auto d_fmix = IrrepTensor::alloc(ws, "mp:dfmix", N, features_mixed.spec, true);
+      auto d_fmix = IrrepTensor::alloc(ws, "mp:dfmix", NP, features_mixed.spec, true);
 
-      // 7.3 Local electron energy backward
-      auto d_pot_last = IrrepTensor::alloc(ws, "mp:dpot_last", N, pol.potential_irreps, true);
-      if (pol.add_local_electron_energy) {
+      // 7.3 Local electron energy backward (strictly on NP owned atoms)
+      auto d_pot_last = IrrepTensor::alloc(ws, "mp:dpot_last", NP, pol.potential_irreps, true);
+      if (pol.add_local_electron_energy && NP > 0) {
         const auto& le = pol.local_electron_energy;
-        View2D d_le_node = ws.n2("mp:dle_node", N, 1);
+        View2D d_le_node = ws.n2("mp:dle_node", NP, 1);
         Kokkos::deep_copy(ExecSpace(), d_le_node, Net(1));
         View2D d_le_cat = radial_mlp_bwd(ws, "mp:dle_mlp", d_le_node, le.mlp, le_mlp_cache);
 
         const int C = le.dot_products_q.out.groups[0].mul;
-        auto d_dq_ir = IrrepTensor::alloc(ws, "mp:dle_dq", N, le.dot_products_q.out);
-        auto d_dv_ir = IrrepTensor::alloc(ws, "mp:dle_dv", N, le.dot_products_v.out);
+        auto d_dq_ir = IrrepTensor::alloc(ws, "mp:dle_dq", NP, le.dot_products_q.out);
+        auto d_dv_ir = IrrepTensor::alloc(ws, "mp:dle_dv", NP, le.dot_products_v.out);
         {
           auto gq = d_dq_ir.groups[0];
           auto gv = d_dv_ir.groups[0];
           Kokkos::parallel_for(
-              "mp::le_uncat", RangePolicy(0, N * C), KOKKOS_LAMBDA(const int idx) {
+              "mp::le_uncat", RangePolicy(0, NP * C), KOKKOS_LAMBDA(const int idx) {
                 const int n = idx / C, c = idx % C;
                 gq(n, c) = d_le_cat(n, c);
                 gv(n, c) = d_le_cat(n, C + c);
               });
         }
 
-        auto d_q_up = IrrepTensor::alloc(ws, "mp:dle_dqup", N, le_q_up.spec, true);
-        sparse_uvu_tp_bwd(ws, "mp:dle_dotq", d_nf_list.back(), d_q_up, d_dq_ir,
-                          node_feats_list.back(), le_q_up, le.dot_products_q, true, false,
+        auto d_nf_last_p = slice_nodes(d_nf_list.back(), NP);
+        auto nf_last_p = slice_nodes(node_feats_list.back(), NP);
+
+        auto d_q_up = IrrepTensor::alloc(ws, "mp:dle_dqup", NP, le_q_up.spec, true);
+        sparse_uvu_tp_bwd(ws, "mp:dle_dotq", d_nf_last_p, d_q_up, d_dq_ir,
+                          nf_last_p, le_q_up, le.dot_products_q, true, false,
                           &le_dotq_cache);
 
-        auto d_v_up = IrrepTensor::alloc(ws, "mp:dle_dvup", N, le_v_up.spec, true);
-        sparse_uvu_tp_bwd(ws, "mp:dle_dotv", d_nf_list.back(), d_v_up, d_dv_ir,
-                          node_feats_list.back(), le_v_up, le.dot_products_v, true, false,
+        auto d_v_up = IrrepTensor::alloc(ws, "mp:dle_dvup", NP, le_v_up.spec, true);
+        sparse_uvu_tp_bwd(ws, "mp:dle_dotv", d_nf_last_p, d_v_up, d_dv_ir,
+                          nf_last_p, le_v_up, le.dot_products_v, true, false,
                           &le_dotv_cache);
 
-        auto d_qsum_ir = IrrepTensor::alloc(ws, "mp:dle_dqsum", N, pol.charges_irreps);
+        auto d_qsum_ir = IrrepTensor::alloc(ws, "mp:dle_dqsum", NP, pol.charges_irreps);
         equiv_linear_bwd(d_qsum_ir, d_q_up, le.linear_up_q, false);
         unpack_charges_grad_acc(d_qa, d_qb, d_qsum_ir);
         unpack_charges_grad_acc(d_qa_0, d_qb_0, d_qsum_ir);
@@ -2664,74 +3099,133 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
         const auto& sc = step_caches[st];
         const std::string sp = "BS";
 
-        RView2D d_qa_pre = ws.r2(sp + ".dqa_pre", N, 4);
-        RView2D d_qb_pre = ws.r2(sp + ".dqb_pre", N, 4);
-        auto d_upd_out = IrrepTensor::alloc(ws, sp + ".dupd", N, fu.readout.linear_2.out);
-        fukui_equilibrate_bwd(d_qa_pre, d_qb_pre, d_upd_out.groups[4], d_qa, d_qb, g,
+        RView2D d_qa_pre = ws.r2(sp + ".dqa_pre", NP, 4);
+        RView2D d_qb_pre = ws.r2(sp + ".dqb_pre", NP, 4);
+        auto d_upd_out = IrrepTensor::alloc(ws, sp + ".dupd", NP, fu.readout.linear_2.out);
+        fukui_equilibrate_bwd(ws, d_qa_pre, d_qb_pre, d_upd_out.groups[4], d_qa, d_qb, g,
                               kg.atom_offsets, sc.equil);
 
-        pack_charges_to_ir(d_upd_out, d_qa_pre, d_qb_pre);
+        RView2D d_fa = ws.r2(sp + ".dfa", NP, field_dim);
+        RView2D d_fb = ws.r2(sp + ".dfb", NP, field_dim);
+        RView1D d_vdisp = ws.r1(sp + ".dvdisp", NP);
+        IrrepTensor d_q_ir;
 
-        auto d_new_feats = IrrepTensor::alloc(ws, sp + ".dnewf", N, fu.tp_out.out);
-        readout_bwd(ws, sp + ".ro", d_new_feats, d_upd_out, fu.readout, sc.ro_cache, false);
+        if (NP > 0) {
+          pack_charges_to_ir(d_upd_out, d_qa_pre, d_qb_pre);
 
-        IrrepTensor nonlin_ir;
-        nonlin_ir.n_nodes = N;
-        nonlin_ir.spec = fu.tp_out.in2;
-        nonlin_ir.groups = {sc.nonlin_out};
-        auto d_nonlin_ir = IrrepTensor::alloc(ws, sp + ".dnonl", N, fu.tp_out.in2);
-        sparse_uvu_tp_bwd(ws, sp + ".tpo", d_fmix, d_nonlin_ir, d_new_feats, features_mixed,
-                          nonlin_ir, fu.tp_out, true, false, &sc.tpo_cache);
+          auto d_new_feats = IrrepTensor::alloc(ws, sp + ".dnewf", NP, fu.tp_out.out);
+          readout_bwd(ws, sp + ".ro", d_new_feats, d_upd_out, fu.readout, sc.ro_cache, false);
 
-        View2D d_cat = radial_mlp_bwd(ws, sp + ".mlp", d_nonlin_ir.groups[0], fu.nonlinearity,
-                                      sc.nonlin_mlp);
-        const int C = fu.dot_products.out.groups[0].mul;
-        auto d_invar_ir = IrrepTensor::alloc(ws, sp + ".dinvar", N, fu.dot_products.out);
-        {
-          auto dst = d_invar_ir.groups[0];
-          Kokkos::parallel_for(
-              "mp::fu_uncat", RangePolicy(0, N * C), KOKKOS_LAMBDA(const int idx) {
-                const int n = idx / C, c = idx % C;
-                dst(n, c) = d_cat(n, c);
-              });
+          IrrepTensor nonlin_ir;
+          nonlin_ir.n_nodes = NP;
+          nonlin_ir.spec = fu.tp_out.in2;
+          nonlin_ir.groups = {sc.nonlin_out};
+          auto d_nonlin_ir = IrrepTensor::alloc(ws, sp + ".dnonl", NP, fu.tp_out.in2);
+          sparse_uvu_tp_bwd(ws, sp + ".tpo", d_fmix, d_nonlin_ir, d_new_feats, features_mixed,
+                            nonlin_ir, fu.tp_out, true, false, &sc.tpo_cache);
+
+          View2D d_cat = radial_mlp_bwd(ws, sp + ".mlp", d_nonlin_ir.groups[0], fu.nonlinearity,
+                                        sc.nonlin_mlp);
+          const int C = fu.dot_products.out.groups[0].mul;
+          auto d_invar_ir = IrrepTensor::alloc(ws, sp + ".dinvar", NP, fu.dot_products.out);
+          {
+            auto dst = d_invar_ir.groups[0];
+            Kokkos::parallel_for(
+                "mp::fu_uncat", RangePolicy(0, NP * C), KOKKOS_LAMBDA(const int idx) {
+                  const int n = idx / C, c = idx % C;
+                  dst(n, c) = d_cat(n, c);
+                });
+          }
+
+          auto d_mixed = IrrepTensor::alloc(ws, sp + ".dmix", NP, sc.mixed_feats.spec);
+          sparse_uvu_tp_bwd(ws, sp + ".dot", d_fmix, d_mixed, d_invar_ir, features_mixed,
+                            sc.mixed_feats, fu.dot_products, true, false, &sc.dot_cache);
+
+          equiv_linear_bwd(d_fmix, d_mixed, fu.pe_node_feats, true);
+
+          d_q_ir = IrrepTensor::alloc(ws, sp + ".dqir", NP, pol.charges_irreps);
+          equiv_linear_bwd(d_q_ir, d_mixed, fu.pe_charge, false);
+
+          auto d_pot_ir = IrrepTensor::alloc(ws, sp + ".dpot", NP, pol.potential_irreps);
+          equiv_linear_bwd(d_pot_ir, d_mixed, fu.pe_potential, false);
+          if (st == n_steps - 1) {
+            add_irrep_tensors(d_pot_ir, d_pot_last);
+          }
+
+          unpack_pot_grad(d_fa, d_fb, d_pot_ir, n_sig, false);
+
+          {
+            auto norms = pol.d_field_feature_norms;
+            auto ext_m = pol.d_external_field_matrix;
+            Kokkos::parallel_for(
+                "mp::ext_unnorm", RangePolicy(0, NP), KOKKOS_LAMBDA(const int i) {
+                  double dv = 0.0;
+                  for (int d = 0; d < field_dim; ++d) {
+                    const double inv_n = 1.0 / norms(d);
+                    d_fa(i, d) *= inv_n;
+                    d_fb(i, d) *= inv_n;
+                    dv += 0.5 * (d_fa(i, d) + d_fb(i, d)) * ext_m(d, 0);
+                  }
+                  d_vdisp(i) = dv;
+                });
+          }
         }
-
-        auto d_mixed = IrrepTensor::alloc(ws, sp + ".dmix", N, sc.mixed_feats.spec);
-        sparse_uvu_tp_bwd(ws, sp + ".dot", d_fmix, d_mixed, d_invar_ir, features_mixed,
-                          sc.mixed_feats, fu.dot_products, true, false, &sc.dot_cache);
-
-        equiv_linear_bwd(d_fmix, d_mixed, fu.pe_node_feats, true);
-
-        auto d_q_ir = IrrepTensor::alloc(ws, sp + ".dqir", N, pol.charges_irreps);
-        equiv_linear_bwd(d_q_ir, d_mixed, fu.pe_charge, false);
-
-        auto d_pot_ir = IrrepTensor::alloc(ws, sp + ".dpot", N, pol.potential_irreps);
-        equiv_linear_bwd(d_pot_ir, d_mixed, fu.pe_potential, false);
-        if (st == n_steps - 1) {
-          add_irrep_tensors(d_pot_ir, d_pot_last);
-        }
-
-        RView2D d_fa = ws.r2(sp + ".dfa", N, field_dim);
-        RView2D d_fb = ws.r2(sp + ".dfb", N, field_dim);
-        unpack_pot_grad(d_fa, d_fb, d_pot_ir, n_sig, false);
-
-        RView1D d_vdisp = ws.r1(sp + ".dvdisp", N);
-        {
-          auto norms = pol.d_field_feature_norms;
-          auto ext_m = pol.d_external_field_matrix;
-          Kokkos::parallel_for(
-              "mp::ext_unnorm", RangePolicy(0, N), KOKKOS_LAMBDA(const int i) {
-                double dv = 0.0;
-                for (int d = 0; d < field_dim; ++d) {
-                  const double inv_n = 1.0 / norms(d);
-                  d_fa(i, d) *= inv_n;
-                  d_fb(i, d) *= inv_n;
-                  dv += 0.5 * (d_fa(i, d) + d_fb(i, d)) * ext_m(d, 0);
-                }
-                d_vdisp(i) = dv;
-              });
-        }
-        {
+        if (dist) {
+          if (dist_has_efield) {
+            double sum_dv_h = 0.0;
+            const int tsz = graph_team_size(1);
+            if (n_own > 0) {
+              RView1D d_sdv = ws.r1("mp:sdv_red", 1);
+              Kokkos::parallel_for(
+                  "mp::ext_bary_red", TeamPolicy(1, tsz),
+                  KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                    double s = 0.0;
+                    Kokkos::parallel_reduce(
+                        Kokkos::TeamThreadRange(team, 0, n_own),
+                        [&](const int i, double& acc) { acc += d_vdisp(i); }, s);
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() { d_sdv(0) = s; });
+                  });
+              Kokkos::deep_copy(Kokkos::View<double*, HostSpace, Kokkos::MemoryUnmanaged>(&sum_dv_h, 1), d_sdv);
+            }
+            g.polar_comm->allreduce_sum_host(&sum_dv_h, 1);
+            const int ng = g.polar_comm->global_n_atoms();
+            const double mean_dv = (ng > 0) ? (sum_dv_h / static_cast<double>(ng)) : 0.0;
+            if (n_own > 0) {
+              auto pos = g.positions;
+              auto is_pbc = kg.graph_is_pbc;
+              Kokkos::parallel_for(
+                  "mp::ext_bary_bwd_dist", TeamPolicy(1, tsz),
+                  KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                    const double ex = d_ef(0, 0), ey = d_ef(0, 1), ez = d_ef(0, 2);
+                    const bool pbc_b = (is_pbc(0) != 0);
+                    Sum6D st;
+                    Kokkos::parallel_reduce(
+                        Kokkos::TeamThreadRange(team, 0, n_own),
+                        [&](const int i, Sum6D& loc) {
+                          const double c = d_vdisp(i) - mean_dv;
+                          const double fx = c * ex, fy = c * ey, fz = c * ez;
+                          d_pos(i, 0) += fx;
+                          d_pos(i, 1) += fy;
+                          d_pos(i, 2) += fz;
+                          if (pbc_b) {
+                            loc.v[0] += fx * pos(i, 0);
+                            loc.v[1] += fy * pos(i, 1);
+                            loc.v[2] += fz * pos(i, 2);
+                            loc.v[3] += 0.5 * (fx * pos(i, 1) + fy * pos(i, 0));
+                            loc.v[4] += 0.5 * (fx * pos(i, 2) + fz * pos(i, 0));
+                            loc.v[5] += 0.5 * (fy * pos(i, 2) + fz * pos(i, 1));
+                          }
+                        },
+                        st);
+                    if (pbc_b) {
+                      Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                        for (int k = 0; k < 6; ++k) d_strain(0, k) += st.v[k];
+                      });
+                    }
+                  });
+            }
+          }
+        } else if (NP > 0) {
           auto aoff = kg.atom_offsets;
           auto pos = g.positions;
           auto is_pbc = kg.graph_is_pbc;
@@ -2775,37 +3269,41 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
               });
         }
 
-        unpack_charges_grad_acc(d_qa_pre, d_qb_pre, d_q_ir);
-        gto_features_bwd(ws, d_qa_pre, d_pos, d_strain, d_fa, sc.q_a_in, g, kg, pol);
-        gto_features_bwd(ws, d_qb_pre, d_pos, d_strain, d_fb, sc.q_b_in, g, kg, pol);
+        if (NP > 0) unpack_charges_grad_acc(d_qa_pre, d_qb_pre, d_q_ir);
+        gto_features_bwd(ws, d_qa_pre, d_pos, d_strain, d_fa, sc.q_a_in, g, kg, pol, st * 2 + 0);
+        gto_features_bwd(ws, d_qb_pre, d_pos, d_strain, d_fb, sc.q_b_in, g, kg, pol, st * 2 + 1);
 
         d_qa = d_qa_pre;
         d_qb = d_qb_pre;
       }
 
       // 7.5 Initial Fukui equilibration & feature_mixer backward
-      Kokkos::parallel_for(
-          "mp::add_dq0", RangePolicy(0, N * 4), KOKKOS_LAMBDA(const int idx) {
+      if (NP > 0) Kokkos::parallel_for(
+          "mp::add_dq0", RangePolicy(0, NP * 4), KOKKOS_LAMBDA(const int idx) {
             const int n = idx / 4, k = idx % 4;
             d_qa(n, k) += d_qa_0(n, k);
             d_qb(n, k) += d_qb_0(n, k);
           });
 
-      d_qa_raw = ws.r2("mp:d_qa_raw", N, 4);
-      d_qb_raw = ws.r2("mp:d_qb_raw", N, 4);
-      auto d_fukui0_ir = IrrepTensor::alloc(ws, "mp:dfukui0", N, pol.fukui_source_map.linear_2.out);
-      fukui_equilibrate_bwd(d_qa_raw, d_qb_raw, d_fukui0_ir.groups[0], d_qa, d_qb, g,
+      d_qa_raw = ws.r2("mp:d_qa_raw", NP, 4);
+      d_qb_raw = ws.r2("mp:d_qb_raw", NP, 4);
+      auto d_fukui0_ir = IrrepTensor::alloc(ws, "mp:dfukui0", NP, pol.fukui_source_map.linear_2.out);
+      fukui_equilibrate_bwd(ws, d_qa_raw, d_qb_raw, d_fukui0_ir.groups[0], d_qa, d_qb, g,
                             kg.atom_offsets, equil0);
 
-      readout_bwd(ws, "mp:bfukui0", d_nf_list.back(), d_fukui0_ir, pol.fukui_source_map,
-                  fukui0_ro_cache, true);
+      if (NP > 0) {
+        auto d_nf_last_p = slice_nodes(d_nf_list.back(), NP);
+        readout_bwd(ws, "mp:bfukui0", d_nf_last_p, d_fukui0_ir, pol.fukui_source_map,
+                    fukui0_ro_cache, true);
 
-      for (int li = 0; li < m.num_interactions; ++li) {
-        equiv_linear_bwd(d_nf_list[li], d_fmix, pol.feature_mixer[li], true);
+        for (int li = 0; li < m.num_interactions; ++li) {
+          auto d_nf_li_p = slice_nodes(d_nf_list[li], NP);
+          equiv_linear_bwd(d_nf_li_p, d_fmix, pol.feature_mixer[li], true);
+        }
+
+        d_lrs_ir = IrrepTensor::alloc(ws, "mp:dlrs", NP, pol.charges_irreps);
+        pack_charges_to_ir(d_lrs_ir, d_qa_raw, d_qb_raw);
       }
-
-      d_lrs_ir = IrrepTensor::alloc(ws, "mp:dlrs", N, pol.charges_irreps);
-      pack_charges_to_ir(d_lrs_ir, d_qa_raw, d_qb_raw);
     }
 
     // 7.6 Backward through MACE Backbone layers (reverse order!)
@@ -2819,7 +3317,6 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     for (int li = m.num_interactions - 1; li >= 0; --li) {
       const auto& layer = m.layers[li];
       const auto& lc = layer_caches[li];
-      // Shared Workspace prefix "BL" across interaction layers cuts backward VRAM by 2-3x!
       const std::string lp = "BL";
 
       const bool is_residual =
@@ -2829,274 +3326,285 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       const bool has_post_skip = !is_residual;
 
       auto d_nf = d_nf_list[li];
-      if (li < m.num_interactions - 1) add_irrep_tensors(d_nf, d_nf_carry);
-
-      // 1) Energy readout backward (dE/d(node_es_i) = scale_per_species[spec(n)])
-      auto d_ro_out = IrrepTensor::alloc(
-          ws, lp + ".dro", N,
-          layer.readout.type == ReadoutBlock::Type::Linear ? layer.readout.linear.out
-                                                           : layer.readout.linear_2.out);
-      {
-        auto dro0 = d_ro_out.groups[0];
-        auto scale_sp = m.scale_per_species;
-        auto spec = g.species;
-        Kokkos::parallel_for(
-            "mp::dro_scale", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
-              dro0(n, 0) = (n_local < 0 || n < n_local) ? static_cast<Net>(scale_sp(spec(n))) : Net(0);
-            });
-      }
-      readout_bwd(ws, lp + ".ro", d_nf, d_ro_out, layer.readout, lc.ro_cache, true);
-
-      // 2) lr_source backward (PolarMACE only)
-      if (layer.has_lr_source) {
-        if (layer.lr_zero_charges) {
-          auto d_lrs_mod = IrrepTensor::alloc(ws, lp + ".dlrsm", N, pol.charges_irreps);
-          pack_charges_to_ir(d_lrs_mod, d_qa_raw, d_qb_raw);
-          Kokkos::deep_copy(ExecSpace(), d_lrs_mod.groups[0], Net(0));
-          equiv_linear_bwd(d_nf, d_lrs_mod, layer.lr_source, true);
-        } else {
-          equiv_linear_bwd(d_nf, d_lrs_ir, layer.lr_source, true);
-        }
-      }
-
-      // 3) Product basis backward: nf = prod.linear(sc_out) + (sc if use_sc)
-      auto d_sc_out = IrrepTensor::alloc(ws, lp + ".dscout", N, layer.product.linear.in);
-      equiv_linear_bwd(d_sc_out, d_nf, layer.product.linear, false);
-
-      auto d_msg_for_sym = IrrepTensor::alloc(ws, lp + ".dmsym", N, lc.msg_for_sym.spec);
-      auto tsb = do_prof2 ? tic() : t0;
-      sym_contraction_bwd(d_msg_for_sym, d_sc_out, lc.msg_for_sym, g.species, layer.product);
-      if (do_prof2) std::cerr << "  [P2] L" << li << " sym_bwd=" << toc_ms(tsb) << " ms\n";
-
-      // 4) Interaction post-conv backward -> d_msg_lin1 (and d_msg_pg if has_gate)
-      IrrepTensor d_msg_lin1 = IrrepTensor::alloc(ws, lp + ".dmlin1", N, layer.linear_1.out);
-      IrrepTensor d_msg_pg;
-
-      auto run_density_bwd = [&](const IrrepTensor& d_norm_out) {
-        View1D d_denom = ws.n1(lp + ".ddenom", N, true);
-        auto denom = lc.denom;
-        for (int grp = 0; grp < d_norm_out.spec.num_groups(); ++grp) {
-          auto dpg = d_norm_out.groups[grp];
-          auto dml = d_msg_lin1.groups[grp];
-          auto ml = lc.msg_lin1.groups[grp];
-          const int dim = d_norm_out.spec.groups[grp].dim();
-          const int mul = d_norm_out.spec.groups[grp].mul;
-          const int total_c = dim * mul;
-          Kokkos::parallel_for(
-              "mp::norm_bwd", TeamPolicy(N, kWarpSize),
-              KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
-                const int n = team.league_rank();
-                const Net inv_d = Net(1) / denom(n);
-                const Net inv_d2 = inv_d * inv_d;
-                Net acc = Net(0);
-                Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team, total_c),
-                    [&](const int idx, Net& loc) {
-                      const int m_i = idx / mul;
-                      const int c = idx % mul;
-                      const int row = n * dim + m_i;
-                      const Net g_val = dpg(row, c);
-                      dml(row, c) = g_val * inv_d;
-                      loc -= g_val * ml(row, c) * inv_d2;
-                    },
-                    acc);
-                Kokkos::single(Kokkos::PerTeam(team), [&]() { d_denom(n) += acc; });
-              });
-        }
-
-        const RadialSpline* dn_sp = active_dens_spline(li);
-        if (dn_sp) {
-          const Net beta = static_cast<Net>(layer.beta);
-          auto dst = g.edge_dst;
-          auto edist = g.edge_dist;
-          auto sp_c = dn_sp->coeff;
-          const int sp_K = dn_sp->K;
-          const double sp_inv_h = dn_sp->inv_h;
-          const double sp_r_max = dn_sp->r_max;
-          const bool sp_sqrt = dn_sp->sqrt_grid;
-          const bool has_p = (dn_sp->n_pairs > 1);
-          Kokkos::parallel_for(
-              "mp::dens_bwd_sp", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
-                const Net g_rho = d_denom(dst(e)) * beta;
-                const double r = edist(e);
-                double u;
-                Net inv_h_eff;
-                if (sp_sqrt) {
-                  const double u_sqrt = Kokkos::sqrt(r > 0.0 ? (r / sp_r_max) : 0.0);
-                  u = u_sqrt * sp_inv_h;
-                  const double u_safe = (u_sqrt > 1e-12) ? u_sqrt : 1e-12;
-                  inv_h_eff = static_cast<Net>(sp_inv_h * 0.5 / (sp_r_max * u_safe));
-                } else {
-                  u = r * sp_inv_h;
-                  inv_h_eff = static_cast<Net>(sp_inv_h);
-                }
-                int ki = static_cast<int>(u);
-                if (ki < 0) ki = 0;
-                if (ki >= sp_K) ki = sp_K - 1;
-                const int pidx = has_p ? edge_pair(e) : 0;
-                const int row = pidx * sp_K + ki;
-                const Net t = static_cast<Net>(u - static_cast<double>(ki));
-                const Net c1 = sp_c(row, 1), c2 = sp_c(row, 2), c3 = sp_c(row, 3);
-                const Net df_dr = ((Net(3) * c3 * t + Net(2) * c2) * t + c1) * inv_h_eff;
-                d_edge_dr(e) += static_cast<Real>(g_rho * df_dr);
-              });
-        } else {
-          View2D d_dens_raw = ws.n2(lp + ".ddraw", E, 1);
-          {
-            const Net beta = static_cast<Net>(layer.beta);
-            auto dst = g.edge_dst;
-            auto draw = lc.dens_raw;
-            Kokkos::parallel_for(
-                "mp::dens_bwd", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
-                  const Net g_rho = d_denom(dst(e)) * beta;
-                  const Net z = draw(e, 0);
-                  const Net th = Kokkos::tanh(z * z);
-                  if (post_cut) d_cutoff(e) += g_rho * th;
-                  const Net cfac = post_cut ? cutoff(e) : Net(1);
-                  d_dens_raw(e, 0) = g_rho * cfac * (Net(1) - th * th) * Net(2) * z;
-                });
-          }
-          View2D d_bes_dens =
-              layer.has_factored_edge_mlp
-                  ? factored_edge_mlp_bwd(ws, lp + ".bdens", d_dens_raw, layer.density_fn, lc.dens_mlp)
-                  : radial_mlp_bwd(ws, lp + ".bdens", d_dens_raw, layer.plain_density_fn, lc.dens_mlp);
-          const int nb = m.num_bessel;
-          Kokkos::parallel_for(
-              "mp::acc_dbes1", RangePolicy(0, E * nb), KOKKOS_LAMBDA(const int idx) {
-                const int e = idx / nb, k = idx % nb;
-                d_bessel(e, k) += d_bes_dens(e, k);
-              });
-        }
-      };
-
-      auto d_msg_conv = IrrepTensor::alloc(ws, lp + ".dmconv", N, layer.linear_1.in);
-      if (layer.fused_lin1_into_skip) {
-        if (layer.has_species_skip_tp) {
-          species_equiv_linear_bwd(ws, d_msg_conv, d_msg_for_sym, g.species,
-                                   layer.species_skip_tp, false, sp_buckets);
-        } else {
-          equiv_linear_bwd(d_msg_conv, d_msg_for_sym, layer.skip_tp, false);
-        }
-      } else {
-        const bool fuse_inv_avg =
-            (!layer.has_gate && !layer.has_density && layer.linear_1.biases.empty());
-        const Net lin1_alpha =
-            fuse_inv_avg ? static_cast<Net>(1.0 / layer.avg_num_neighbors) : Net(1);
-
-        if (layer.has_gate) {
-          auto d_msg_gated = IrrepTensor::alloc(ws, lp + ".dmgate", N, layer.linear_2.in);
-          equiv_linear_bwd(d_msg_gated, d_msg_for_sym, layer.linear_2, false);
-
-          d_msg_pg = IrrepTensor::alloc(ws, lp + ".dmpg", N, layer.gate.in);
-          gate_bwd(d_msg_pg, d_msg_gated, lc.msg_pre_gate, layer.gate);
-
-          run_density_bwd(d_msg_pg);
-        } else {
-          IrrepTensor d_msg_norm;
-          if (has_post_skip) {
-            d_msg_norm = IrrepTensor::alloc(ws, lp + ".dmnorm", N, layer.linear_1.out);
-            if (layer.has_species_skip_tp) {
-              species_equiv_linear_bwd(ws, d_msg_norm, d_msg_for_sym, g.species,
-                                       layer.species_skip_tp, false, sp_buckets);
-            } else {
-              equiv_linear_bwd(d_msg_norm, d_msg_for_sym, layer.skip_tp, false);
-            }
-          } else {
-            d_msg_norm = d_msg_for_sym;
-          }
-
-          if (layer.has_density) {
-            run_density_bwd(d_msg_norm);
-          } else if (fuse_inv_avg) {
-            d_msg_lin1 = d_msg_norm;
-          } else {
-            const Net inv_avg = static_cast<Net>(1.0 / layer.avg_num_neighbors);
-            for (int grp = 0; grp < d_msg_norm.spec.num_groups(); ++grp) {
-              auto dmn = d_msg_norm.groups[grp];
-              auto dml = d_msg_lin1.groups[grp];
-              const int R = static_cast<int>(dmn.extent(0));
-              const int C = static_cast<int>(dmn.extent(1));
-              Kokkos::parallel_for(
-                  "mp::norm_avg_bwd", RangePolicy(0, R * C), KOKKOS_LAMBDA(const int idx) {
-                    const int r = idx / C;
-                    const int c = idx % C;
-                    dml(r, c) = dmn(r, c) * inv_avg;
-                  });
-            }
-          }
-        }
-
-        // linear_1 backward -> conv_tp_scatter backward
-        equiv_linear_bwd(d_msg_conv, d_msg_lin1, layer.linear_1, false, lin1_alpha);
+      if (li < m.num_interactions - 1 && N_out > 0) {
+        add_irrep_tensors(d_nf, slice_nodes(d_nf_carry, N_out));
       }
 
       const bool need_d_up = (li > 0);
-      auto d_node_up = IrrepTensor::alloc(ws, lp + ".dup", N, layer.linear_up.out);
-      auto tcb = do_prof2 ? tic() : t0;
-      const RadialSpline* tp_sp = active_tp_spline(li);
-      if (tp_sp) {
-        // Fused spline backward accumulates directly into d_sh and d_edge_dr (zero [E, W] DRAM!)
-        conv_tp_scatter_bwd_spline(d_node_up, d_sh, d_edge_dr, d_msg_conv, lc.node_up, sh,
-                                   g.edge_dist, g.edge_src, g.edge_dst, g.src_offsets,
-                                   g.dst_offsets, g.dst_edges,
-                                   layer.conv_tp, *tp_sp, need_d_up, edge_pair);
-      } else {
-        View2D d_tp_w = ws.n2(lp + ".dtpw", E, layer.conv_tp.weight_numel);
-        conv_tp_scatter_bwd(d_node_up, d_sh, d_tp_w, d_msg_conv, lc.node_up, sh, lc.tp_w,
-                            g.edge_src, g.edge_dst, g.src_offsets, g.dst_offsets, g.dst_edges,
-                            layer.conv_tp, need_d_up);
+      auto d_node_up = IrrepTensor::alloc(ws, lp + ".dup", N, layer.linear_up.out, true);
+      IrrepTensor d_msg_pg;
 
-        // tp_w backward (multiply by cutoff only if post_cut)
-        View2D d_tp_w_raw = d_tp_w;
-        if (post_cut) {
-          d_tp_w_raw = ws.n2(lp + ".dtpwr", E, layer.conv_tp.weight_numel);
-          const int W = layer.conv_tp.weight_numel;
-          auto tpw_r = lc.tp_w_raw;
+      if (N_out > 0) {
+        // 1) Energy readout backward (dE/d(node_es_i) = scale_per_species[spec(n)])
+        auto d_ro_out = IrrepTensor::alloc(
+            ws, lp + ".dro", N_out,
+            layer.readout.type == ReadoutBlock::Type::Linear ? layer.readout.linear.out
+                                                             : layer.readout.linear_2.out);
+        {
+          auto dro0 = d_ro_out.groups[0];
+          auto scale_sp = m.scale_per_species;
+          auto spec = g.species;
           Kokkos::parallel_for(
-              "mp::tpw_cut_bwd", TeamPolicy(E, kWarpSize),
-              KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
-                const int e = team.league_rank();
-                const Net cut = cutoff(e);
-                Net dc = Net(0);
-                Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team, W),
-                    [&](const int c, Net& local) {
-                      const Net gw = d_tp_w(e, c);
-                      d_tp_w_raw(e, c) = gw * cut;
-                      local += gw * tpw_r(e, c);
-                    },
-                    dc);
-                Kokkos::single(Kokkos::PerTeam(team), [&]() { d_cutoff(e) += dc; });
+              "mp::dro_scale", RangePolicy(0, N_out), KOKKOS_LAMBDA(const int n) {
+                dro0(n, 0) = (n_local < 0 || n < n_local) ? static_cast<Net>(scale_sp(spec(n))) : Net(0);
               });
         }
-        View2D d_bes_tpw =
-            layer.has_factored_edge_mlp
-                ? factored_edge_mlp_bwd(ws, lp + ".btpw", d_tp_w_raw, layer.conv_tp_weights,
-                                        lc.tp_w_mlp)
-                : radial_mlp_bwd(ws, lp + ".btpw", d_tp_w_raw, layer.plain_tp_weights, lc.tp_w_mlp);
-        const int nb = m.num_bessel;
-        Kokkos::parallel_for(
-            "mp::acc_dbes2", RangePolicy(0, E * nb), KOKKOS_LAMBDA(const int idx) {
-              const int e = idx / nb, k = idx % nb;
-              d_bessel(e, k) += d_bes_tpw(e, k);
-            });
+        readout_bwd(ws, lp + ".ro", d_nf, d_ro_out, layer.readout, lc.ro_cache, true);
+
+        // 2) lr_source backward (PolarMACE only; strictly on NP = n_own owned nodes!)
+        if (layer.has_lr_source && NP > 0) {
+          auto d_nf_p = slice_nodes(d_nf, NP);
+          if (layer.lr_zero_charges) {
+            auto d_lrs_mod = IrrepTensor::alloc(ws, lp + ".dlrsm", NP, pol.charges_irreps);
+            pack_charges_to_ir(d_lrs_mod, d_qa_raw, d_qb_raw);
+            Kokkos::deep_copy(ExecSpace(), d_lrs_mod.groups[0], Net(0));
+            equiv_linear_bwd(d_nf_p, d_lrs_mod, layer.lr_source, true);
+          } else {
+            equiv_linear_bwd(d_nf_p, d_lrs_ir, layer.lr_source, true);
+          }
+        }
+
+        // 3) Product basis backward: nf = prod.linear(sc_out) + (sc if use_sc)
+        auto d_sc_out = IrrepTensor::alloc(ws, lp + ".dscout", N_out, layer.product.linear.in);
+        equiv_linear_bwd(d_sc_out, d_nf, layer.product.linear, false);
+
+        auto d_msg_for_sym = IrrepTensor::alloc(ws, lp + ".dmsym", N_out, lc.msg_for_sym.spec);
+        auto tsb = do_prof2 ? tic() : t0;
+        sym_contraction_bwd(d_msg_for_sym, d_sc_out, lc.msg_for_sym, g.species, layer.product);
+        if (do_prof2) std::cerr << "  [P2] L" << li << " sym_bwd=" << toc_ms(tsb) << " ms\n";
+
+        // 4) Interaction post-conv backward -> d_msg_lin1 (and d_msg_pg if has_gate)
+        IrrepTensor d_msg_lin1 = IrrepTensor::alloc(ws, lp + ".dmlin1", N_out, layer.linear_1.out);
+
+        auto run_density_bwd = [&](const IrrepTensor& d_norm_out) {
+          View1D d_denom = ws.n1(lp + ".ddenom", N_out, true);
+          auto denom = lc.denom;
+          for (int grp = 0; grp < d_norm_out.spec.num_groups(); ++grp) {
+            auto dpg = d_norm_out.groups[grp];
+            auto dml = d_msg_lin1.groups[grp];
+            auto ml = lc.msg_lin1.groups[grp];
+            const int dim = d_norm_out.spec.groups[grp].dim();
+            const int mul = d_norm_out.spec.groups[grp].mul;
+            const int total_c = dim * mul;
+            Kokkos::parallel_for(
+                "mp::norm_bwd", TeamPolicy(N_out, kWarpSize),
+                KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                  const int n = team.league_rank();
+                  const Net inv_d = Net(1) / denom(n);
+                  const Net inv_d2 = inv_d * inv_d;
+                  Net acc = Net(0);
+                  Kokkos::parallel_reduce(
+                      Kokkos::TeamThreadRange(team, total_c),
+                      [&](const int idx, Net& loc) {
+                        const int m_i = idx / mul;
+                        const int c = idx % mul;
+                        const int row = n * dim + m_i;
+                        const Net g_val = dpg(row, c);
+                        dml(row, c) = g_val * inv_d;
+                        loc -= g_val * ml(row, c) * inv_d2;
+                      },
+                      acc);
+                  Kokkos::single(Kokkos::PerTeam(team), [&]() { d_denom(n) += acc; });
+                });
+          }
+
+          if (E == 0) return;
+          const RadialSpline* dn_sp = active_dens_spline(li);
+          if (dn_sp) {
+            const Net beta = static_cast<Net>(layer.beta);
+            auto dst = g.edge_dst;
+            auto edist = g.edge_dist;
+            auto sp_c = dn_sp->coeff;
+            const int sp_K = dn_sp->K;
+            const double sp_inv_h = dn_sp->inv_h;
+            const double sp_r_max = dn_sp->r_max;
+            const bool sp_sqrt = dn_sp->sqrt_grid;
+            const bool has_p = (dn_sp->n_pairs > 1);
+            Kokkos::parallel_for(
+                "mp::dens_bwd_sp", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
+                  const Net g_rho = d_denom(dst(e)) * beta;
+                  const double r = edist(e);
+                  double u;
+                  Net inv_h_eff;
+                  if (sp_sqrt) {
+                    const double u_sqrt = Kokkos::sqrt(r > 0.0 ? (r / sp_r_max) : 0.0);
+                    u = u_sqrt * sp_inv_h;
+                    const double u_safe = (u_sqrt > 1e-12) ? u_sqrt : 1e-12;
+                    inv_h_eff = static_cast<Net>(sp_inv_h * 0.5 / (sp_r_max * u_safe));
+                  } else {
+                    u = r * sp_inv_h;
+                    inv_h_eff = static_cast<Net>(sp_inv_h);
+                  }
+                  int ki = static_cast<int>(u);
+                  if (ki < 0) ki = 0;
+                  if (ki >= sp_K) ki = sp_K - 1;
+                  const int pidx = has_p ? edge_pair(e) : 0;
+                  const int row = pidx * sp_K + ki;
+                  const Net t = static_cast<Net>(u - static_cast<double>(ki));
+                  const Net c1 = sp_c(row, 1), c2 = sp_c(row, 2), c3 = sp_c(row, 3);
+                  const Net df_dr = ((Net(3) * c3 * t + Net(2) * c2) * t + c1) * inv_h_eff;
+                  d_edge_dr(e) += static_cast<Real>(g_rho * df_dr);
+                });
+          } else {
+            View2D d_dens_raw = ws.n2(lp + ".ddraw", E, 1);
+            {
+              const Net beta = static_cast<Net>(layer.beta);
+              auto dst = g.edge_dst;
+              auto draw = lc.dens_raw;
+              Kokkos::parallel_for(
+                  "mp::dens_bwd", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
+                    const Net g_rho = d_denom(dst(e)) * beta;
+                    const Net z = draw(e, 0);
+                    const Net th = Kokkos::tanh(z * z);
+                    if (post_cut) d_cutoff(e) += g_rho * th;
+                    const Net cfac = post_cut ? cutoff(e) : Net(1);
+                    d_dens_raw(e, 0) = g_rho * cfac * (Net(1) - th * th) * Net(2) * z;
+                  });
+            }
+            View2D d_bes_dens =
+                layer.has_factored_edge_mlp
+                    ? factored_edge_mlp_bwd(ws, lp + ".bdens", d_dens_raw, layer.density_fn, lc.dens_mlp)
+                    : radial_mlp_bwd(ws, lp + ".bdens", d_dens_raw, layer.plain_density_fn, lc.dens_mlp);
+            const int nb = m.num_bessel;
+            Kokkos::parallel_for(
+                "mp::acc_dbes1", RangePolicy(0, E * nb), KOKKOS_LAMBDA(const int idx) {
+                  const int e = idx / nb, k = idx % nb;
+                  d_bessel(e, k) += d_bes_dens(e, k);
+                });
+          }
+        };
+
+        auto d_msg_conv = IrrepTensor::alloc(ws, lp + ".dmconv", N_out, layer.linear_1.in);
+        if (layer.fused_lin1_into_skip) {
+          if (layer.has_species_skip_tp) {
+            species_equiv_linear_bwd(ws, d_msg_conv, d_msg_for_sym, g.species,
+                                     layer.species_skip_tp, false, lbuckets);
+          } else {
+            equiv_linear_bwd(d_msg_conv, d_msg_for_sym, layer.skip_tp, false);
+          }
+        } else {
+          const bool fuse_inv_avg =
+              (!layer.has_gate && !layer.has_density && layer.linear_1.biases.empty());
+          const Net lin1_alpha =
+              fuse_inv_avg ? static_cast<Net>(1.0 / layer.avg_num_neighbors) : Net(1);
+
+          if (layer.has_gate) {
+            auto d_msg_gated = IrrepTensor::alloc(ws, lp + ".dmgate", N_out, layer.linear_2.in);
+            equiv_linear_bwd(d_msg_gated, d_msg_for_sym, layer.linear_2, false);
+
+            d_msg_pg = IrrepTensor::alloc(ws, lp + ".dmpg", N_out, layer.gate.in);
+            gate_bwd(d_msg_pg, d_msg_gated, lc.msg_pre_gate, layer.gate);
+
+            run_density_bwd(d_msg_pg);
+          } else {
+            IrrepTensor d_msg_norm;
+            if (has_post_skip) {
+              d_msg_norm = IrrepTensor::alloc(ws, lp + ".dmnorm", N_out, layer.linear_1.out);
+              if (layer.has_species_skip_tp) {
+                species_equiv_linear_bwd(ws, d_msg_norm, d_msg_for_sym, g.species,
+                                         layer.species_skip_tp, false, lbuckets);
+              } else {
+                equiv_linear_bwd(d_msg_norm, d_msg_for_sym, layer.skip_tp, false);
+              }
+            } else {
+              d_msg_norm = d_msg_for_sym;
+            }
+
+            if (layer.has_density) {
+              run_density_bwd(d_msg_norm);
+            } else if (fuse_inv_avg) {
+              d_msg_lin1 = d_msg_norm;
+            } else {
+              const Net inv_avg = static_cast<Net>(1.0 / layer.avg_num_neighbors);
+              for (int grp = 0; grp < d_msg_norm.spec.num_groups(); ++grp) {
+                auto dmn = d_msg_norm.groups[grp];
+                auto dml = d_msg_lin1.groups[grp];
+                const int R = static_cast<int>(dmn.extent(0));
+                const int C = static_cast<int>(dmn.extent(1));
+                Kokkos::parallel_for(
+                    "mp::norm_avg_bwd", RangePolicy(0, R * C), KOKKOS_LAMBDA(const int idx) {
+                      const int r = idx / C;
+                      const int c = idx % C;
+                      dml(r, c) = dmn(r, c) * inv_avg;
+                    });
+              }
+            }
+          }
+
+          // linear_1 backward -> conv_tp_scatter backward
+          equiv_linear_bwd(d_msg_conv, d_msg_lin1, layer.linear_1, false, lin1_alpha);
+        }
+
+        auto tcb = do_prof2 ? tic() : t0;
+        const RadialSpline* tp_sp = active_tp_spline(li);
+        if (tp_sp) {
+          conv_tp_scatter_bwd_spline(d_node_up, d_sh, d_edge_dr, d_msg_conv, lc.node_up, sh,
+                                     g.edge_dist, g.edge_src, g.edge_dst, g.src_offsets,
+                                     g.dst_offsets, g.dst_edges,
+                                     layer.conv_tp, *tp_sp, need_d_up, edge_pair);
+        } else if (E > 0) {
+          View2D d_tp_w = ws.n2(lp + ".dtpw", E, layer.conv_tp.weight_numel);
+          conv_tp_scatter_bwd(d_node_up, d_sh, d_tp_w, d_msg_conv, lc.node_up, sh, lc.tp_w,
+                              g.edge_src, g.edge_dst, g.src_offsets, g.dst_offsets, g.dst_edges,
+                              layer.conv_tp, need_d_up);
+
+          View2D d_tp_w_raw = d_tp_w;
+          if (post_cut) {
+            d_tp_w_raw = ws.n2(lp + ".dtpwr", E, layer.conv_tp.weight_numel);
+            const int W = layer.conv_tp.weight_numel;
+            auto tpw_r = lc.tp_w_raw;
+            Kokkos::parallel_for(
+                "mp::tpw_cut_bwd", TeamPolicy(E, kWarpSize),
+                KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                  const int e = team.league_rank();
+                  const Net cut = cutoff(e);
+                  Net dc = Net(0);
+                  Kokkos::parallel_reduce(
+                      Kokkos::TeamThreadRange(team, W),
+                      [&](const int c, Net& local) {
+                        const Net gw = d_tp_w(e, c);
+                        d_tp_w_raw(e, c) = gw * cut;
+                        local += gw * tpw_r(e, c);
+                      },
+                      dc);
+                  Kokkos::single(Kokkos::PerTeam(team), [&]() { d_cutoff(e) += dc; });
+                });
+          }
+          View2D d_bes_tpw =
+              layer.has_factored_edge_mlp
+                  ? factored_edge_mlp_bwd(ws, lp + ".btpw", d_tp_w_raw, layer.conv_tp_weights,
+                                          lc.tp_w_mlp)
+                  : radial_mlp_bwd(ws, lp + ".btpw", d_tp_w_raw, layer.plain_tp_weights, lc.tp_w_mlp);
+          const int nb = m.num_bessel;
+          Kokkos::parallel_for(
+              "mp::acc_dbes2", RangePolicy(0, E * nb), KOKKOS_LAMBDA(const int idx) {
+                const int e = idx / nb, k = idx % nb;
+                d_bessel(e, k) += d_bes_tpw(e, k);
+              });
+        }
+        if (do_prof2) std::cerr << "  [P2] L" << li << " conv_bwd=" << toc_ms(tcb) << " ms\n";
       }
-      if (do_prof2) std::cerr << "  [P2] L" << li << " conv_bwd=" << toc_ms(tcb) << " ms\n";
 
       // Propagate to previous layer's node_feats (only needed for li > 0)
       if (li > 0) {
-        if (layer.has_gate) {
-          equiv_linear_bwd(d_node_up, d_msg_pg, layer.linear_res, true);
+        if (layer.has_gate && N_out > 0) {
+          auto d_up_sub = slice_nodes(d_node_up, N_out);
+          equiv_linear_bwd(d_up_sub, d_msg_pg, layer.linear_res, true);
         }
         d_nf_carry = IrrepTensor::alloc(ws, lp + ".dcarry", N, lc.node_in.spec);
         equiv_linear_bwd(d_nf_carry, d_node_up, layer.linear_up, false);
-        if (layer.product.use_sc && is_residual) {
+        if (layer.product.use_sc && is_residual && N_out > 0) {
+          auto d_carry_sub = slice_nodes(d_nf_carry, N_out);
           if (layer.has_species_skip_tp) {
-            species_equiv_linear_bwd(ws, d_nf_carry, d_nf, g.species, layer.species_skip_tp, true,
-                                     sp_buckets);
+            species_equiv_linear_bwd(ws, d_carry_sub, d_nf, g.species, layer.species_skip_tp, true,
+                                     lbuckets);
           } else {
-            equiv_linear_bwd(d_nf_carry, d_nf, layer.skip_tp, true);
+            equiv_linear_bwd(d_carry_sub, d_nf, layer.skip_tp, true);
           }
+        }
+        // 1-cutoff mode exchange: reverse-sum ghost gradients back to owning ranks!
+        if (has_exch) {
+          irrep_nodes_reverse(ws, d_nf_carry, n_own, g.node_exchange);
         }
       }
     }
@@ -3110,11 +3618,11 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     }
     bwd_edge_geometry(ws, d_pos, d_strain, atom_virial, d_bessel, d_cutoff, d_edge_dr, d_sh, g, kg, m,
                       need_bessel);
-    if (m.has_polar && compute_atom_virial && N > 0) {
+    if (m.has_polar && compute_atom_virial && n_own > 0) {
       auto batch = g.batch;
       auto aoff = kg.atom_offsets;
       Kokkos::parallel_for(
-          "mp::atom_v_pol", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
+          "mp::atom_v_pol", RangePolicy(0, n_own), KOKKOS_LAMBDA(const int n) {
             const int b = batch(n);
             const int na_b = aoff(b + 1) - aoff(b);
             if (na_b > 0) {

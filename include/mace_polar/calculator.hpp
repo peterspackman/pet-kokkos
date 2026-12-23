@@ -10,6 +10,11 @@
 #include "mace_polar/kokkos.hpp"
 #include "mace_polar/model.hpp"
 
+namespace mlip {
+class Exchange;
+class PolarComm;
+}
+
 namespace mace_polar {
 
 struct Options {
@@ -57,6 +62,8 @@ struct DeviceGeom {
   int n_local = -1;               // -1: all atoms owned; >= 0: owned count (B == 1)
   bool compute_atom_virial = false;  // populate DeviceResults::atom_virial [Ntot, 6]
   bool force_virial = false;         // compute dEdstrain even if sper == 0 (MD ghosts mode)
+  mlip::PolarComm* polar_comm = nullptr;  // optional MPI collective hook (distributed PolarMACE)
+  mlip::Exchange* node_exchange = nullptr;  // optional 1-cutoff node halo exchange (MACE / PolarMACE)
   bool staged = false;
 };
 

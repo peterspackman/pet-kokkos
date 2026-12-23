@@ -6,6 +6,11 @@
 #include "mace_polar/config.hpp"
 #include "mace_polar/kokkos.hpp"
 
+namespace mlip {
+class Exchange;
+class PolarComm;
+}
+
 namespace mace_polar {
 
 // Batched graph representation on host & device.
@@ -25,6 +30,10 @@ struct BatchedGraph {
   int n_local = -1;
   // Always compute d_strain = sum_e sym(v_e (x) g_e) even when pbcs == 0 (for MD ghost mode).
   bool force_virial = false;
+  // Optional MPI collective hook for distributed PolarMACE (B == 1).
+  mlip::PolarComm* polar_comm = nullptr;
+  // Optional 1-cutoff node-feature halo exchange for multi-layer MACE / PolarMACE.
+  mlip::Exchange* node_exchange = nullptr;
 
   // Host metadata (small, per-graph)
   std::vector<int> atom_offsets;            // [n_graphs + 1]
