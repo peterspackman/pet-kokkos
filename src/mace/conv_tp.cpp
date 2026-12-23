@@ -892,59 +892,62 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
       const Net f0 = cg_val(cb0), f1 = cg_val(cb1), f2 = cg_val(cb2), f3 = cg_val(cb3);
       Kokkos::parallel_for(
           "mp::conv_tp_l0_cpu_simd", RangePolicy(0, N), KOKKOS_LAMBDA(const int dst) {
-            Net* __restrict__ p0 = &o0(dst, 0);
-            Net* __restrict__ p1_0 = &o1(dst * 3 + 0, 0), * __restrict__ p1_1 = &o1(dst * 3 + 1, 0), * __restrict__ p1_2 = &o1(dst * 3 + 2, 0);
-            Net* __restrict__ p2_0 = &o2(dst * 5 + 0, 0), * __restrict__ p2_1 = &o2(dst * 5 + 1, 0), * __restrict__ p2_2 = &o2(dst * 5 + 2, 0),
-                              * __restrict__ p2_3 = &o2(dst * 5 + 3, 0), * __restrict__ p2_4 = &o2(dst * 5 + 4, 0);
-            Net* __restrict__ p3_0 = &o3(dst * 7 + 0, 0), * __restrict__ p3_1 = &o3(dst * 7 + 1, 0), * __restrict__ p3_2 = &o3(dst * 7 + 2, 0),
-                              * __restrict__ p3_3 = &o3(dst * 7 + 3, 0), * __restrict__ p3_4 = &o3(dst * 7 + 4, 0), * __restrict__ p3_5 = &o3(dst * 7 + 5, 0),
-                              * __restrict__ p3_6 = &o3(dst * 7 + 6, 0);
-#if defined(_OPENMP)
-#pragma omp simd
-#endif
-            for (int c = 0; c < mul; ++c) {
-              p0[c] = Net(0);
-              p1_0[c] = Net(0); p1_1[c] = Net(0); p1_2[c] = Net(0);
-              p2_0[c] = Net(0); p2_1[c] = Net(0); p2_2[c] = Net(0); p2_3[c] = Net(0); p2_4[c] = Net(0);
-              p3_0[c] = Net(0); p3_1[c] = Net(0); p3_2[c] = Net(0); p3_3[c] = Net(0); p3_4[c] = Net(0); p3_5[c] = Net(0); p3_6[c] = Net(0);
-            }
+            constexpr int kTile = 32;
             const int k0 = dst_offsets(dst), k1 = dst_offsets(dst + 1);
-            for (int k = k0; k < k1; ++k) {
-              const int e = dst_edges(k), src = edge_src(e);
-              const Net* __restrict__ px = &x0(src, 0);
-              const Net sh0 = sh(e, 0) * f0;
-              const Net sh1 = sh(e, 1) * f1, sh2 = sh(e, 2) * f1, sh3 = sh(e, 3) * f1;
-              const Net sh4 = sh(e, 4) * f2, sh5 = sh(e, 5) * f2, sh6 = sh(e, 6) * f2, sh7 = sh(e, 7) * f2, sh8 = sh(e, 8) * f2;
-              const Net sh9 = sh(e, 9) * f3, sh10 = sh(e, 10) * f3, sh11 = sh(e, 11) * f3, sh12 = sh(e, 12) * f3,
-                        sh13 = sh(e, 13) * f3, sh14 = sh(e, 14) * f3, sh15 = sh(e, 15) * f3;
-              int r0 = 0; Net t = Net(0), ih = Net(0);
-              if (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
-              const Net* __restrict__ c0 = UseSpline ? &sp_soa(r0 + 0, 0) : nullptr;
-              const Net* __restrict__ c1 = UseSpline ? &sp_soa(r0 + 1, 0) : nullptr;
-              const Net* __restrict__ c2 = UseSpline ? &sp_soa(r0 + 2, 0) : nullptr;
-              const Net* __restrict__ c3 = UseSpline ? &sp_soa(r0 + 3, 0) : nullptr;
-              const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, 0);
+            for (int c0 = 0; c0 < mul; c0 += kTile) {
+              const int cn = (c0 + kTile <= mul) ? kTile : (mul - c0);
+              alignas(64) Net a0[kTile];
+              alignas(64) Net a1[3][kTile];
+              alignas(64) Net a2[5][kTile];
+              alignas(64) Net a3[7][kTile];
+              for (int c = 0; c < cn; ++c) {
+                a0[c] = Net(0);
+                for (int m = 0; m < 3; ++m) a1[m][c] = Net(0);
+                for (int m = 0; m < 5; ++m) a2[m][c] = Net(0);
+                for (int m = 0; m < 7; ++m) a3[m][c] = Net(0);
+              }
+              for (int k = k0; k < k1; ++k) {
+                const int e = dst_edges(k), src = edge_src(e);
+                const Net* __restrict__ px = &x0(src, c0);
+                const Net sh0 = sh(e, 0) * f0;
+                const Net sh1 = sh(e, 1) * f1, sh2 = sh(e, 2) * f1, sh3 = sh(e, 3) * f1;
+                const Net sh4 = sh(e, 4) * f2, sh5 = sh(e, 5) * f2, sh6 = sh(e, 6) * f2, sh7 = sh(e, 7) * f2, sh8 = sh(e, 8) * f2;
+                const Net sh9 = sh(e, 9) * f3, sh10 = sh(e, 10) * f3, sh11 = sh(e, 11) * f3, sh12 = sh(e, 12) * f3,
+                          sh13 = sh(e, 13) * f3, sh14 = sh(e, 14) * f3, sh15 = sh(e, 15) * f3;
+                int r0 = 0; Net t = Net(0), ih = Net(0);
+                if constexpr (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
+                const Net* __restrict__ sc0 = UseSpline ? &sp_soa(r0 + 0, c0) : nullptr;
+                const Net* __restrict__ sc1 = UseSpline ? &sp_soa(r0 + 1, c0) : nullptr;
+                const Net* __restrict__ sc2 = UseSpline ? &sp_soa(r0 + 2, c0) : nullptr;
+                const Net* __restrict__ sc3 = UseSpline ? &sp_soa(r0 + 3, c0) : nullptr;
+                const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, c0);
 #if defined(_OPENMP)
 #pragma omp simd
 #endif
-              for (int c = 0; c < mul; ++c) {
-                const Net xv = px[c];
-                Net w0, w1, w2, w3;
-                if constexpr (UseSpline) {
-                  w0 = ((c3[wo0 + c] * t + c2[wo0 + c]) * t + c1[wo0 + c]) * t + c0[wo0 + c];
-                  w1 = ((c3[wo1 + c] * t + c2[wo1 + c]) * t + c1[wo1 + c]) * t + c0[wo1 + c];
-                  w2 = ((c3[wo2 + c] * t + c2[wo2 + c]) * t + c1[wo2 + c]) * t + c0[wo2 + c];
-                  w3 = ((c3[wo3 + c] * t + c2[wo3 + c]) * t + c1[wo3 + c]) * t + c0[wo3 + c];
-                } else {
-                  w0 = tw[wo0 + c]; w1 = tw[wo1 + c]; w2 = tw[wo2 + c]; w3 = tw[wo3 + c];
+                for (int c = 0; c < cn; ++c) {
+                  const Net xv = px[c];
+                  Net w0, w1, w2, w3;
+                  if constexpr (UseSpline) {
+                    w0 = ((sc3[wo0 + c] * t + sc2[wo0 + c]) * t + sc1[wo0 + c]) * t + sc0[wo0 + c];
+                    w1 = ((sc3[wo1 + c] * t + sc2[wo1 + c]) * t + sc1[wo1 + c]) * t + sc0[wo1 + c];
+                    w2 = ((sc3[wo2 + c] * t + sc2[wo2 + c]) * t + sc1[wo2 + c]) * t + sc0[wo2 + c];
+                    w3 = ((sc3[wo3 + c] * t + sc2[wo3 + c]) * t + sc1[wo3 + c]) * t + sc0[wo3 + c];
+                  } else {
+                    w0 = tw[wo0 + c]; w1 = tw[wo1 + c]; w2 = tw[wo2 + c]; w3 = tw[wo3 + c];
+                  }
+                  const Net s0 = xv * w0, s1 = xv * w1, s2 = xv * w2, s3 = xv * w3;
+                  a0[c] += s0 * sh0;
+                  a1[0][c] += s1 * sh1; a1[1][c] += s1 * sh2; a1[2][c] += s1 * sh3;
+                  a2[0][c] += s2 * sh4; a2[1][c] += s2 * sh5; a2[2][c] += s2 * sh6; a2[3][c] += s2 * sh7; a2[4][c] += s2 * sh8;
+                  a3[0][c] += s3 * sh9; a3[1][c] += s3 * sh10; a3[2][c] += s3 * sh11; a3[3][c] += s3 * sh12;
+                  a3[4][c] += s3 * sh13; a3[5][c] += s3 * sh14; a3[6][c] += s3 * sh15;
                 }
-                const Net s0 = xv * w0, s1 = xv * w1, s2 = xv * w2, s3 = xv * w3;
-                p0[c] += s0 * sh0;
-                p1_0[c] += s1 * sh1; p1_1[c] += s1 * sh2; p1_2[c] += s1 * sh3;
-                p2_0[c] += s2 * sh4; p2_1[c] += s2 * sh5; p2_2[c] += s2 * sh6; p2_3[c] += s2 * sh7; p2_4[c] += s2 * sh8;
-                p3_0[c] += s3 * sh9; p3_1[c] += s3 * sh10; p3_2[c] += s3 * sh11; p3_3[c] += s3 * sh12;
-                p3_4[c] += s3 * sh13; p3_5[c] += s3 * sh14; p3_6[c] += s3 * sh15;
               }
+              Net* __restrict__ p0 = &o0(dst, c0);
+              for (int c = 0; c < cn; ++c) p0[c] = a0[c];
+              for (int m = 0; m < 3; ++m) { Net* __restrict__ p = &o1(dst * 3 + m, c0); for (int c = 0; c < cn; ++c) p[c] = a1[m][c]; }
+              for (int m = 0; m < 5; ++m) { Net* __restrict__ p = &o2(dst * 5 + m, c0); for (int c = 0; c < cn; ++c) p[c] = a2[m][c]; }
+              for (int m = 0; m < 7; ++m) { Net* __restrict__ p = &o3(dst * 7 + m, c0); for (int c = 0; c < cn; ++c) p[c] = a3[m][c]; }
             }
           });
       return;
@@ -1024,54 +1027,78 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
     if (!UseSpline || use_soa) {
       Kokkos::parallel_for(
           "mp::conv_tp_l1_fwd_cpu_simd", RangePolicy(0, N), KOKKOS_LAMBDA(const int dst) {
-            for (int c = 0; c < mul; ++c) {
-              o0(dst, co0 + c) = Net(0); o0(dst, co1 + c) = Net(0);
-              for (int m = 0; m < 3; ++m) { o1(dst * 3 + m, co2 + c) = Net(0); o1(dst * 3 + m, co3 + c) = Net(0); o1(dst * 3 + m, co4 + c) = Net(0); }
-              for (int m = 0; m < 5; ++m) { o2(dst * 5 + m, co5 + c) = Net(0); o2(dst * 5 + m, co6 + c) = Net(0); o2(dst * 5 + m, co7 + c) = Net(0); }
-              for (int m = 0; m < 7; ++m) { o3(dst * 7 + m, co8 + c) = Net(0); o3(dst * 7 + m, co9 + c) = Net(0); }
-            }
+            constexpr int kTile = 32;
             const int k0 = dst_offsets(dst), k1 = dst_offsets(dst + 1);
-            for (int k = k0; k < k1; ++k) {
-              const int e = dst_edges(k), src = edge_src(e);
-              const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
-              const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
-              const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
-                        sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-              int r0 = 0; Net t = Net(0), ih = Net(0);
-              if (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
-              const Net* __restrict__ c0 = UseSpline ? &sp_soa(r0 + 0, 0) : nullptr;
-              const Net* __restrict__ c1 = UseSpline ? &sp_soa(r0 + 1, 0) : nullptr;
-              const Net* __restrict__ c2 = UseSpline ? &sp_soa(r0 + 2, 0) : nullptr;
-              const Net* __restrict__ c3 = UseSpline ? &sp_soa(r0 + 3, 0) : nullptr;
-              const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, 0);
-              auto ev = [&](int wo, int c, Net pw) -> Net {
-                if constexpr (UseSpline)
-                  return (((c3[wo + c] * t + c2[wo + c]) * t + c1[wo + c]) * t + c0[wo + c]) * pw;
-                else
-                  return tw[wo + c] * pw;
-              };
+            for (int c0 = 0; c0 < mul; c0 += kTile) {
+              const int cn = (c0 + kTile <= mul) ? kTile : (mul - c0);
+              alignas(64) Net a0[2][kTile] = {};
+              alignas(64) Net a1[9][kTile] = {};
+              alignas(64) Net a2[15][kTile] = {};
+              alignas(64) Net a3[14][kTile] = {};
+              for (int k = k0; k < k1; ++k) {
+                const int e = dst_edges(k), src = edge_src(e);
+                const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
+                const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
+                const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
+                          sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
+                int r0 = 0; Net t = Net(0), ih = Net(0);
+                if constexpr (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
+                const Net* __restrict__ sc0 = UseSpline ? &sp_soa(r0 + 0, c0) : nullptr;
+                const Net* __restrict__ sc1 = UseSpline ? &sp_soa(r0 + 1, c0) : nullptr;
+                const Net* __restrict__ sc2 = UseSpline ? &sp_soa(r0 + 2, c0) : nullptr;
+                const Net* __restrict__ sc3 = UseSpline ? &sp_soa(r0 + 3, c0) : nullptr;
+                const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, c0);
+                const Net* __restrict__ px0 = &x0_v(src, c0);
+                const Net* __restrict__ px1_0 = &x1_v(src * 3 + 0, c0);
+                const Net* __restrict__ px1_1 = &x1_v(src * 3 + 1, c0);
+                const Net* __restrict__ px1_2 = &x1_v(src * 3 + 2, c0);
+                auto ev = [&](int wo, int c, Net pw) -> Net {
+                  if constexpr (UseSpline)
+                    return (((sc3[wo + c] * t + sc2[wo + c]) * t + sc1[wo + c]) * t + sc0[wo + c]) * pw;
+                  else
+                    return tw[wo + c] * pw;
+                };
 #if defined(_OPENMP)
 #pragma omp simd
 #endif
-              for (int c = 0; c < mul; ++c) {
-                const Net xv0 = x0_v(src, c);
-                const Net xv1_0 = x1_v(src * 3 + 0, c), xv1_1 = x1_v(src * 3 + 1, c), xv1_2 = x1_v(src * 3 + 2, c);
-                detail::l1_fwd_01_step(
-                    xv0, xv1_0, xv1_1, xv1_2, sh0, sh1, sh2, sh3, sh4, sh5, sh6, sh7, sh8,
-                    ev(wo0, c, pw0), ev(wo1, c, pw1), ev(wo2, c, pw2), ev(wo3, c, pw3), ev(wo4, c, pw4),
-                    o0(dst, co0 + c), o0(dst, co1 + c),
-                    o1(dst * 3 + 0, co2 + c), o1(dst * 3 + 1, co2 + c), o1(dst * 3 + 2, co2 + c),
-                    o1(dst * 3 + 0, co3 + c), o1(dst * 3 + 1, co3 + c), o1(dst * 3 + 2, co3 + c),
-                    o1(dst * 3 + 0, co4 + c), o1(dst * 3 + 1, co4 + c), o1(dst * 3 + 2, co4 + c));
-                detail::l1_fwd_23_step(
-                    xv0, xv1_0, xv1_1, xv1_2,
-                    sh1, sh2, sh3, sh4, sh5, sh6, sh7, sh8, sh9, sh10, sh11, sh12, sh13, sh14, sh15,
-                    ev(wo5, c, pw5), ev(wo6, c, pw6), ev(wo7, c, pw7), ev(wo8, c, pw8), ev(wo9, c, pw9),
-                    o2(dst * 5 + 0, co5 + c), o2(dst * 5 + 1, co5 + c), o2(dst * 5 + 2, co5 + c), o2(dst * 5 + 3, co5 + c), o2(dst * 5 + 4, co5 + c),
-                    o2(dst * 5 + 0, co6 + c), o2(dst * 5 + 1, co6 + c), o2(dst * 5 + 2, co6 + c), o2(dst * 5 + 3, co6 + c), o2(dst * 5 + 4, co6 + c),
-                    o2(dst * 5 + 0, co7 + c), o2(dst * 5 + 1, co7 + c), o2(dst * 5 + 2, co7 + c), o2(dst * 5 + 3, co7 + c), o2(dst * 5 + 4, co7 + c),
-                    o3(dst * 7 + 0, co8 + c), o3(dst * 7 + 1, co8 + c), o3(dst * 7 + 2, co8 + c), o3(dst * 7 + 3, co8 + c), o3(dst * 7 + 4, co8 + c), o3(dst * 7 + 5, co8 + c), o3(dst * 7 + 6, co8 + c),
-                    o3(dst * 7 + 0, co9 + c), o3(dst * 7 + 1, co9 + c), o3(dst * 7 + 2, co9 + c), o3(dst * 7 + 3, co9 + c), o3(dst * 7 + 4, co9 + c), o3(dst * 7 + 5, co9 + c), o3(dst * 7 + 6, co9 + c));
+                for (int c = 0; c < cn; ++c) {
+                  detail::l1_fwd_01_step(
+                      px0[c], px1_0[c], px1_1[c], px1_2[c], sh0, sh1, sh2, sh3, sh4, sh5, sh6, sh7, sh8,
+                      ev(wo0, c, pw0), ev(wo1, c, pw1), ev(wo2, c, pw2), ev(wo3, c, pw3), ev(wo4, c, pw4),
+                      a0[0][c], a0[1][c],
+                      a1[0][c], a1[1][c], a1[2][c],
+                      a1[3][c], a1[4][c], a1[5][c],
+                      a1[6][c], a1[7][c], a1[8][c]);
+                }
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+                for (int c = 0; c < cn; ++c) {
+                  detail::l1_fwd_23_step(
+                      px0[c], px1_0[c], px1_1[c], px1_2[c],
+                      sh1, sh2, sh3, sh4, sh5, sh6, sh7, sh8, sh9, sh10, sh11, sh12, sh13, sh14, sh15,
+                      ev(wo5, c, pw5), ev(wo6, c, pw6), ev(wo7, c, pw7), ev(wo8, c, pw8), ev(wo9, c, pw9),
+                      a2[0][c], a2[1][c], a2[2][c], a2[3][c], a2[4][c],
+                      a2[5][c], a2[6][c], a2[7][c], a2[8][c], a2[9][c],
+                      a2[10][c], a2[11][c], a2[12][c], a2[13][c], a2[14][c],
+                      a3[0][c], a3[1][c], a3[2][c], a3[3][c], a3[4][c], a3[5][c], a3[6][c],
+                      a3[7][c], a3[8][c], a3[9][c], a3[10][c], a3[11][c], a3[12][c], a3[13][c]);
+                }
+              }
+              for (int c = 0; c < cn; ++c) { o0(dst, co0 + c0 + c) = a0[0][c]; o0(dst, co1 + c0 + c) = a0[1][c]; }
+              for (int m = 0; m < 3; ++m) for (int c = 0; c < cn; ++c) {
+                o1(dst * 3 + m, co2 + c0 + c) = a1[m][c];
+                o1(dst * 3 + m, co3 + c0 + c) = a1[3 + m][c];
+                o1(dst * 3 + m, co4 + c0 + c) = a1[6 + m][c];
+              }
+              for (int m = 0; m < 5; ++m) for (int c = 0; c < cn; ++c) {
+                o2(dst * 5 + m, co5 + c0 + c) = a2[m][c];
+                o2(dst * 5 + m, co6 + c0 + c) = a2[5 + m][c];
+                o2(dst * 5 + m, co7 + c0 + c) = a2[10 + m][c];
+              }
+              for (int m = 0; m < 7; ++m) for (int c = 0; c < cn; ++c) {
+                o3(dst * 7 + m, co8 + c0 + c) = a3[m][c];
+                o3(dst * 7 + m, co9 + c0 + c) = a3[7 + m][c];
               }
             }
           });
@@ -1250,68 +1277,86 @@ void conv_tp_scatter_fwd_impl(IrrepTensor& msg, const IrrepTensor& node_up, View
     if (!UseSpline || use_soa) {
       Kokkos::parallel_for(
           "mp::conv_tp_l2_fwd_cpu_simd", RangePolicy(0, N), KOKKOS_LAMBDA(const int dst) {
-            for (int c = 0; c < mul; ++c) {
-              o0(dst, M.co[0] + c) = Net(0); o0(dst, M.co[1] + c) = Net(0); o0(dst, M.co[2] + c) = Net(0);
-              for (int m = 0; m < 3; ++m) {
-                o1(dst * 3 + m, M.co[3] + c) = Net(0); o1(dst * 3 + m, M.co[4] + c) = Net(0);
-                o1(dst * 3 + m, M.co[5] + c) = Net(0); o1(dst * 3 + m, M.co[6] + c) = Net(0); o1(dst * 3 + m, M.co[7] + c) = Net(0);
-              }
-              for (int m = 0; m < 5; ++m) {
-                o2(dst * 5 + m, M.co[8] + c) = Net(0); o2(dst * 5 + m, M.co[9] + c) = Net(0);
-                o2(dst * 5 + m, M.co[10] + c) = Net(0); o2(dst * 5 + m, M.co[11] + c) = Net(0); o2(dst * 5 + m, M.co[12] + c) = Net(0);
-              }
-              for (int m = 0; m < 7; ++m) {
-                o3(dst * 7 + m, M.co[13] + c) = Net(0); o3(dst * 7 + m, M.co[14] + c) = Net(0);
-                o3(dst * 7 + m, M.co[15] + c) = Net(0); o3(dst * 7 + m, M.co[16] + c) = Net(0);
-              }
-            }
+            constexpr int kTile = 32;
             const int k0 = dst_offsets(dst), k1 = dst_offsets(dst + 1);
-            for (int k = k0; k < k1; ++k) {
-              const int e = dst_edges(k), src = edge_src(e);
-              const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
-              const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
-              const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
-                        sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-              int r0 = 0; Net t = Net(0), ih = Net(0);
-              if (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
-              const Net* __restrict__ c0 = UseSpline ? &sp_soa(r0 + 0, 0) : nullptr;
-              const Net* __restrict__ c1 = UseSpline ? &sp_soa(r0 + 1, 0) : nullptr;
-              const Net* __restrict__ c2 = UseSpline ? &sp_soa(r0 + 2, 0) : nullptr;
-              const Net* __restrict__ c3 = UseSpline ? &sp_soa(r0 + 3, 0) : nullptr;
-              const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, 0);
-              auto ev = [&](int i, int c) -> Net {
-                const int wo = M.wo[i];
-                if constexpr (UseSpline)
-                  return (((c3[wo + c] * t + c2[wo + c]) * t + c1[wo + c]) * t + c0[wo + c]) * M.pw[i];
-                else
-                  return tw[wo + c] * M.pw[i];
-              };
+            for (int c0 = 0; c0 < mul; c0 += kTile) {
+              const int cn = (c0 + kTile <= mul) ? kTile : (mul - c0);
+              alignas(64) Net a0[3][kTile] = {};
+              alignas(64) Net a1[15][kTile] = {};
+              alignas(64) Net a2[25][kTile] = {};
+              alignas(64) Net a3[28][kTile] = {};
+              for (int k = k0; k < k1; ++k) {
+                const int e = dst_edges(k), src = edge_src(e);
+                const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
+                const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
+                const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
+                          sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
+                int r0 = 0; Net t = Net(0), ih = Net(0);
+                if constexpr (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
+                const Net* __restrict__ sc0 = UseSpline ? &sp_soa(r0 + 0, c0) : nullptr;
+                const Net* __restrict__ sc1 = UseSpline ? &sp_soa(r0 + 1, c0) : nullptr;
+                const Net* __restrict__ sc2 = UseSpline ? &sp_soa(r0 + 2, c0) : nullptr;
+                const Net* __restrict__ sc3 = UseSpline ? &sp_soa(r0 + 3, c0) : nullptr;
+                const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, c0);
+                const Net* __restrict__ px0 = &x0_v(src, c0);
+                const Net* __restrict__ px1_0 = &x1_v(src * 3 + 0, c0);
+                const Net* __restrict__ px1_1 = &x1_v(src * 3 + 1, c0);
+                const Net* __restrict__ px1_2 = &x1_v(src * 3 + 2, c0);
+                const Net* __restrict__ px2_0 = &x2_v(src * 5 + 0, c0);
+                const Net* __restrict__ px2_1 = &x2_v(src * 5 + 1, c0);
+                const Net* __restrict__ px2_2 = &x2_v(src * 5 + 2, c0);
+                const Net* __restrict__ px2_3 = &x2_v(src * 5 + 3, c0);
+                const Net* __restrict__ px2_4 = &x2_v(src * 5 + 4, c0);
+                auto ev = [&](int i, int c) -> Net {
+                  const int wo = M.wo[i];
+                  if constexpr (UseSpline)
+                    return (((sc3[wo + c] * t + sc2[wo + c]) * t + sc1[wo + c]) * t + sc0[wo + c]) * M.pw[i];
+                  else
+                    return tw[wo + c] * M.pw[i];
+                };
 #if defined(_OPENMP)
 #pragma omp simd
 #endif
-              for (int c = 0; c < mul; ++c) {
-                const Net xv0 = x0_v(src, c);
-                const Net xv1_0 = x1_v(src * 3 + 0, c), xv1_1 = x1_v(src * 3 + 1, c), xv1_2 = x1_v(src * 3 + 2, c);
-                const Net xv2_0 = x2_v(src * 5 + 0, c), xv2_1 = x2_v(src * 5 + 1, c), xv2_2 = x2_v(src * 5 + 2, c),
-                          xv2_3 = x2_v(src * 5 + 3, c), xv2_4 = x2_v(src * 5 + 4, c);
-                detail::l2_fwd_ins0(xv0, ev(0, c), sh0, o0(dst, M.co[0] + c));
-                detail::l2_fwd_ins1(xv1_0, xv1_1, xv1_2, ev(1, c), sh1, sh2, sh3, o0(dst, M.co[1] + c));
-                detail::l2_fwd_ins2(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(2, c), sh4, sh5, sh6, sh7, sh8, o0(dst, M.co[2] + c));
-                detail::l2_fwd_ins3(xv0, ev(3, c), sh1, sh2, sh3, o1(dst * 3 + 0, M.co[3] + c), o1(dst * 3 + 1, M.co[3] + c), o1(dst * 3 + 2, M.co[3] + c));
-                detail::l2_fwd_ins4(xv1_0, xv1_1, xv1_2, ev(4, c), sh0, o1(dst * 3 + 0, M.co[4] + c), o1(dst * 3 + 1, M.co[4] + c), o1(dst * 3 + 2, M.co[4] + c));
-                detail::l2_fwd_ins5(xv1_0, xv1_1, xv1_2, ev(5, c), sh4, sh5, sh6, sh7, sh8, o1(dst * 3 + 0, M.co[5] + c), o1(dst * 3 + 1, M.co[5] + c), o1(dst * 3 + 2, M.co[5] + c));
-                detail::l2_fwd_ins6(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(6, c), sh1, sh2, sh3, o1(dst * 3 + 0, M.co[6] + c), o1(dst * 3 + 1, M.co[6] + c), o1(dst * 3 + 2, M.co[6] + c));
-                detail::l2_fwd_ins7(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(7, c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, o1(dst * 3 + 0, M.co[7] + c), o1(dst * 3 + 1, M.co[7] + c), o1(dst * 3 + 2, M.co[7] + c));
-                detail::l2_fwd_ins8(xv0, ev(8, c), sh4, sh5, sh6, sh7, sh8, o2(dst * 5 + 0, M.co[8] + c), o2(dst * 5 + 1, M.co[8] + c), o2(dst * 5 + 2, M.co[8] + c), o2(dst * 5 + 3, M.co[8] + c), o2(dst * 5 + 4, M.co[8] + c));
-                detail::l2_fwd_ins9(xv1_0, xv1_1, xv1_2, ev(9, c), sh1, sh2, sh3, o2(dst * 5 + 0, M.co[9] + c), o2(dst * 5 + 1, M.co[9] + c), o2(dst * 5 + 2, M.co[9] + c), o2(dst * 5 + 3, M.co[9] + c), o2(dst * 5 + 4, M.co[9] + c));
-                detail::l2_fwd_ins10(xv1_0, xv1_1, xv1_2, ev(10, c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, o2(dst * 5 + 0, M.co[10] + c), o2(dst * 5 + 1, M.co[10] + c), o2(dst * 5 + 2, M.co[10] + c), o2(dst * 5 + 3, M.co[10] + c), o2(dst * 5 + 4, M.co[10] + c));
-                detail::l2_fwd_ins11(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(11, c), sh0, o2(dst * 5 + 0, M.co[11] + c), o2(dst * 5 + 1, M.co[11] + c), o2(dst * 5 + 2, M.co[11] + c), o2(dst * 5 + 3, M.co[11] + c), o2(dst * 5 + 4, M.co[11] + c));
-                detail::l2_fwd_ins12(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(12, c), sh4, sh5, sh6, sh7, sh8, o2(dst * 5 + 0, M.co[12] + c), o2(dst * 5 + 1, M.co[12] + c), o2(dst * 5 + 2, M.co[12] + c), o2(dst * 5 + 3, M.co[12] + c), o2(dst * 5 + 4, M.co[12] + c));
-                detail::l2_fwd_ins13(xv0, ev(13, c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, o3(dst * 7 + 0, M.co[13] + c), o3(dst * 7 + 1, M.co[13] + c), o3(dst * 7 + 2, M.co[13] + c), o3(dst * 7 + 3, M.co[13] + c), o3(dst * 7 + 4, M.co[13] + c), o3(dst * 7 + 5, M.co[13] + c), o3(dst * 7 + 6, M.co[13] + c));
-                detail::l2_fwd_ins14(xv1_0, xv1_1, xv1_2, ev(14, c), sh4, sh5, sh6, sh7, sh8, o3(dst * 7 + 0, M.co[14] + c), o3(dst * 7 + 1, M.co[14] + c), o3(dst * 7 + 2, M.co[14] + c), o3(dst * 7 + 3, M.co[14] + c), o3(dst * 7 + 4, M.co[14] + c), o3(dst * 7 + 5, M.co[14] + c), o3(dst * 7 + 6, M.co[14] + c));
-                detail::l2_fwd_ins15(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(15, c), sh1, sh2, sh3, o3(dst * 7 + 0, M.co[15] + c), o3(dst * 7 + 1, M.co[15] + c), o3(dst * 7 + 2, M.co[15] + c), o3(dst * 7 + 3, M.co[15] + c), o3(dst * 7 + 4, M.co[15] + c), o3(dst * 7 + 5, M.co[15] + c), o3(dst * 7 + 6, M.co[15] + c));
-                detail::l2_fwd_ins16(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(16, c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, o3(dst * 7 + 0, M.co[16] + c), o3(dst * 7 + 1, M.co[16] + c), o3(dst * 7 + 2, M.co[16] + c), o3(dst * 7 + 3, M.co[16] + c), o3(dst * 7 + 4, M.co[16] + c), o3(dst * 7 + 5, M.co[16] + c), o3(dst * 7 + 6, M.co[16] + c));
+                for (int c = 0; c < cn; ++c) {
+                  const Net xv0 = px0[c], xv1_0 = px1_0[c], xv1_1 = px1_1[c], xv1_2 = px1_2[c];
+                  const Net xv2_0 = px2_0[c], xv2_1 = px2_1[c], xv2_2 = px2_2[c], xv2_3 = px2_3[c], xv2_4 = px2_4[c];
+                  detail::l2_fwd_ins0(xv0, ev(0, c), sh0, a0[0][c]);
+                  detail::l2_fwd_ins1(xv1_0, xv1_1, xv1_2, ev(1, c), sh1, sh2, sh3, a0[1][c]);
+                  detail::l2_fwd_ins2(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(2, c), sh4, sh5, sh6, sh7, sh8, a0[2][c]);
+                  detail::l2_fwd_ins3(xv0, ev(3, c), sh1, sh2, sh3, a1[0][c], a1[1][c], a1[2][c]);
+                  detail::l2_fwd_ins4(xv1_0, xv1_1, xv1_2, ev(4, c), sh0, a1[3][c], a1[4][c], a1[5][c]);
+                  detail::l2_fwd_ins5(xv1_0, xv1_1, xv1_2, ev(5, c), sh4, sh5, sh6, sh7, sh8, a1[6][c], a1[7][c], a1[8][c]);
+                  detail::l2_fwd_ins6(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(6, c), sh1, sh2, sh3, a1[9][c], a1[10][c], a1[11][c]);
+                  detail::l2_fwd_ins7(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(7, c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, a1[12][c], a1[13][c], a1[14][c]);
+                }
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+                for (int c = 0; c < cn; ++c) {
+                  const Net xv0 = px0[c], xv1_0 = px1_0[c], xv1_1 = px1_1[c], xv1_2 = px1_2[c];
+                  const Net xv2_0 = px2_0[c], xv2_1 = px2_1[c], xv2_2 = px2_2[c], xv2_3 = px2_3[c], xv2_4 = px2_4[c];
+                  detail::l2_fwd_ins8(xv0, ev(8, c), sh4, sh5, sh6, sh7, sh8, a2[0][c], a2[1][c], a2[2][c], a2[3][c], a2[4][c]);
+                  detail::l2_fwd_ins9(xv1_0, xv1_1, xv1_2, ev(9, c), sh1, sh2, sh3, a2[5][c], a2[6][c], a2[7][c], a2[8][c], a2[9][c]);
+                  detail::l2_fwd_ins10(xv1_0, xv1_1, xv1_2, ev(10, c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, a2[10][c], a2[11][c], a2[12][c], a2[13][c], a2[14][c]);
+                  detail::l2_fwd_ins11(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(11, c), sh0, a2[15][c], a2[16][c], a2[17][c], a2[18][c], a2[19][c]);
+                  detail::l2_fwd_ins12(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(12, c), sh4, sh5, sh6, sh7, sh8, a2[20][c], a2[21][c], a2[22][c], a2[23][c], a2[24][c]);
+                }
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+                for (int c = 0; c < cn; ++c) {
+                  const Net xv0 = px0[c], xv1_0 = px1_0[c], xv1_1 = px1_1[c], xv1_2 = px1_2[c];
+                  const Net xv2_0 = px2_0[c], xv2_1 = px2_1[c], xv2_2 = px2_2[c], xv2_3 = px2_3[c], xv2_4 = px2_4[c];
+                  detail::l2_fwd_ins13(xv0, ev(13, c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, a3[0][c], a3[1][c], a3[2][c], a3[3][c], a3[4][c], a3[5][c], a3[6][c]);
+                  detail::l2_fwd_ins14(xv1_0, xv1_1, xv1_2, ev(14, c), sh4, sh5, sh6, sh7, sh8, a3[7][c], a3[8][c], a3[9][c], a3[10][c], a3[11][c], a3[12][c], a3[13][c]);
+                  detail::l2_fwd_ins15(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(15, c), sh1, sh2, sh3, a3[14][c], a3[15][c], a3[16][c], a3[17][c], a3[18][c], a3[19][c], a3[20][c]);
+                  detail::l2_fwd_ins16(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, ev(16, c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, a3[21][c], a3[22][c], a3[23][c], a3[24][c], a3[25][c], a3[26][c], a3[27][c]);
+                }
               }
+              for (int i = 0; i < 3; ++i) for (int c = 0; c < cn; ++c) o0(dst, M.co[i] + c0 + c) = a0[i][c];
+              for (int i = 0; i < 5; ++i) for (int m = 0; m < 3; ++m) for (int c = 0; c < cn; ++c) o1(dst * 3 + m, M.co[3 + i] + c0 + c) = a1[i * 3 + m][c];
+              for (int i = 0; i < 5; ++i) for (int m = 0; m < 5; ++m) for (int c = 0; c < cn; ++c) o2(dst * 5 + m, M.co[8 + i] + c0 + c) = a2[i * 5 + m][c];
+              for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) for (int c = 0; c < cn; ++c) o3(dst * 7 + m, M.co[13 + i] + c0 + c) = a3[i * 7 + m][c];
             }
           });
       return;
@@ -1472,10 +1517,15 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
                               IView1D src_offsets, IView1D dst_offsets, IView1D dst_edges,
                               const ConvTP& tp, const RadialSpline* spline,
                               bool compute_d_node_up, IView1D edge_pair) {
+  auto d_grp = [&](int gi) -> View2D {
+    return (compute_d_node_up && gi < static_cast<int>(d_node_up.groups.size()))
+               ? d_node_up.groups[gi]
+               : View2D();
+  };
   if (compute_d_node_up) {
     for (auto& g : d_node_up.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
   }
-  const int N = d_node_up.n_nodes;
+  const int N = node_up.n_nodes;
   const int N_dst = d_msg.n_nodes;
   const int E = static_cast<int>(edge_src.extent(0));
   if (E == 0 || N_dst == 0) return;
@@ -1515,7 +1565,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     if (mul <= 256) {
       const int tsz = (mul <= 64) ? 64 : ((mul <= 128) ? 128 : 256);
-      auto dx0 = d_node_up.groups[0];
+      auto dx0 = d_grp(0);
       auto launch_l0 = [&](auto need_dx_tag) {
         constexpr bool kDX = decltype(need_dx_tag)::value;
         ConvL0BwdDstFunctor<UseSpline, kDX> fn{
@@ -1600,94 +1650,107 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
 #else
     if (!UseSpline || use_soa) {
       const Net f0 = cg_val(cb0), f1 = cg_val(cb1), f2 = cg_val(cb2), f3 = cg_val(cb3);
-      auto dx0 = d_node_up.groups[0];
-      Kokkos::parallel_for(
-          "mp::conv_tp_l0_bwd_cpu_simd", RangePolicy(0, N), KOKKOS_LAMBDA(const int src) {
-            const Net* __restrict__ px = &x0(src, 0);
-            Net* __restrict__ pdx = compute_d_node_up ? &dx0(src, 0) : nullptr;
-            const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
-            for (int e = e0; e < e1; ++e) {
-              const int dst = edge_dst(e);
-              if (dst >= N_dst) continue;
-              const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
-              const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
-              const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
-                        sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-              int r0 = 0; Net t = Net(0), ih = Net(0);
-              if (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
-              const Net* __restrict__ c0 = UseSpline ? &sp_soa(r0 + 0, 0) : nullptr;
-              const Net* __restrict__ c1 = UseSpline ? &sp_soa(r0 + 1, 0) : nullptr;
-              const Net* __restrict__ c2 = UseSpline ? &sp_soa(r0 + 2, 0) : nullptr;
-              const Net* __restrict__ c3 = UseSpline ? &sp_soa(r0 + 3, 0) : nullptr;
-              const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, 0);
-              Net* __restrict__ dtw = UseSpline ? nullptr : &d_tp_w(e, 0);
-              const Net* __restrict__ pm0 = &dm0(dst, 0);
-              const Net* __restrict__ pm1_0 = &dm1(dst * 3 + 0, 0), * __restrict__ pm1_1 = &dm1(dst * 3 + 1, 0), * __restrict__ pm1_2 = &dm1(dst * 3 + 2, 0);
-              const Net* __restrict__ pm2_0 = &dm2(dst * 5 + 0, 0), * __restrict__ pm2_1 = &dm2(dst * 5 + 1, 0), * __restrict__ pm2_2 = &dm2(dst * 5 + 2, 0),
-                                    * __restrict__ pm2_3 = &dm2(dst * 5 + 3, 0), * __restrict__ pm2_4 = &dm2(dst * 5 + 4, 0);
-              const Net* __restrict__ pm3_0 = &dm3(dst * 7 + 0, 0), * __restrict__ pm3_1 = &dm3(dst * 7 + 1, 0), * __restrict__ pm3_2 = &dm3(dst * 7 + 2, 0),
-                                    * __restrict__ pm3_3 = &dm3(dst * 7 + 3, 0), * __restrict__ pm3_4 = &dm3(dst * 7 + 4, 0), * __restrict__ pm3_5 = &dm3(dst * 7 + 5, 0),
-                                    * __restrict__ pm3_6 = &dm3(dst * 7 + 6, 0);
-              Net d0 = Net(0), d1 = Net(0), d2 = Net(0), d3 = Net(0);
-              Net d4 = Net(0), d5 = Net(0), d6 = Net(0), d7 = Net(0), d8 = Net(0);
-              Net d9 = Net(0), d10 = Net(0), d11 = Net(0), d12 = Net(0), d13 = Net(0), d14 = Net(0), d15 = Net(0);
-              Net loc_dr = Net(0);
+      auto dx0 = d_grp(0);
+      auto run_l0_bwd_cpu = [&](auto dx_tag) {
+        constexpr bool kDX = decltype(dx_tag)::value;
+        Kokkos::parallel_for(
+            "mp::conv_tp_l0_bwd_cpu_simd", RangePolicy(0, N), KOKKOS_LAMBDA(const int src) {
+              constexpr int kV = 16;
+              const Net* __restrict__ px = &x0(src, 0);
+              Net* __restrict__ pdx = kDX ? &dx0(src, 0) : nullptr;
+              const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
+              for (int e = e0; e < e1; ++e) {
+                const int dst = edge_dst(e);
+                if (dst >= N_dst) continue;
+                const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
+                const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
+                const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
+                          sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
+                int r0 = 0; Net t = Net(0), ih = Net(0);
+                if constexpr (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
+                const Net* __restrict__ c0 = UseSpline ? &sp_soa(r0 + 0, 0) : nullptr;
+                const Net* __restrict__ c1 = UseSpline ? &sp_soa(r0 + 1, 0) : nullptr;
+                const Net* __restrict__ c2 = UseSpline ? &sp_soa(r0 + 2, 0) : nullptr;
+                const Net* __restrict__ c3 = UseSpline ? &sp_soa(r0 + 3, 0) : nullptr;
+                const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, 0);
+                Net* __restrict__ dtw = UseSpline ? nullptr : &d_tp_w(e, 0);
+                const Net* __restrict__ pm0 = &dm0(dst, 0);
+                const Net* __restrict__ pm1_0 = &dm1(dst * 3 + 0, 0), * __restrict__ pm1_1 = &dm1(dst * 3 + 1, 0), * __restrict__ pm1_2 = &dm1(dst * 3 + 2, 0);
+                const Net* __restrict__ pm2_0 = &dm2(dst * 5 + 0, 0), * __restrict__ pm2_1 = &dm2(dst * 5 + 1, 0), * __restrict__ pm2_2 = &dm2(dst * 5 + 2, 0),
+                                      * __restrict__ pm2_3 = &dm2(dst * 5 + 3, 0), * __restrict__ pm2_4 = &dm2(dst * 5 + 4, 0);
+                const Net* __restrict__ pm3_0 = &dm3(dst * 7 + 0, 0), * __restrict__ pm3_1 = &dm3(dst * 7 + 1, 0), * __restrict__ pm3_2 = &dm3(dst * 7 + 2, 0),
+                                      * __restrict__ pm3_3 = &dm3(dst * 7 + 3, 0), * __restrict__ pm3_4 = &dm3(dst * 7 + 4, 0), * __restrict__ pm3_5 = &dm3(dst * 7 + 5, 0),
+                                      * __restrict__ pm3_6 = &dm3(dst * 7 + 6, 0);
+                alignas(64) Net dv[16][kV] = {};
+                alignas(64) Net drv[kV] = {};
+                for (int cb = 0; cb < mul; cb += kV) {
+                  const int cn = (cb + kV <= mul) ? kV : (mul - cb);
 #if defined(_OPENMP)
-#pragma omp simd reduction(+:d0,d1,d2,d3,d4,d5,d6,d7,d8,d9,d10,d11,d12,d13,d14,d15,loc_dr)
+#pragma omp simd
 #endif
-              for (int c = 0; c < mul; ++c) {
-                const Net xv = px[c];
-                Net w0, w1, w2, w3, dw0 = Net(0), dw1 = Net(0), dw2 = Net(0), dw3 = Net(0);
-                if constexpr (UseSpline) {
-                  w0 = ((c3[wo0 + c] * t + c2[wo0 + c]) * t + c1[wo0 + c]) * t + c0[wo0 + c];
-                  dw0 = ((Net(3) * c3[wo0 + c] * t + Net(2) * c2[wo0 + c]) * t + c1[wo0 + c]) * ih;
-                  w1 = ((c3[wo1 + c] * t + c2[wo1 + c]) * t + c1[wo1 + c]) * t + c0[wo1 + c];
-                  dw1 = ((Net(3) * c3[wo1 + c] * t + Net(2) * c2[wo1 + c]) * t + c1[wo1 + c]) * ih;
-                  w2 = ((c3[wo2 + c] * t + c2[wo2 + c]) * t + c1[wo2 + c]) * t + c0[wo2 + c];
-                  dw2 = ((Net(3) * c3[wo2 + c] * t + Net(2) * c2[wo2 + c]) * t + c1[wo2 + c]) * ih;
-                  w3 = ((c3[wo3 + c] * t + c2[wo3 + c]) * t + c1[wo3 + c]) * t + c0[wo3 + c];
-                  dw3 = ((Net(3) * c3[wo3 + c] * t + Net(2) * c2[wo3 + c]) * t + c1[wo3 + c]) * ih;
-                } else {
-                  w0 = tw[wo0 + c]; w1 = tw[wo1 + c]; w2 = tw[wo2 + c]; w3 = tw[wo3 + c];
+                  for (int cc = 0; cc < cn; ++cc) {
+                    const int c = cb + cc;
+                    const Net xv = px[c];
+                    Net w0, w1, w2, w3, dw0 = Net(0), dw1 = Net(0), dw2 = Net(0), dw3 = Net(0);
+                    if constexpr (UseSpline) {
+                      w0 = ((c3[wo0 + c] * t + c2[wo0 + c]) * t + c1[wo0 + c]) * t + c0[wo0 + c];
+                      dw0 = ((Net(3) * c3[wo0 + c] * t + Net(2) * c2[wo0 + c]) * t + c1[wo0 + c]) * ih;
+                      w1 = ((c3[wo1 + c] * t + c2[wo1 + c]) * t + c1[wo1 + c]) * t + c0[wo1 + c];
+                      dw1 = ((Net(3) * c3[wo1 + c] * t + Net(2) * c2[wo1 + c]) * t + c1[wo1 + c]) * ih;
+                      w2 = ((c3[wo2 + c] * t + c2[wo2 + c]) * t + c1[wo2 + c]) * t + c0[wo2 + c];
+                      dw2 = ((Net(3) * c3[wo2 + c] * t + Net(2) * c2[wo2 + c]) * t + c1[wo2 + c]) * ih;
+                      w3 = ((c3[wo3 + c] * t + c2[wo3 + c]) * t + c1[wo3 + c]) * t + c0[wo3 + c];
+                      dw3 = ((Net(3) * c3[wo3 + c] * t + Net(2) * c2[wo3 + c]) * t + c1[wo3 + c]) * ih;
+                    } else {
+                      w0 = tw[wo0 + c]; w1 = tw[wo1 + c]; w2 = tw[wo2 + c]; w3 = tw[wo3 + c];
+                    }
+                    const Net m0 = pm0[c];
+                    const Net s0 = f0 * sh0 * m0;
+                    const Net g0 = xv * s0;
+                    dv[0][cc] += w0 * xv * m0;
+
+                    const Net m1_0 = pm1_0[c], m1_1 = pm1_1[c], m1_2 = pm1_2[c];
+                    const Net w1x = w1 * xv;
+                    dv[1][cc] += w1x * m1_0; dv[2][cc] += w1x * m1_1; dv[3][cc] += w1x * m1_2;
+                    const Net s1 = f1 * (sh1 * m1_0 + sh2 * m1_1 + sh3 * m1_2);
+                    const Net g1 = xv * s1;
+
+                    const Net m2_0 = pm2_0[c], m2_1 = pm2_1[c], m2_2 = pm2_2[c], m2_3 = pm2_3[c], m2_4 = pm2_4[c];
+                    const Net w2x = w2 * xv;
+                    dv[4][cc] += w2x * m2_0; dv[5][cc] += w2x * m2_1; dv[6][cc] += w2x * m2_2; dv[7][cc] += w2x * m2_3; dv[8][cc] += w2x * m2_4;
+                    const Net s2 = f2 * (sh4 * m2_0 + sh5 * m2_1 + sh6 * m2_2 + sh7 * m2_3 + sh8 * m2_4);
+                    const Net g2 = xv * s2;
+
+                    const Net m3_0 = pm3_0[c], m3_1 = pm3_1[c], m3_2 = pm3_2[c], m3_3 = pm3_3[c],
+                              m3_4 = pm3_4[c], m3_5 = pm3_5[c], m3_6 = pm3_6[c];
+                    const Net w3x = w3 * xv;
+                    dv[9][cc] += w3x * m3_0; dv[10][cc] += w3x * m3_1; dv[11][cc] += w3x * m3_2; dv[12][cc] += w3x * m3_3;
+                    dv[13][cc] += w3x * m3_4; dv[14][cc] += w3x * m3_5; dv[15][cc] += w3x * m3_6;
+                    const Net s3 = f3 * (sh9 * m3_0 + sh10 * m3_1 + sh11 * m3_2 + sh12 * m3_3 +
+                                         sh13 * m3_4 + sh14 * m3_5 + sh15 * m3_6);
+                    const Net g3 = xv * s3;
+
+                    if constexpr (kDX) pdx[c] += w0 * s0 + w1 * s1 + w2 * s2 + w3 * s3;
+                    if constexpr (UseSpline) drv[cc] += g0 * dw0 + g1 * dw1 + g2 * dw2 + g3 * dw3;
+                    else { dtw[wo0 + c] = g0; dtw[wo1 + c] = g1; dtw[wo2 + c] = g2; dtw[wo3 + c] = g3; }
+                  }
                 }
-                const Net m0 = pm0[c];
-                const Net s0 = f0 * sh0 * m0;
-                const Net g0 = xv * s0;
-                d0 += w0 * xv * m0;
-
-                const Net m1_0 = pm1_0[c], m1_1 = pm1_1[c], m1_2 = pm1_2[c];
-                const Net w1x = w1 * xv;
-                d1 += w1x * m1_0; d2 += w1x * m1_1; d3 += w1x * m1_2;
-                const Net s1 = f1 * (sh1 * m1_0 + sh2 * m1_1 + sh3 * m1_2);
-                const Net g1 = xv * s1;
-
-                const Net m2_0 = pm2_0[c], m2_1 = pm2_1[c], m2_2 = pm2_2[c], m2_3 = pm2_3[c], m2_4 = pm2_4[c];
-                const Net w2x = w2 * xv;
-                d4 += w2x * m2_0; d5 += w2x * m2_1; d6 += w2x * m2_2; d7 += w2x * m2_3; d8 += w2x * m2_4;
-                const Net s2 = f2 * (sh4 * m2_0 + sh5 * m2_1 + sh6 * m2_2 + sh7 * m2_3 + sh8 * m2_4);
-                const Net g2 = xv * s2;
-
-                const Net m3_0 = pm3_0[c], m3_1 = pm3_1[c], m3_2 = pm3_2[c], m3_3 = pm3_3[c],
-                          m3_4 = pm3_4[c], m3_5 = pm3_5[c], m3_6 = pm3_6[c];
-                const Net w3x = w3 * xv;
-                d9 += w3x * m3_0; d10 += w3x * m3_1; d11 += w3x * m3_2; d12 += w3x * m3_3;
-                d13 += w3x * m3_4; d14 += w3x * m3_5; d15 += w3x * m3_6;
-                const Net s3 = f3 * (sh9 * m3_0 + sh10 * m3_1 + sh11 * m3_2 + sh12 * m3_3 +
-                                     sh13 * m3_4 + sh14 * m3_5 + sh15 * m3_6);
-                const Net g3 = xv * s3;
-
-                if (compute_d_node_up) pdx[c] += w0 * s0 + w1 * s1 + w2 * s2 + w3 * s3;
-                if constexpr (UseSpline) loc_dr += g0 * dw0 + g1 * dw1 + g2 * dw2 + g3 * dw3;
-                else { dtw[wo0 + c] = g0; dtw[wo1 + c] = g1; dtw[wo2 + c] = g2; dtw[wo3 + c] = g3; }
+                Net dsum[16] = {};
+                Net dr_sum = Net(0);
+                for (int cc = 0; cc < kV; ++cc) {
+                  for (int j = 0; j < 16; ++j) dsum[j] += dv[j][cc];
+                  dr_sum += drv[cc];
+                }
+                d_sh(e, 0) += f0 * dsum[0];
+                for (int j = 1; j < 4; ++j) d_sh(e, j) += f1 * dsum[j];
+                for (int j = 4; j < 9; ++j) d_sh(e, j) += f2 * dsum[j];
+                for (int j = 9; j < 16; ++j) d_sh(e, j) += f3 * dsum[j];
+                if constexpr (UseSpline) d_edge_dr(e) += static_cast<Real>(dr_sum);
               }
-              d_sh(e, 0) += f0 * d0;
-              d_sh(e, 1) += f1 * d1; d_sh(e, 2) += f1 * d2; d_sh(e, 3) += f1 * d3;
-              d_sh(e, 4) += f2 * d4; d_sh(e, 5) += f2 * d5; d_sh(e, 6) += f2 * d6; d_sh(e, 7) += f2 * d7; d_sh(e, 8) += f2 * d8;
-              d_sh(e, 9) += f3 * d9; d_sh(e, 10) += f3 * d10; d_sh(e, 11) += f3 * d11; d_sh(e, 12) += f3 * d12;
-              d_sh(e, 13) += f3 * d13; d_sh(e, 14) += f3 * d14; d_sh(e, 15) += f3 * d15;
-              if constexpr (UseSpline) d_edge_dr(e) += static_cast<Real>(loc_dr);
-            }
-          });
+            });
+      };
+      if (compute_d_node_up) run_l0_bwd_cpu(std::true_type{});
+      else                   run_l0_bwd_cpu(std::false_type{});
       return;
     }
     Kokkos::parallel_for(
@@ -1736,7 +1799,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
 #endif
 
     if (compute_d_node_up) {
-      auto dx0 = d_node_up.groups[0];
+      auto dx0 = d_grp(0);
       Kokkos::parallel_for(
           "mp::conv_tp_l0_bwd_x_csr", RangePolicy(0, N * mul), KOKKOS_LAMBDA(const int idx) {
             const int src = idx / mul, c = idx % mul;
@@ -1799,7 +1862,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
         M.co[i] = tp.instrs[i].out_col_offset;
         M.pw[i] = static_cast<Net>(tp.l1_pw_scale[i]);
       }
-      auto dx0 = d_node_up.groups[0], dx1 = d_node_up.groups[1];
+      auto dx0 = d_grp(0), dx1 = d_grp(1);
       if (mul <= 128 && !sp_sqrt_grid) {
         const int tsz = (mul <= 64) ? 64 : 128;
         auto launch_l1_dst = [&](auto need_dx_tag) {
@@ -1844,70 +1907,94 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
     }
 #else
     if (!UseSpline || use_soa) {
-      auto dx0 = d_node_up.groups[0], dx1 = d_node_up.groups[1];
-      Kokkos::parallel_for(
-          "mp::conv_tp_l1_bwd_cpu_simd", RangePolicy(0, N), KOKKOS_LAMBDA(const int src) {
-            const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
-            for (int e = e0; e < e1; ++e) {
-              const int dst = edge_dst(e);
-              if (dst >= N_dst) continue;
-              const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
-              const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
-              const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
-                        sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-              int r0 = 0; Net t = Net(0), ih = Net(0);
-              if (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
-              const Net* __restrict__ c0 = UseSpline ? &sp_soa(r0 + 0, 0) : nullptr;
-              const Net* __restrict__ c1 = UseSpline ? &sp_soa(r0 + 1, 0) : nullptr;
-              const Net* __restrict__ c2 = UseSpline ? &sp_soa(r0 + 2, 0) : nullptr;
-              const Net* __restrict__ c3 = UseSpline ? &sp_soa(r0 + 3, 0) : nullptr;
-              const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, 0);
-              Net* __restrict__ dtw = UseSpline ? nullptr : &d_tp_w(e, 0);
-              Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
-              Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
-              Net dsh9 = Net(0), dsh10 = Net(0), dsh11 = Net(0), dsh12 = Net(0),
-                  dsh13 = Net(0), dsh14 = Net(0), dsh15 = Net(0);
-              Net loc_dr = Net(0);
-              auto ev = [&](int wo, int c, Net pw, Net& w, Net& dw) {
-                if constexpr (UseSpline) {
-                  const Net a0 = c0[wo + c], a1 = c1[wo + c], a2 = c2[wo + c], a3 = c3[wo + c];
-                  w = (((a3 * t + a2) * t + a1) * t + a0) * pw;
-                  dw = (((Net(3) * a3 * t + Net(2) * a2) * t + a1) * ih) * pw;
-                } else {
-                  w = tw[wo + c] * pw;
-                  dw = Net(0);
-                }
-              };
+      auto dx0 = d_grp(0), dx1 = d_grp(1);
+      auto run_l1_bwd_cpu = [&](auto dx_tag) {
+        constexpr bool kDX = decltype(dx_tag)::value;
+        Kokkos::parallel_for(
+            "mp::conv_tp_l1_bwd_cpu_simd", RangePolicy(0, N), KOKKOS_LAMBDA(const int src) {
+              constexpr int kV = 16;
+              const Net* __restrict__ px0 = &x0_v(src, 0);
+              const Net* __restrict__ px1_0 = &x1_v(src * 3 + 0, 0);
+              const Net* __restrict__ px1_1 = &x1_v(src * 3 + 1, 0);
+              const Net* __restrict__ px1_2 = &x1_v(src * 3 + 2, 0);
+              Net* __restrict__ pdx0 = kDX ? &dx0(src, 0) : nullptr;
+              Net* __restrict__ pdx1_0 = kDX ? &dx1(src * 3 + 0, 0) : nullptr;
+              Net* __restrict__ pdx1_1 = kDX ? &dx1(src * 3 + 1, 0) : nullptr;
+              Net* __restrict__ pdx1_2 = kDX ? &dx1(src * 3 + 2, 0) : nullptr;
+              const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
+              for (int e = e0; e < e1; ++e) {
+                const int dst = edge_dst(e);
+                if (dst >= N_dst) continue;
+                const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
+                const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
+                const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
+                          sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
+                int r0 = 0; Net t = Net(0), ih = Net(0);
+                if constexpr (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
+                const Net* __restrict__ sc0 = UseSpline ? &sp_soa(r0 + 0, 0) : nullptr;
+                const Net* __restrict__ sc1 = UseSpline ? &sp_soa(r0 + 1, 0) : nullptr;
+                const Net* __restrict__ sc2 = UseSpline ? &sp_soa(r0 + 2, 0) : nullptr;
+                const Net* __restrict__ sc3 = UseSpline ? &sp_soa(r0 + 3, 0) : nullptr;
+                const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, 0);
+                Net* __restrict__ dtw = UseSpline ? nullptr : &d_tp_w(e, 0);
+                const Net* __restrict__ pdm0 = &dm0(dst, 0);
+                const Net* __restrict__ pdm1_0 = &dm1(dst * 3 + 0, 0), * __restrict__ pdm1_1 = &dm1(dst * 3 + 1, 0), * __restrict__ pdm1_2 = &dm1(dst * 3 + 2, 0);
+                const Net* __restrict__ pdm2_0 = &dm2(dst * 5 + 0, 0), * __restrict__ pdm2_1 = &dm2(dst * 5 + 1, 0), * __restrict__ pdm2_2 = &dm2(dst * 5 + 2, 0),
+                                      * __restrict__ pdm2_3 = &dm2(dst * 5 + 3, 0), * __restrict__ pdm2_4 = &dm2(dst * 5 + 4, 0);
+                const Net* __restrict__ pdm3_0 = &dm3(dst * 7 + 0, 0), * __restrict__ pdm3_1 = &dm3(dst * 7 + 1, 0), * __restrict__ pdm3_2 = &dm3(dst * 7 + 2, 0),
+                                      * __restrict__ pdm3_3 = &dm3(dst * 7 + 3, 0), * __restrict__ pdm3_4 = &dm3(dst * 7 + 4, 0), * __restrict__ pdm3_5 = &dm3(dst * 7 + 5, 0),
+                                      * __restrict__ pdm3_6 = &dm3(dst * 7 + 6, 0);
+                alignas(64) Net dv[16][kV] = {};
+                alignas(64) Net drv[kV] = {};
+                auto ev = [&](int wo, int c, Net pw, Net& w, Net& dw) {
+                  if constexpr (UseSpline) {
+                    const Net a0 = sc0[wo + c], a1 = sc1[wo + c], a2 = sc2[wo + c], a3 = sc3[wo + c];
+                    w = (((a3 * t + a2) * t + a1) * t + a0) * pw;
+                    dw = (((Net(3) * a3 * t + Net(2) * a2) * t + a1) * ih) * pw;
+                  } else {
+                    w = tw[wo + c] * pw;
+                    dw = Net(0);
+                  }
+                };
+                for (int cb = 0; cb < mul; cb += kV) {
+                  const int cn = (cb + kV <= mul) ? kV : (mul - cb);
 #if defined(_OPENMP)
-#pragma omp simd reduction(+:dsh0,dsh1,dsh2,dsh3,dsh4,dsh5,dsh6,dsh7,dsh8,dsh9,dsh10,dsh11,dsh12,dsh13,dsh14,dsh15,loc_dr)
+#pragma omp simd
 #endif
-              for (int c = 0; c < mul; ++c) {
-                const Net xv0 = x0_v(src, c);
-                const Net xv1_0 = x1_v(src * 3 + 0, c), xv1_1 = x1_v(src * 3 + 1, c), xv1_2 = x1_v(src * 3 + 2, c);
-                Net gx0 = Net(0), gx1_0 = Net(0), gx1_1 = Net(0), gx1_2 = Net(0);
-                Net w, dw, gw;
-                { const Net m0 = dm0(dst, co0 + c); ev(wo0, c, pw0, w, dw); gw = detail::l1_bwd_edge_ins0(xv0, w, m0, sh0, dsh0); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[wo0 + c] = gw * pw0; if (compute_d_node_up) detail::l1_bwd_x_ins0(w, m0, sh0, gx0); }
-                { const Net m0 = dm0(dst, co1 + c); ev(wo1, c, pw1, w, dw); gw = detail::l1_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, m0, sh1, sh2, sh3, dsh1, dsh2, dsh3); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[wo1 + c] = gw * pw1; if (compute_d_node_up) detail::l1_bwd_x_ins1(w, m0, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
-                { const Net m0 = dm1(dst * 3 + 0, co2 + c), m1 = dm1(dst * 3 + 1, co2 + c), m2 = dm1(dst * 3 + 2, co2 + c); ev(wo2, c, pw2, w, dw); gw = detail::l1_bwd_edge_ins2(xv0, w, m0, m1, m2, sh1, sh2, sh3, dsh1, dsh2, dsh3); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[wo2 + c] = gw * pw2; if (compute_d_node_up) detail::l1_bwd_x_ins2(w, m0, m1, m2, sh1, sh2, sh3, gx0); }
-                { const Net m0 = dm1(dst * 3 + 0, co3 + c), m1 = dm1(dst * 3 + 1, co3 + c), m2 = dm1(dst * 3 + 2, co3 + c); ev(wo3, c, pw3, w, dw); gw = detail::l1_bwd_edge_ins3(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh0, dsh0); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[wo3 + c] = gw * pw3; if (compute_d_node_up) detail::l1_bwd_x_ins3(w, m0, m1, m2, sh0, gx1_0, gx1_1, gx1_2); }
-                { const Net m0 = dm1(dst * 3 + 0, co4 + c), m1 = dm1(dst * 3 + 1, co4 + c), m2 = dm1(dst * 3 + 2, co4 + c); ev(wo4, c, pw4, w, dw); gw = detail::l1_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[wo4 + c] = gw * pw4; if (compute_d_node_up) detail::l1_bwd_x_ins4(w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
-                { const Net m0 = dm2(dst * 5 + 0, co5 + c), m1 = dm2(dst * 5 + 1, co5 + c), m2 = dm2(dst * 5 + 2, co5 + c), m3 = dm2(dst * 5 + 3, co5 + c), m4 = dm2(dst * 5 + 4, co5 + c); ev(wo5, c, pw5, w, dw); gw = detail::l1_bwd_edge_ins5(xv0, w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[wo5 + c] = gw * pw5; if (compute_d_node_up) detail::l1_bwd_x_ins5(w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, gx0); }
-                { const Net m0 = dm2(dst * 5 + 0, co6 + c), m1 = dm2(dst * 5 + 1, co6 + c), m2 = dm2(dst * 5 + 2, co6 + c), m3 = dm2(dst * 5 + 3, co6 + c), m4 = dm2(dst * 5 + 4, co6 + c); ev(wo6, c, pw6, w, dw); gw = detail::l1_bwd_edge_ins6(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh1, sh2, sh3, dsh1, dsh2, dsh3); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[wo6 + c] = gw * pw6; if (compute_d_node_up) detail::l1_bwd_x_ins6(w, m0, m1, m2, m3, m4, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
-                { const Net m0 = dm2(dst * 5 + 0, co7 + c), m1 = dm2(dst * 5 + 1, co7 + c), m2 = dm2(dst * 5 + 2, co7 + c), m3 = dm2(dst * 5 + 3, co7 + c), m4 = dm2(dst * 5 + 4, co7 + c); ev(wo7, c, pw7, w, dw); gw = detail::l1_bwd_edge_ins7(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[wo7 + c] = gw * pw7; if (compute_d_node_up) detail::l1_bwd_x_ins7(w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx1_0, gx1_1, gx1_2); }
-                { const Net m0 = dm3(dst * 7 + 0, co8 + c), m1 = dm3(dst * 7 + 1, co8 + c), m2 = dm3(dst * 7 + 2, co8 + c), m3 = dm3(dst * 7 + 3, co8 + c), m4 = dm3(dst * 7 + 4, co8 + c), m5 = dm3(dst * 7 + 5, co8 + c), m6 = dm3(dst * 7 + 6, co8 + c); ev(wo8, c, pw8, w, dw); gw = detail::l1_bwd_edge_ins8(xv0, w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[wo8 + c] = gw * pw8; if (compute_d_node_up) detail::l1_bwd_x_ins8(w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx0); }
-                { const Net m0 = dm3(dst * 7 + 0, co9 + c), m1 = dm3(dst * 7 + 1, co9 + c), m2 = dm3(dst * 7 + 2, co9 + c), m3 = dm3(dst * 7 + 3, co9 + c), m4 = dm3(dst * 7 + 4, co9 + c), m5 = dm3(dst * 7 + 5, co9 + c), m6 = dm3(dst * 7 + 6, co9 + c); ev(wo9, c, pw9, w, dw); gw = detail::l1_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[wo9 + c] = gw * pw9; if (compute_d_node_up) detail::l1_bwd_x_ins9(w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
-                if (compute_d_node_up) {
-                  dx0(src, c) += gx0;
-                  dx1(src * 3 + 0, c) += gx1_0; dx1(src * 3 + 1, c) += gx1_1; dx1(src * 3 + 2, c) += gx1_2;
+                  for (int cc = 0; cc < cn; ++cc) {
+                    const int c = cb + cc;
+                    const Net xv0 = px0[c], xv1_0 = px1_0[c], xv1_1 = px1_1[c], xv1_2 = px1_2[c];
+                    Net gx0 = Net(0), gx1_0 = Net(0), gx1_1 = Net(0), gx1_2 = Net(0);
+                    Net w, dw, gw;
+                    { const Net m0 = pdm0[co0 + c]; ev(wo0, c, pw0, w, dw); gw = detail::l1_bwd_edge_ins0(xv0, w, m0, sh0, dv[0][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[wo0 + c] = gw * pw0; if constexpr (kDX) detail::l1_bwd_x_ins0(w, m0, sh0, gx0); }
+                    { const Net m0 = pdm0[co1 + c]; ev(wo1, c, pw1, w, dw); gw = detail::l1_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, m0, sh1, sh2, sh3, dv[1][cc], dv[2][cc], dv[3][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[wo1 + c] = gw * pw1; if constexpr (kDX) detail::l1_bwd_x_ins1(w, m0, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
+                    { const Net m0 = pdm1_0[co2 + c], m1 = pdm1_1[co2 + c], m2 = pdm1_2[co2 + c]; ev(wo2, c, pw2, w, dw); gw = detail::l1_bwd_edge_ins2(xv0, w, m0, m1, m2, sh1, sh2, sh3, dv[1][cc], dv[2][cc], dv[3][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[wo2 + c] = gw * pw2; if constexpr (kDX) detail::l1_bwd_x_ins2(w, m0, m1, m2, sh1, sh2, sh3, gx0); }
+                    { const Net m0 = pdm1_0[co3 + c], m1 = pdm1_1[co3 + c], m2 = pdm1_2[co3 + c]; ev(wo3, c, pw3, w, dw); gw = detail::l1_bwd_edge_ins3(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh0, dv[0][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[wo3 + c] = gw * pw3; if constexpr (kDX) detail::l1_bwd_x_ins3(w, m0, m1, m2, sh0, gx1_0, gx1_1, gx1_2); }
+                    { const Net m0 = pdm1_0[co4 + c], m1 = pdm1_1[co4 + c], m2 = pdm1_2[co4 + c]; ev(wo4, c, pw4, w, dw); gw = detail::l1_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, dv[4][cc], dv[5][cc], dv[6][cc], dv[7][cc], dv[8][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[wo4 + c] = gw * pw4; if constexpr (kDX) detail::l1_bwd_x_ins4(w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
+                    { const Net m0 = pdm2_0[co5 + c], m1 = pdm2_1[co5 + c], m2 = pdm2_2[co5 + c], m3 = pdm2_3[co5 + c], m4 = pdm2_4[co5 + c]; ev(wo5, c, pw5, w, dw); gw = detail::l1_bwd_edge_ins5(xv0, w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, dv[4][cc], dv[5][cc], dv[6][cc], dv[7][cc], dv[8][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[wo5 + c] = gw * pw5; if constexpr (kDX) detail::l1_bwd_x_ins5(w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, gx0); }
+                    { const Net m0 = pdm2_0[co6 + c], m1 = pdm2_1[co6 + c], m2 = pdm2_2[co6 + c], m3 = pdm2_3[co6 + c], m4 = pdm2_4[co6 + c]; ev(wo6, c, pw6, w, dw); gw = detail::l1_bwd_edge_ins6(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh1, sh2, sh3, dv[1][cc], dv[2][cc], dv[3][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[wo6 + c] = gw * pw6; if constexpr (kDX) detail::l1_bwd_x_ins6(w, m0, m1, m2, m3, m4, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
+                    { const Net m0 = pdm2_0[co7 + c], m1 = pdm2_1[co7 + c], m2 = pdm2_2[co7 + c], m3 = pdm2_3[co7 + c], m4 = pdm2_4[co7 + c]; ev(wo7, c, pw7, w, dw); gw = detail::l1_bwd_edge_ins7(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dv[9][cc], dv[10][cc], dv[11][cc], dv[12][cc], dv[13][cc], dv[14][cc], dv[15][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[wo7 + c] = gw * pw7; if constexpr (kDX) detail::l1_bwd_x_ins7(w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx1_0, gx1_1, gx1_2); }
+                    { const Net m0 = pdm3_0[co8 + c], m1 = pdm3_1[co8 + c], m2 = pdm3_2[co8 + c], m3 = pdm3_3[co8 + c], m4 = pdm3_4[co8 + c], m5 = pdm3_5[co8 + c], m6 = pdm3_6[co8 + c]; ev(wo8, c, pw8, w, dw); gw = detail::l1_bwd_edge_ins8(xv0, w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dv[9][cc], dv[10][cc], dv[11][cc], dv[12][cc], dv[13][cc], dv[14][cc], dv[15][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[wo8 + c] = gw * pw8; if constexpr (kDX) detail::l1_bwd_x_ins8(w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx0); }
+                    { const Net m0 = pdm3_0[co9 + c], m1 = pdm3_1[co9 + c], m2 = pdm3_2[co9 + c], m3 = pdm3_3[co9 + c], m4 = pdm3_4[co9 + c], m5 = pdm3_5[co9 + c], m6 = pdm3_6[co9 + c]; ev(wo9, c, pw9, w, dw); gw = detail::l1_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, dv[4][cc], dv[5][cc], dv[6][cc], dv[7][cc], dv[8][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[wo9 + c] = gw * pw9; if constexpr (kDX) detail::l1_bwd_x_ins9(w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
+                    if constexpr (kDX) {
+                      pdx0[c] += gx0;
+                      pdx1_0[c] += gx1_0; pdx1_1[c] += gx1_1; pdx1_2[c] += gx1_2;
+                    }
+                  }
                 }
+                Net dsum[16] = {};
+                Net dr_sum = Net(0);
+                for (int cc = 0; cc < kV; ++cc) {
+                  for (int j = 0; j < 16; ++j) dsum[j] += dv[j][cc];
+                  dr_sum += drv[cc];
+                }
+                for (int j = 0; j < 16; ++j) d_sh(e, j) += dsum[j];
+                if constexpr (UseSpline) d_edge_dr(e) += static_cast<Real>(dr_sum);
               }
-              d_sh(e, 0) += dsh0; d_sh(e, 1) += dsh1; d_sh(e, 2) += dsh2; d_sh(e, 3) += dsh3;
-              d_sh(e, 4) += dsh4; d_sh(e, 5) += dsh5; d_sh(e, 6) += dsh6; d_sh(e, 7) += dsh7; d_sh(e, 8) += dsh8;
-              d_sh(e, 9) += dsh9; d_sh(e, 10) += dsh10; d_sh(e, 11) += dsh11; d_sh(e, 12) += dsh12;
-              d_sh(e, 13) += dsh13; d_sh(e, 14) += dsh14; d_sh(e, 15) += dsh15;
-              if constexpr (UseSpline) d_edge_dr(e) += static_cast<Real>(loc_dr);
-            }
-          });
+            });
+      };
+      if (compute_d_node_up) run_l1_bwd_cpu(std::true_type{});
+      else                   run_l1_bwd_cpu(std::false_type{});
       return;
     }
     Kokkos::parallel_for(
@@ -1953,7 +2040,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
 #endif
 
     if (compute_d_node_up) {
-      auto dx0 = d_node_up.groups[0], dx1 = d_node_up.groups[1];
+      auto dx0 = d_grp(0), dx1 = d_grp(1);
       Kokkos::parallel_for(
           "mp::conv_tp_l1_bwd_x", RangePolicy(0, N * mul), KOKKOS_LAMBDA(const int idx) {
             const int src = idx / mul, c = idx % mul;
@@ -2006,7 +2093,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     if (mul <= 256) {
       const int tsz = (mul <= 64) ? 64 : ((mul <= 128) ? 128 : 256);
-      auto dx0 = d_node_up.groups[0], dx1 = d_node_up.groups[1], dx2 = d_node_up.groups[2];
+      auto dx0 = d_grp(0), dx1 = d_grp(1), dx2 = d_grp(2);
       auto launch_l2 = [&](auto need_dx_tag) {
         constexpr bool kDX = decltype(need_dx_tag)::value;
         ConvL2BwdSrcFunctor<UseSpline, kDX, false> fn{
@@ -2079,84 +2166,106 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
         });
 #else
     if (!UseSpline || use_soa) {
-      auto dx0 = d_node_up.groups[0], dx1 = d_node_up.groups[1], dx2 = d_node_up.groups[2];
-      Kokkos::parallel_for(
-          "mp::conv_tp_l2_bwd_cpu_simd", RangePolicy(0, N), KOKKOS_LAMBDA(const int src) {
-            const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
-            for (int e = e0; e < e1; ++e) {
-              const int dst = edge_dst(e);
-              if (dst >= N_dst) continue;
-              const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
-              const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
-              const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
-                        sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-              int r0 = 0; Net t = Net(0), ih = Net(0);
-              if (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
-              const Net* __restrict__ c0 = UseSpline ? &sp_soa(r0 + 0, 0) : nullptr;
-              const Net* __restrict__ c1 = UseSpline ? &sp_soa(r0 + 1, 0) : nullptr;
-              const Net* __restrict__ c2 = UseSpline ? &sp_soa(r0 + 2, 0) : nullptr;
-              const Net* __restrict__ c3 = UseSpline ? &sp_soa(r0 + 3, 0) : nullptr;
-              const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, 0);
-              Net* __restrict__ dtw = UseSpline ? nullptr : &d_tp_w(e, 0);
-              Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
-              Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
-              Net dsh9 = Net(0), dsh10 = Net(0), dsh11 = Net(0), dsh12 = Net(0),
-                  dsh13 = Net(0), dsh14 = Net(0), dsh15 = Net(0);
-              Net loc_dr = Net(0);
-              auto ev = [&](int i, int c, Net& w, Net& dw) {
-                const int wo = M.wo[i];
-                const Net pw = M.pw[i];
-                if constexpr (UseSpline) {
-                  const Net a0 = c0[wo + c], a1 = c1[wo + c], a2 = c2[wo + c], a3 = c3[wo + c];
-                  w = (((a3 * t + a2) * t + a1) * t + a0) * pw;
-                  dw = (((Net(3) * a3 * t + Net(2) * a2) * t + a1) * ih) * pw;
-                } else {
-                  w = tw[wo + c] * pw;
-                  dw = Net(0);
-                }
-              };
+      auto dx0 = d_grp(0), dx1 = d_grp(1), dx2 = d_grp(2);
+      auto run_l2_bwd_cpu = [&](auto dx_tag) {
+        constexpr bool kDX = decltype(dx_tag)::value;
+        Kokkos::parallel_for(
+            "mp::conv_tp_l2_bwd_cpu_simd", RangePolicy(0, N), KOKKOS_LAMBDA(const int src) {
+              constexpr int kV = 16;
+              const Net* __restrict__ px0 = &x0_v(src, 0);
+              const Net* __restrict__ px1_0 = &x1_v(src * 3 + 0, 0), * __restrict__ px1_1 = &x1_v(src * 3 + 1, 0), * __restrict__ px1_2 = &x1_v(src * 3 + 2, 0);
+              const Net* __restrict__ px2_0 = &x2_v(src * 5 + 0, 0), * __restrict__ px2_1 = &x2_v(src * 5 + 1, 0), * __restrict__ px2_2 = &x2_v(src * 5 + 2, 0),
+                                    * __restrict__ px2_3 = &x2_v(src * 5 + 3, 0), * __restrict__ px2_4 = &x2_v(src * 5 + 4, 0);
+              Net* __restrict__ pdx0 = kDX ? &dx0(src, 0) : nullptr;
+              Net* __restrict__ pdx1_0 = kDX ? &dx1(src * 3 + 0, 0) : nullptr, * __restrict__ pdx1_1 = kDX ? &dx1(src * 3 + 1, 0) : nullptr, * __restrict__ pdx1_2 = kDX ? &dx1(src * 3 + 2, 0) : nullptr;
+              Net* __restrict__ pdx2_0 = kDX ? &dx2(src * 5 + 0, 0) : nullptr, * __restrict__ pdx2_1 = kDX ? &dx2(src * 5 + 1, 0) : nullptr, * __restrict__ pdx2_2 = kDX ? &dx2(src * 5 + 2, 0) : nullptr,
+                                * __restrict__ pdx2_3 = kDX ? &dx2(src * 5 + 3, 0) : nullptr, * __restrict__ pdx2_4 = kDX ? &dx2(src * 5 + 4, 0) : nullptr;
+              const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
+              for (int e = e0; e < e1; ++e) {
+                const int dst = edge_dst(e);
+                if (dst >= N_dst) continue;
+                const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
+                const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
+                const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
+                          sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
+                int r0 = 0; Net t = Net(0), ih = Net(0);
+                if constexpr (UseSpline) cpu_spline_locate(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, has_pairs ? edge_pair(e) : 0, r0, t, ih);
+                const Net* __restrict__ sc0 = UseSpline ? &sp_soa(r0 + 0, 0) : nullptr;
+                const Net* __restrict__ sc1 = UseSpline ? &sp_soa(r0 + 1, 0) : nullptr;
+                const Net* __restrict__ sc2 = UseSpline ? &sp_soa(r0 + 2, 0) : nullptr;
+                const Net* __restrict__ sc3 = UseSpline ? &sp_soa(r0 + 3, 0) : nullptr;
+                const Net* __restrict__ tw = UseSpline ? nullptr : &tp_w(e, 0);
+                Net* __restrict__ dtw = UseSpline ? nullptr : &d_tp_w(e, 0);
+                const Net* __restrict__ pdm0 = &dm0(dst, 0);
+                const Net* __restrict__ pdm1_0 = &dm1(dst * 3 + 0, 0), * __restrict__ pdm1_1 = &dm1(dst * 3 + 1, 0), * __restrict__ pdm1_2 = &dm1(dst * 3 + 2, 0);
+                const Net* __restrict__ pdm2_0 = &dm2(dst * 5 + 0, 0), * __restrict__ pdm2_1 = &dm2(dst * 5 + 1, 0), * __restrict__ pdm2_2 = &dm2(dst * 5 + 2, 0),
+                                      * __restrict__ pdm2_3 = &dm2(dst * 5 + 3, 0), * __restrict__ pdm2_4 = &dm2(dst * 5 + 4, 0);
+                const Net* __restrict__ pdm3_0 = &dm3(dst * 7 + 0, 0), * __restrict__ pdm3_1 = &dm3(dst * 7 + 1, 0), * __restrict__ pdm3_2 = &dm3(dst * 7 + 2, 0),
+                                      * __restrict__ pdm3_3 = &dm3(dst * 7 + 3, 0), * __restrict__ pdm3_4 = &dm3(dst * 7 + 4, 0), * __restrict__ pdm3_5 = &dm3(dst * 7 + 5, 0),
+                                      * __restrict__ pdm3_6 = &dm3(dst * 7 + 6, 0);
+                alignas(64) Net dv[16][kV] = {};
+                alignas(64) Net drv[kV] = {};
+                auto ev = [&](int i, int c, Net& w, Net& dw) {
+                  const int wo = M.wo[i];
+                  const Net pw = M.pw[i];
+                  if constexpr (UseSpline) {
+                    const Net a0 = sc0[wo + c], a1 = sc1[wo + c], a2 = sc2[wo + c], a3 = sc3[wo + c];
+                    w = (((a3 * t + a2) * t + a1) * t + a0) * pw;
+                    dw = (((Net(3) * a3 * t + Net(2) * a2) * t + a1) * ih) * pw;
+                  } else {
+                    w = tw[wo + c] * pw;
+                    dw = Net(0);
+                  }
+                };
+                for (int cb = 0; cb < mul; cb += kV) {
+                  const int cn = (cb + kV <= mul) ? kV : (mul - cb);
 #if defined(_OPENMP)
-#pragma omp simd reduction(+:dsh0,dsh1,dsh2,dsh3,dsh4,dsh5,dsh6,dsh7,dsh8,dsh9,dsh10,dsh11,dsh12,dsh13,dsh14,dsh15,loc_dr)
+#pragma omp simd
 #endif
-              for (int c = 0; c < mul; ++c) {
-                const Net xv0 = x0_v(src, c);
-                const Net xv1_0 = x1_v(src * 3 + 0, c), xv1_1 = x1_v(src * 3 + 1, c), xv1_2 = x1_v(src * 3 + 2, c);
-                const Net xv2_0 = x2_v(src * 5 + 0, c), xv2_1 = x2_v(src * 5 + 1, c), xv2_2 = x2_v(src * 5 + 2, c),
-                          xv2_3 = x2_v(src * 5 + 3, c), xv2_4 = x2_v(src * 5 + 4, c);
-                Net gx0 = Net(0), gx1_0 = Net(0), gx1_1 = Net(0), gx1_2 = Net(0);
-                Net gx2_0 = Net(0), gx2_1 = Net(0), gx2_2 = Net(0), gx2_3 = Net(0), gx2_4 = Net(0);
-                Net w, dw, gw;
-                { const Net m = dm0(dst, M.co[0] + c); ev(0, c, w, dw); gw = detail::l2_bwd_edge_ins0(xv0, w, m, sh0, dsh0); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[0] + c] = gw * M.pw[0]; if (compute_d_node_up) detail::l2_bwd_x_ins0(w, m, sh0, gx0); }
-                { const Net m = dm0(dst, M.co[1] + c); ev(1, c, w, dw); gw = detail::l2_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, m, sh1, sh2, sh3, dsh1, dsh2, dsh3); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[1] + c] = gw * M.pw[1]; if (compute_d_node_up) detail::l2_bwd_x_ins1(w, m, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
-                { const Net m = dm0(dst, M.co[2] + c); ev(2, c, w, dw); gw = detail::l2_bwd_edge_ins2(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[2] + c] = gw * M.pw[2]; if (compute_d_node_up) detail::l2_bwd_x_ins2(w, m, sh4, sh5, sh6, sh7, sh8, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-                { const Net m0 = dm1(dst * 3 + 0, M.co[3] + c), m1 = dm1(dst * 3 + 1, M.co[3] + c), m2 = dm1(dst * 3 + 2, M.co[3] + c); ev(3, c, w, dw); gw = detail::l2_bwd_edge_ins3(xv0, w, m0, m1, m2, sh1, sh2, sh3, dsh1, dsh2, dsh3); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[3] + c] = gw * M.pw[3]; if (compute_d_node_up) detail::l2_bwd_x_ins3(w, m0, m1, m2, sh1, sh2, sh3, gx0); }
-                { const Net m0 = dm1(dst * 3 + 0, M.co[4] + c), m1 = dm1(dst * 3 + 1, M.co[4] + c), m2 = dm1(dst * 3 + 2, M.co[4] + c); ev(4, c, w, dw); gw = detail::l2_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh0, dsh0); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[4] + c] = gw * M.pw[4]; if (compute_d_node_up) detail::l2_bwd_x_ins4(w, m0, m1, m2, sh0, gx1_0, gx1_1, gx1_2); }
-                { const Net m0 = dm1(dst * 3 + 0, M.co[5] + c), m1 = dm1(dst * 3 + 1, M.co[5] + c), m2 = dm1(dst * 3 + 2, M.co[5] + c); ev(5, c, w, dw); gw = detail::l2_bwd_edge_ins5(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[5] + c] = gw * M.pw[5]; if (compute_d_node_up) detail::l2_bwd_x_ins5(w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
-                { const Net m0 = dm1(dst * 3 + 0, M.co[6] + c), m1 = dm1(dst * 3 + 1, M.co[6] + c), m2 = dm1(dst * 3 + 2, M.co[6] + c); ev(6, c, w, dw); gw = detail::l2_bwd_edge_ins6(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, sh1, sh2, sh3, dsh1, dsh2, dsh3); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[6] + c] = gw * M.pw[6]; if (compute_d_node_up) detail::l2_bwd_x_ins6(w, m0, m1, m2, sh1, sh2, sh3, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-                { const Net m0 = dm1(dst * 3 + 0, M.co[7] + c), m1 = dm1(dst * 3 + 1, M.co[7] + c), m2 = dm1(dst * 3 + 2, M.co[7] + c); ev(7, c, w, dw); gw = detail::l2_bwd_edge_ins7(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[7] + c] = gw * M.pw[7]; if (compute_d_node_up) detail::l2_bwd_x_ins7(w, m0, m1, m2, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-                { const Net m0 = dm2(dst * 5 + 0, M.co[8] + c), m1 = dm2(dst * 5 + 1, M.co[8] + c), m2 = dm2(dst * 5 + 2, M.co[8] + c), m3 = dm2(dst * 5 + 3, M.co[8] + c), m4 = dm2(dst * 5 + 4, M.co[8] + c); ev(8, c, w, dw); gw = detail::l2_bwd_edge_ins8(xv0, w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[8] + c] = gw * M.pw[8]; if (compute_d_node_up) detail::l2_bwd_x_ins8(w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, gx0); }
-                { const Net m0 = dm2(dst * 5 + 0, M.co[9] + c), m1 = dm2(dst * 5 + 1, M.co[9] + c), m2 = dm2(dst * 5 + 2, M.co[9] + c), m3 = dm2(dst * 5 + 3, M.co[9] + c), m4 = dm2(dst * 5 + 4, M.co[9] + c); ev(9, c, w, dw); gw = detail::l2_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh1, sh2, sh3, dsh1, dsh2, dsh3); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[9] + c] = gw * M.pw[9]; if (compute_d_node_up) detail::l2_bwd_x_ins9(w, m0, m1, m2, m3, m4, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
-                { const Net m0 = dm2(dst * 5 + 0, M.co[10] + c), m1 = dm2(dst * 5 + 1, M.co[10] + c), m2 = dm2(dst * 5 + 2, M.co[10] + c), m3 = dm2(dst * 5 + 3, M.co[10] + c), m4 = dm2(dst * 5 + 4, M.co[10] + c); ev(10, c, w, dw); gw = detail::l2_bwd_edge_ins10(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[10] + c] = gw * M.pw[10]; if (compute_d_node_up) detail::l2_bwd_x_ins10(w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx1_0, gx1_1, gx1_2); }
-                { const Net m0 = dm2(dst * 5 + 0, M.co[11] + c), m1 = dm2(dst * 5 + 1, M.co[11] + c), m2 = dm2(dst * 5 + 2, M.co[11] + c), m3 = dm2(dst * 5 + 3, M.co[11] + c), m4 = dm2(dst * 5 + 4, M.co[11] + c); ev(11, c, w, dw); gw = detail::l2_bwd_edge_ins11(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, sh0, dsh0); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[11] + c] = gw * M.pw[11]; if (compute_d_node_up) detail::l2_bwd_x_ins11(w, m0, m1, m2, m3, m4, sh0, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-                { const Net m0 = dm2(dst * 5 + 0, M.co[12] + c), m1 = dm2(dst * 5 + 1, M.co[12] + c), m2 = dm2(dst * 5 + 2, M.co[12] + c), m3 = dm2(dst * 5 + 3, M.co[12] + c), m4 = dm2(dst * 5 + 4, M.co[12] + c); ev(12, c, w, dw); gw = detail::l2_bwd_edge_ins12(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[12] + c] = gw * M.pw[12]; if (compute_d_node_up) detail::l2_bwd_x_ins12(w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-                { const Net m0 = dm3(dst * 7 + 0, M.co[13] + c), m1 = dm3(dst * 7 + 1, M.co[13] + c), m2 = dm3(dst * 7 + 2, M.co[13] + c), m3 = dm3(dst * 7 + 3, M.co[13] + c), m4 = dm3(dst * 7 + 4, M.co[13] + c), m5 = dm3(dst * 7 + 5, M.co[13] + c), m6 = dm3(dst * 7 + 6, M.co[13] + c); ev(13, c, w, dw); gw = detail::l2_bwd_edge_ins13(xv0, w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[13] + c] = gw * M.pw[13]; if (compute_d_node_up) detail::l2_bwd_x_ins13(w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx0); }
-                { const Net m0 = dm3(dst * 7 + 0, M.co[14] + c), m1 = dm3(dst * 7 + 1, M.co[14] + c), m2 = dm3(dst * 7 + 2, M.co[14] + c), m3 = dm3(dst * 7 + 3, M.co[14] + c), m4 = dm3(dst * 7 + 4, M.co[14] + c), m5 = dm3(dst * 7 + 5, M.co[14] + c), m6 = dm3(dst * 7 + 6, M.co[14] + c); ev(14, c, w, dw); gw = detail::l2_bwd_edge_ins14(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[14] + c] = gw * M.pw[14]; if (compute_d_node_up) detail::l2_bwd_x_ins14(w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
-                { const Net m0 = dm3(dst * 7 + 0, M.co[15] + c), m1 = dm3(dst * 7 + 1, M.co[15] + c), m2 = dm3(dst * 7 + 2, M.co[15] + c), m3 = dm3(dst * 7 + 3, M.co[15] + c), m4 = dm3(dst * 7 + 4, M.co[15] + c), m5 = dm3(dst * 7 + 5, M.co[15] + c), m6 = dm3(dst * 7 + 6, M.co[15] + c); ev(15, c, w, dw); gw = detail::l2_bwd_edge_ins15(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, m5, m6, sh1, sh2, sh3, dsh1, dsh2, dsh3); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[15] + c] = gw * M.pw[15]; if (compute_d_node_up) detail::l2_bwd_x_ins15(w, m0, m1, m2, m3, m4, m5, m6, sh1, sh2, sh3, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-                { const Net m0 = dm3(dst * 7 + 0, M.co[16] + c), m1 = dm3(dst * 7 + 1, M.co[16] + c), m2 = dm3(dst * 7 + 2, M.co[16] + c), m3 = dm3(dst * 7 + 3, M.co[16] + c), m4 = dm3(dst * 7 + 4, M.co[16] + c), m5 = dm3(dst * 7 + 5, M.co[16] + c), m6 = dm3(dst * 7 + 6, M.co[16] + c); ev(16, c, w, dw); gw = detail::l2_bwd_edge_ins16(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if constexpr (UseSpline) loc_dr += gw * dw; else dtw[M.wo[16] + c] = gw * M.pw[16]; if (compute_d_node_up) detail::l2_bwd_x_ins16(w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-                if (compute_d_node_up) {
-                  dx0(src, c) += gx0;
-                  dx1(src * 3 + 0, c) += gx1_0; dx1(src * 3 + 1, c) += gx1_1; dx1(src * 3 + 2, c) += gx1_2;
-                  dx2(src * 5 + 0, c) += gx2_0; dx2(src * 5 + 1, c) += gx2_1; dx2(src * 5 + 2, c) += gx2_2;
-                  dx2(src * 5 + 3, c) += gx2_3; dx2(src * 5 + 4, c) += gx2_4;
+                  for (int cc = 0; cc < cn; ++cc) {
+                    const int c = cb + cc;
+                    const Net xv0 = px0[c], xv1_0 = px1_0[c], xv1_1 = px1_1[c], xv1_2 = px1_2[c];
+                    const Net xv2_0 = px2_0[c], xv2_1 = px2_1[c], xv2_2 = px2_2[c], xv2_3 = px2_3[c], xv2_4 = px2_4[c];
+                    Net gx0 = Net(0), gx1_0 = Net(0), gx1_1 = Net(0), gx1_2 = Net(0);
+                    Net gx2_0 = Net(0), gx2_1 = Net(0), gx2_2 = Net(0), gx2_3 = Net(0), gx2_4 = Net(0);
+                    Net w, dw, gw;
+                    { const Net m = pdm0[M.co[0] + c]; ev(0, c, w, dw); gw = detail::l2_bwd_edge_ins0(xv0, w, m, sh0, dv[0][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[0] + c] = gw * M.pw[0]; if constexpr (kDX) detail::l2_bwd_x_ins0(w, m, sh0, gx0); }
+                    { const Net m = pdm0[M.co[1] + c]; ev(1, c, w, dw); gw = detail::l2_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, m, sh1, sh2, sh3, dv[1][cc], dv[2][cc], dv[3][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[1] + c] = gw * M.pw[1]; if constexpr (kDX) detail::l2_bwd_x_ins1(w, m, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
+                    { const Net m = pdm0[M.co[2] + c]; ev(2, c, w, dw); gw = detail::l2_bwd_edge_ins2(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m, sh4, sh5, sh6, sh7, sh8, dv[4][cc], dv[5][cc], dv[6][cc], dv[7][cc], dv[8][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[2] + c] = gw * M.pw[2]; if constexpr (kDX) detail::l2_bwd_x_ins2(w, m, sh4, sh5, sh6, sh7, sh8, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+                    { const Net m0 = pdm1_0[M.co[3] + c], m1 = pdm1_1[M.co[3] + c], m2 = pdm1_2[M.co[3] + c]; ev(3, c, w, dw); gw = detail::l2_bwd_edge_ins3(xv0, w, m0, m1, m2, sh1, sh2, sh3, dv[1][cc], dv[2][cc], dv[3][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[3] + c] = gw * M.pw[3]; if constexpr (kDX) detail::l2_bwd_x_ins3(w, m0, m1, m2, sh1, sh2, sh3, gx0); }
+                    { const Net m0 = pdm1_0[M.co[4] + c], m1 = pdm1_1[M.co[4] + c], m2 = pdm1_2[M.co[4] + c]; ev(4, c, w, dw); gw = detail::l2_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh0, dv[0][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[4] + c] = gw * M.pw[4]; if constexpr (kDX) detail::l2_bwd_x_ins4(w, m0, m1, m2, sh0, gx1_0, gx1_1, gx1_2); }
+                    { const Net m0 = pdm1_0[M.co[5] + c], m1 = pdm1_1[M.co[5] + c], m2 = pdm1_2[M.co[5] + c]; ev(5, c, w, dw); gw = detail::l2_bwd_edge_ins5(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, dv[4][cc], dv[5][cc], dv[6][cc], dv[7][cc], dv[8][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[5] + c] = gw * M.pw[5]; if constexpr (kDX) detail::l2_bwd_x_ins5(w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
+                    { const Net m0 = pdm1_0[M.co[6] + c], m1 = pdm1_1[M.co[6] + c], m2 = pdm1_2[M.co[6] + c]; ev(6, c, w, dw); gw = detail::l2_bwd_edge_ins6(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, sh1, sh2, sh3, dv[1][cc], dv[2][cc], dv[3][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[6] + c] = gw * M.pw[6]; if constexpr (kDX) detail::l2_bwd_x_ins6(w, m0, m1, m2, sh1, sh2, sh3, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+                    { const Net m0 = pdm1_0[M.co[7] + c], m1 = pdm1_1[M.co[7] + c], m2 = pdm1_2[M.co[7] + c]; ev(7, c, w, dw); gw = detail::l2_bwd_edge_ins7(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dv[9][cc], dv[10][cc], dv[11][cc], dv[12][cc], dv[13][cc], dv[14][cc], dv[15][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[7] + c] = gw * M.pw[7]; if constexpr (kDX) detail::l2_bwd_x_ins7(w, m0, m1, m2, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+                    { const Net m0 = pdm2_0[M.co[8] + c], m1 = pdm2_1[M.co[8] + c], m2 = pdm2_2[M.co[8] + c], m3 = pdm2_3[M.co[8] + c], m4 = pdm2_4[M.co[8] + c]; ev(8, c, w, dw); gw = detail::l2_bwd_edge_ins8(xv0, w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, dv[4][cc], dv[5][cc], dv[6][cc], dv[7][cc], dv[8][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[8] + c] = gw * M.pw[8]; if constexpr (kDX) detail::l2_bwd_x_ins8(w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, gx0); }
+                    { const Net m0 = pdm2_0[M.co[9] + c], m1 = pdm2_1[M.co[9] + c], m2 = pdm2_2[M.co[9] + c], m3 = pdm2_3[M.co[9] + c], m4 = pdm2_4[M.co[9] + c]; ev(9, c, w, dw); gw = detail::l2_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh1, sh2, sh3, dv[1][cc], dv[2][cc], dv[3][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[9] + c] = gw * M.pw[9]; if constexpr (kDX) detail::l2_bwd_x_ins9(w, m0, m1, m2, m3, m4, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
+                    { const Net m0 = pdm2_0[M.co[10] + c], m1 = pdm2_1[M.co[10] + c], m2 = pdm2_2[M.co[10] + c], m3 = pdm2_3[M.co[10] + c], m4 = pdm2_4[M.co[10] + c]; ev(10, c, w, dw); gw = detail::l2_bwd_edge_ins10(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dv[9][cc], dv[10][cc], dv[11][cc], dv[12][cc], dv[13][cc], dv[14][cc], dv[15][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[10] + c] = gw * M.pw[10]; if constexpr (kDX) detail::l2_bwd_x_ins10(w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx1_0, gx1_1, gx1_2); }
+                    { const Net m0 = pdm2_0[M.co[11] + c], m1 = pdm2_1[M.co[11] + c], m2 = pdm2_2[M.co[11] + c], m3 = pdm2_3[M.co[11] + c], m4 = pdm2_4[M.co[11] + c]; ev(11, c, w, dw); gw = detail::l2_bwd_edge_ins11(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, sh0, dv[0][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[11] + c] = gw * M.pw[11]; if constexpr (kDX) detail::l2_bwd_x_ins11(w, m0, m1, m2, m3, m4, sh0, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+                    { const Net m0 = pdm2_0[M.co[12] + c], m1 = pdm2_1[M.co[12] + c], m2 = pdm2_2[M.co[12] + c], m3 = pdm2_3[M.co[12] + c], m4 = pdm2_4[M.co[12] + c]; ev(12, c, w, dw); gw = detail::l2_bwd_edge_ins12(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, dv[4][cc], dv[5][cc], dv[6][cc], dv[7][cc], dv[8][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[12] + c] = gw * M.pw[12]; if constexpr (kDX) detail::l2_bwd_x_ins12(w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+                    { const Net m0 = pdm3_0[M.co[13] + c], m1 = pdm3_1[M.co[13] + c], m2 = pdm3_2[M.co[13] + c], m3 = pdm3_3[M.co[13] + c], m4 = pdm3_4[M.co[13] + c], m5 = pdm3_5[M.co[13] + c], m6 = pdm3_6[M.co[13] + c]; ev(13, c, w, dw); gw = detail::l2_bwd_edge_ins13(xv0, w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dv[9][cc], dv[10][cc], dv[11][cc], dv[12][cc], dv[13][cc], dv[14][cc], dv[15][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[13] + c] = gw * M.pw[13]; if constexpr (kDX) detail::l2_bwd_x_ins13(w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx0); }
+                    { const Net m0 = pdm3_0[M.co[14] + c], m1 = pdm3_1[M.co[14] + c], m2 = pdm3_2[M.co[14] + c], m3 = pdm3_3[M.co[14] + c], m4 = pdm3_4[M.co[14] + c], m5 = pdm3_5[M.co[14] + c], m6 = pdm3_6[M.co[14] + c]; ev(14, c, w, dw); gw = detail::l2_bwd_edge_ins14(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, dv[4][cc], dv[5][cc], dv[6][cc], dv[7][cc], dv[8][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[14] + c] = gw * M.pw[14]; if constexpr (kDX) detail::l2_bwd_x_ins14(w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
+                    { const Net m0 = pdm3_0[M.co[15] + c], m1 = pdm3_1[M.co[15] + c], m2 = pdm3_2[M.co[15] + c], m3 = pdm3_3[M.co[15] + c], m4 = pdm3_4[M.co[15] + c], m5 = pdm3_5[M.co[15] + c], m6 = pdm3_6[M.co[15] + c]; ev(15, c, w, dw); gw = detail::l2_bwd_edge_ins15(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, m5, m6, sh1, sh2, sh3, dv[1][cc], dv[2][cc], dv[3][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[15] + c] = gw * M.pw[15]; if constexpr (kDX) detail::l2_bwd_x_ins15(w, m0, m1, m2, m3, m4, m5, m6, sh1, sh2, sh3, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+                    { const Net m0 = pdm3_0[M.co[16] + c], m1 = pdm3_1[M.co[16] + c], m2 = pdm3_2[M.co[16] + c], m3 = pdm3_3[M.co[16] + c], m4 = pdm3_4[M.co[16] + c], m5 = pdm3_5[M.co[16] + c], m6 = pdm3_6[M.co[16] + c]; ev(16, c, w, dw); gw = detail::l2_bwd_edge_ins16(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dv[9][cc], dv[10][cc], dv[11][cc], dv[12][cc], dv[13][cc], dv[14][cc], dv[15][cc]); if constexpr (UseSpline) drv[cc] += gw * dw; else dtw[M.wo[16] + c] = gw * M.pw[16]; if constexpr (kDX) detail::l2_bwd_x_ins16(w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+                    if constexpr (kDX) {
+                      pdx0[c] += gx0;
+                      pdx1_0[c] += gx1_0; pdx1_1[c] += gx1_1; pdx1_2[c] += gx1_2;
+                      pdx2_0[c] += gx2_0; pdx2_1[c] += gx2_1; pdx2_2[c] += gx2_2; pdx2_3[c] += gx2_3; pdx2_4[c] += gx2_4;
+                    }
+                  }
                 }
+                Net dsum[16] = {};
+                Net dr_sum = Net(0);
+                for (int cc = 0; cc < kV; ++cc) {
+                  for (int j = 0; j < 16; ++j) dsum[j] += dv[j][cc];
+                  dr_sum += drv[cc];
+                }
+                for (int j = 0; j < 16; ++j) d_sh(e, j) += dsum[j];
+                if constexpr (UseSpline) d_edge_dr(e) += static_cast<Real>(dr_sum);
               }
-              d_sh(e, 0) += dsh0; d_sh(e, 1) += dsh1; d_sh(e, 2) += dsh2; d_sh(e, 3) += dsh3;
-              d_sh(e, 4) += dsh4; d_sh(e, 5) += dsh5; d_sh(e, 6) += dsh6; d_sh(e, 7) += dsh7; d_sh(e, 8) += dsh8;
-              d_sh(e, 9) += dsh9; d_sh(e, 10) += dsh10; d_sh(e, 11) += dsh11; d_sh(e, 12) += dsh12;
-              d_sh(e, 13) += dsh13; d_sh(e, 14) += dsh14; d_sh(e, 15) += dsh15;
-              if constexpr (UseSpline) d_edge_dr(e) += static_cast<Real>(loc_dr);
-            }
-          });
+            });
+      };
+      if (compute_d_node_up) run_l2_bwd_cpu(std::true_type{});
+      else                   run_l2_bwd_cpu(std::false_type{});
       return;
     }
     Kokkos::parallel_for(
@@ -2207,7 +2316,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
 #endif
 
     if (compute_d_node_up) {
-      auto dx0 = d_node_up.groups[0], dx1 = d_node_up.groups[1], dx2 = d_node_up.groups[2];
+      auto dx0 = d_grp(0), dx1 = d_grp(1), dx2 = d_grp(2);
       Kokkos::parallel_for(
           "mp::conv_tp_l2_bwd_x", RangePolicy(0, N * mul), KOKKOS_LAMBDA(const int idx) {
             const int src = idx / mul, c = idx % mul;
@@ -2257,7 +2366,7 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
     const int mul = ins.mul, w_off = ins.w_offset, col_off = ins.out_col_offset;
     const int cg_b = ins.cg_begin, cg_e = ins.cg_end;
     auto x1 = node_up.groups[ins.i_in1];
-    auto dx1 = d_node_up.groups[ins.i_in1];
+    auto dx1 = d_grp(ins.i_in1);
     auto dmsg_g = d_msg.groups[ins.i_out];
 
     if (!UseSpline) {

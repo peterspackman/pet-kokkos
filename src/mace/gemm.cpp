@@ -179,7 +179,8 @@ void gemm_dispatch(Kokkos::View<T**, LR, MemSpace> C, Kokkos::View<T**, LR, MemS
   if (st != rocblas_status_success) throw std::runtime_error("rocBLAS gemm failed");
 
 #elif defined(MACE_POLAR_HAVE_CBLAS)
-  Kokkos::fence();
+  mlip::blas::sync_host_blas_threads();
+  ExecSpace().fence();
   const CBLAS_TRANSPOSE ta = transA ? CblasTrans : CblasNoTrans;
   const CBLAS_TRANSPOSE tb = transB ? CblasTrans : CblasNoTrans;
   if constexpr (std::is_same_v<T, double>) {

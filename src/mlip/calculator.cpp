@@ -626,7 +626,11 @@ struct MaceEdgeSession {
       at.B = 1;
       at.n_local = (!shifted) ? nloc : -1;
       at.exchange = (!shifted) ? node_exchange : nullptr;
-      d3o = d3->evaluate(at, compute_forces, false);
+      d3o = d3->evaluate(at, compute_forces, true);
+      if (N > 0 && d3->overflowed()) {
+        d3->reset_grid();
+        d3o = d3->evaluate(at, compute_forces, false);
+      }
       have_d3 = (N > 0);
     }
 #endif
@@ -787,7 +791,11 @@ struct MaceEdgeSession {
       at.B = 1;
       at.n_local = (!shifted) ? nloc : -1;
       at.exchange = (!shifted) ? node_exchange : nullptr;
-      d3o = d3->evaluate(at, compute_forces, false);
+      d3o = d3->evaluate(at, compute_forces, true);
+      if (N > 0 && d3->overflowed()) {
+        d3->reset_grid();
+        d3o = d3->evaluate(at, compute_forces, false);
+      }
       have_d3 = (N > 0);
     }
 #endif
@@ -1341,6 +1349,9 @@ void Calculator::set_neighbors(const EngineEdgeListView& list) {
       impl_->mace_session->init_tables(impl_->mace_calc->model());
     }
     impl_->mace_session->set_host(list, impl_->mace_calc->model());
+#if defined(MLIP_HAVE_PET)
+    if (impl_->mace_d3) impl_->mace_d3->reset_grid();
+#endif
     return;
   }
 #endif
@@ -1381,6 +1392,9 @@ void Calculator::set_neighbors(const DeviceEdgeListView& list) {
       impl_->mace_session->init_tables(impl_->mace_calc->model());
     }
     impl_->mace_session->set_device(list, impl_->mace_calc->model());
+#if defined(MLIP_HAVE_PET)
+    if (impl_->mace_d3) impl_->mace_d3->reset_grid();
+#endif
     return;
   }
 #endif

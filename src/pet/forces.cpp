@@ -285,7 +285,29 @@ IView1D structure_offsets(Workspace& ws, const std::string& key, IView1D sid, in
 // structure's l-th, in order, and the lanes combine in the reduction's fixed
 // tree. No atomics, so the same bits every run.
 void sum_by_structure(RView2D x, IView1D soff, RView2D out, bool acc) {
-  const int T = x.extent(1);
+  const int B = out.extent(0), T = x.extent(1);
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+  if (B == 1) {
+    const int a0 = soff(0), a1 = soff(1);
+    for (int t = 0; t < T; ++t) {
+      double s = 0.0;
+      Kokkos::parallel_reduce(
+          "struct_sum_cpu", RangePolicy(a0, a1),
+          KOKKOS_LAMBDA(int a, double& part) { part += x(a, t); }, s);
+      out(0, t) = acc ? out(0, t) + s : s;
+    }
+    return;
+  }
+  Kokkos::parallel_for(
+      "struct_sum_cpu", RangePolicy(0, B * T), KOKKOS_LAMBDA(int i) {
+        const int b = i / T, t = i % T;
+        const int a0 = soff(b), a1 = soff(b + 1);
+        double s = 0.0;
+        for (int a = a0; a < a1; ++a) s += x(a, t);
+        out(b, t) = acc ? out(b, t) + s : s;
+      });
+  return;
+#endif
   Kokkos::parallel_for(
       "struct_sum", TeamPolicy(out.extent(0) * T, 1, kLanes), KOKKOS_LAMBDA(const TeamPolicy::member_type& m) {
         const int b = m.league_rank() / T, t = m.league_rank() % T;

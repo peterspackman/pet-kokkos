@@ -423,10 +423,8 @@ void PairMLIP::exchange_rows(const void *out, void *in, int width, const std::ve
   };
   char *so, *si;
   if (gpu_aware) {
-    grow(d_mpi_send, n_out, "mlip:mpi_send"), grow(d_mpi_recv, n_in, "mlip:mpi_recv");
-    Kokkos::deep_copy(exec, Bytes(d_mpi_send.data(), n_out), Bytes(o, n_out));
     exec.fence("mlip: rows ready for MPI");
-    so = d_mpi_send.data(), si = d_mpi_recv.data();
+    so = o, si = i;
   } else {
     grow(h_send, n_out, "mlip:h_send"), grow(h_recv, n_in, "mlip:h_recv");
     Kokkos::deep_copy(exec, Kokkos::subview(h_send, std::make_pair(std::size_t(0), n_out)), Bytes(o, n_out));
@@ -435,14 +433,16 @@ void PairMLIP::exchange_rows(const void *out, void *in, int width, const std::ve
   }
   const int np = peers.size();
   const double t1 = ex_timing ? MPI_Wtime() : 0;
-  std::vector<MPI_Request> req(2 * np);
+  std::vector<MPI_Request> req(2 * np, MPI_REQUEST_NULL);
   for (int k = 0; k < np; ++k) {
     const int p = peers[k];
-    MPI_Irecv(si + bytes(rd[p]), (int) bytes(rc[p]), MPI_BYTE, p, tag, world, &req[k]);
+    const int nb = (int) bytes(rc[p]);
+    if (got || nb > 0) MPI_Irecv(si + bytes(rd[p]), nb, MPI_BYTE, p, tag, world, &req[k]);
   }
   for (int k = 0; k < np; ++k) {
     const int p = peers[k];
-    MPI_Isend(so + bytes(sd[p]), (int) bytes(sc[p]), MPI_BYTE, p, tag, world, &req[np + k]);
+    const int nb = (int) bytes(sc[p]);
+    if (got || nb > 0) MPI_Isend(so + bytes(sd[p]), nb, MPI_BYTE, p, tag, world, &req[np + k]);
   }
   std::vector<MPI_Status> st(2 * np);
   MPI_Waitall(2 * np, req.data(), st.data());
@@ -450,17 +450,30 @@ void PairMLIP::exchange_rows(const void *out, void *in, int width, const std::ve
     ex_mpi += MPI_Wtime() - t1;
     for (int p : peers) ex_bytes += bytes(sc[p]);
   }
-  for (int k = 0; k < np; ++k) {
-    const int p = peers[k];
-    int n = (int) bytes(rc[p]);
-    if (got) {
+  if (got) {
+    for (int k = 0; k < np; ++k) {
+      const int p = peers[k];
+      int n = 0;
       MPI_Get_count(&st[k], MPI_BYTE, &n);
       (*got)[p] = n / width;
+      if (!gpu_aware && n > 0) {
+        const auto at = std::make_pair(bytes(rd[p]), bytes(rd[p]) + n);
+        Kokkos::deep_copy(exec, Bytes(i + bytes(rd[p]), n), Kokkos::subview(h_recv, at));
+      }
     }
-    if (n == 0) continue;
-    const auto at = std::make_pair(bytes(rd[p]), bytes(rd[p]) + n);
-    if (gpu_aware) Kokkos::deep_copy(exec, Bytes(i + bytes(rd[p]), n), Kokkos::subview(d_mpi_recv, at));
-    else Kokkos::deep_copy(exec, Bytes(i + bytes(rd[p]), n), Kokkos::subview(h_recv, at));
+  } else if (!gpu_aware && n_in > 0) {
+    // Coalesce all peer receives into one H2D transfer (preserving own self-copy slice if disjoint).
+    if (sc[me] == 0) {
+      Kokkos::deep_copy(exec, Bytes(i, n_in), Kokkos::subview(h_recv, std::make_pair(std::size_t(0), n_in)));
+    } else {
+      for (int k = 0; k < np; ++k) {
+        const int p = peers[k];
+        const std::size_t n = bytes(rc[p]);
+        if (n == 0) continue;
+        const auto at = std::make_pair(bytes(rd[p]), bytes(rd[p]) + n);
+        Kokkos::deep_copy(exec, Bytes(i + bytes(rd[p]), n), Kokkos::subview(h_recv, at));
+      }
+    }
   }
   if (ex_timing) {
     exec.fence();
@@ -695,7 +708,6 @@ void PairMLIP::polar_allreduce_device(double *data, std::size_t count)
   MPI_Allreduce(MPI_IN_PLACE, h_polar_buf.data(), static_cast<int>(count), MPI_DOUBLE, MPI_SUM,
                 world);
   Kokkos::deep_copy(exec, DevView(data, count), hsub);
-  exec.fence("mlip: polar allreduce H2D");
 }
 
 void PairMLIP::set(int n, bool half)

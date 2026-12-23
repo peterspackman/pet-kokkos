@@ -34,6 +34,11 @@ rocblas_handle rocblas_handle_get();
 hipblasLtHandle_t hipblaslt_handle();
 void* hipblaslt_workspace(std::size_t* bytes_out = nullptr);
 #endif
+#else
+// Sync host BLAS thread count (OpenBLAS) once to Kokkos ExecSpace concurrency
+// unless the user explicitly set OPENBLAS_NUM_THREADS, avoiding pthread
+// oversubscription under MPI or Kokkos::OpenMP.
+void sync_host_blas_threads();
 #endif
 
 }  // namespace mlip::blas

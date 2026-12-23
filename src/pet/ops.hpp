@@ -219,8 +219,7 @@ KOKKOS_INLINE_FUNCTION Net mul_rn(Net a, Net b) {
   if constexpr (sizeof(Net) == 4) return __fmul_rn(a, b);
   else return __dmul_rn(a, b);
 #else
-  volatile Net p = a * b;
-  return p;
+  return a * b;
 #endif
 }
 
@@ -420,6 +419,46 @@ void norm_rows(const char* name, View2D out, View2D in, View1D weight, View1D bi
 #if defined(PET_HIP_NORMS)
   if (hip_rows::launch(name, N, D, hip_rows::Fwd<Pro>{out, in, weight, bias, ln, pro})) return;
 #endif
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+  Kokkos::parallel_for(
+      name, RangePolicy(0, N), KOKKOS_LAMBDA(int r) {
+        for (int d = 0; d < D; ++d) run_pro(pro, in, r, d);
+        const Net* __restrict__ xp = &in(r, 0);
+        Net* __restrict__ op = &out(r, 0);
+        const Net* __restrict__ wp = weight.data();
+        const Net* __restrict__ bp = ln ? bias.data() : nullptr;
+        Net mu = Net(0);
+        if (ln) {
+          Net s = Net(0);
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:s)
+#endif
+          for (int d = 0; d < D; ++d) s += xp[d];
+          mu = s / D;
+        }
+        Net v = Net(0);
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:v)
+#endif
+        for (int d = 0; d < D; ++d) {
+          const Net t = xp[d] - mu;
+          v += t * t;
+        }
+        const Net inv = norm_inv(v, D, ln);
+        if (ln) {
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+          for (int d = 0; d < D; ++d) op[d] = (xp[d] - mu) * inv * wp[d] + bp[d];
+        } else {
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+          for (int d = 0; d < D; ++d) op[d] = xp[d] * inv * wp[d];
+        }
+      });
+  return;
+#endif
   Kokkos::parallel_for(
       name, norm_policy(N), KOKKOS_LAMBDA(const Team& t) {
         const int r = t.league_rank() * kNormRows + t.team_rank();
@@ -444,6 +483,20 @@ void norm_rows_inv(const char* name, View1D inv_out, View2D in, Pro pro) {
 #if defined(PET_HIP_NORMS)
   if (hip_rows::launch(name, N, D, hip_rows::FwdInv<Pro>{inv_out, in, pro})) return;
 #endif
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+  Kokkos::parallel_for(
+      name, RangePolicy(0, N), KOKKOS_LAMBDA(int r) {
+        for (int d = 0; d < D; ++d) run_pro(pro, in, r, d);
+        const Net* __restrict__ xp = &in(r, 0);
+        Net v = Net(0);
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:v)
+#endif
+        for (int d = 0; d < D; ++d) v += xp[d] * xp[d];
+        inv_out(r) = norm_inv(v, D, false);
+      });
+  return;
+#endif
   Kokkos::parallel_for(
       name, norm_policy(N), KOKKOS_LAMBDA(const Team& t) {
         const int r = t.league_rank() * kNormRows + t.team_rank();
@@ -466,6 +519,39 @@ void norm_rows_bwd(const char* name, View2D out_adj, View2D in, View1D weight, b
   const int N = in.extent(0), D = in.extent(1);
 #if defined(PET_HIP_NORMS)
   if (hip_rows::launch(name, N, D, hip_rows::Bwd<Sink>{out_adj, in, weight, ln, sink})) return;
+#endif
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+  Kokkos::parallel_for(
+      name, RangePolicy(0, N), KOKKOS_LAMBDA(int r) {
+        const Net* __restrict__ xp = &in(r, 0);
+        const Net* __restrict__ gp = &out_adj(r, 0);
+        const Net* __restrict__ wp = weight.data();
+        Net mu = Net(0);
+        if (ln) {
+          Net s = Net(0);
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:s)
+#endif
+          for (int d = 0; d < D; ++d) s += xp[d];
+          mu = s / D;
+        }
+        Net sq = Net(0), sg = Net(0), sgx = Net(0);
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:sq,sg,sgx)
+#endif
+        for (int d = 0; d < D; ++d) {
+          const Net x = xp[d] - mu, gw = gp[d] * wp[d];
+          sq += x * x;
+          sg += gw;
+          sgx += gw * x;
+        }
+        const Net inv = norm_inv(sq, D, ln);
+        const Net mg = ln ? sg / D : Net(0), mgx = sgx * inv / D;
+        for (int d = 0; d < D; ++d) {
+          sink(r, d, inv * (gp[d] * wp[d] - mg - (xp[d] - mu) * inv * mgx));
+        }
+      });
+  return;
 #endif
   Kokkos::parallel_for(
       name, norm_policy(N), KOKKOS_LAMBDA(const Team& t) {

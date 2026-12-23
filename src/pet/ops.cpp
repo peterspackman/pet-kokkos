@@ -198,6 +198,79 @@ void concat_norm_bwd(View2D edge_adj, View2D out_adj, View2D oe, View1D weight, 
   struct Stats {
     Net mu, inv, mg, mgx;
   };
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+  Kokkos::parallel_for(
+      "norm_cat_bwd", RangePolicy(0, E), KOKKOS_LAMBDA(int k) {
+        const int r = rev(k);
+        const bool pair = r >= 0 && r != k && rev(r) == k;
+        if (pair && r < k) return;
+        const Net* __restrict__ w0 = weight.data();
+        const Net* __restrict__ w1 = weight.data() + D;
+        auto stats = [&](int q) {
+          const int p = rev(q);
+          const Net* __restrict__ x0 = &oe(q, 0);
+          const Net* __restrict__ x1 = p >= 0 ? &oe(p, 0) : nullptr;
+          const Net* __restrict__ g0 = &out_adj(q, 0);
+          const Net* __restrict__ g1 = &out_adj(q, D);
+          Net mu = Net(0);
+          if (ln) {
+            Net s = Net(0);
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:s)
+#endif
+            for (int d = 0; d < D; ++d) s += x0[d] + (x1 ? x1[d] : Net(0));
+            mu = s / W;
+          }
+          Net sq = Net(0), sg = Net(0), sgx = Net(0);
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:sq,sg,sgx)
+#endif
+          for (int d = 0; d < D; ++d) {
+            const Net xa = x0[d] - mu, gwa = g0[d] * w0[d];
+            const Net xb = (x1 ? x1[d] : Net(0)) - mu, gwb = g1[d] * w1[d];
+            sq += xa * xa + xb * xb;
+            sg += gwa + gwb;
+            sgx += gwa * xa + gwb * xb;
+          }
+          const Net inv = norm_inv(sq, W, ln);
+          return Stats{mu, inv, ln ? sg / W : Net(0), sgx * inv / W};
+        };
+        const Stats sk = stats(k), sr = r >= 0 ? stats(r) : sk;
+        const Net* __restrict__ xk = &oe(k, 0);
+        const Net* __restrict__ gk0 = &out_adj(k, 0);
+        const Net* __restrict__ gk1 = &out_adj(k, D);
+        const Net* __restrict__ iek = &ie_adj(k, 0);
+        Net* __restrict__ eak = &edge_adj(k, 0);
+        if (r >= 0) {
+          const Net* __restrict__ xr = &oe(r, 0);
+          const Net* __restrict__ gr0 = &out_adj(r, 0);
+          const Net* __restrict__ gr1 = &out_adj(r, D);
+          const Net* __restrict__ ier = pair ? &ie_adj(r, 0) : nullptr;
+          Net* __restrict__ ear = pair ? &edge_adj(r, 0) : nullptr;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+          for (int d = 0; d < D; ++d) {
+            const Net gk_a = sk.inv * (gk0[d] * w0[d] - sk.mg - (xk[d] - sk.mu) * sk.inv * sk.mgx);
+            const Net gr_b = sr.inv * (gr1[d] * w1[d] - sr.mg - (xk[d] - sr.mu) * sr.inv * sr.mgx);
+            eak[d] = iek[d] + gk_a + gr_b;
+            if (pair) {
+              const Net gr_a = sr.inv * (gr0[d] * w0[d] - sr.mg - (xr[d] - sr.mu) * sr.inv * sr.mgx);
+              const Net gk_b = sk.inv * (gk1[d] * w1[d] - sk.mg - (xr[d] - sk.mu) * sk.inv * sk.mgx);
+              ear[d] = ier[d] + gr_a + gk_b;
+            }
+          }
+        } else {
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+          for (int d = 0; d < D; ++d) {
+            eak[d] = iek[d] + sk.inv * (gk0[d] * w0[d] - sk.mg - (xk[d] - sk.mu) * sk.inv * sk.mgx);
+          }
+        }
+      });
+  return;
+#endif
   Kokkos::parallel_for(
       "norm_cat_bwd", norm_policy(E), KOKKOS_LAMBDA(const Team& t) {
         const int k = t.league_rank() * kNormRows + t.team_rank();
@@ -377,6 +450,34 @@ void compress_bwd(View2D g, View2D et_adj, const WeightRef& w2, View2D pre, cons
   if (!fused) linear_bwd(g, et_adj, w2, 0);
   auto wx = f.wx;
   const bool fast = fast_sigmoid();
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+  Kokkos::parallel_for(
+      "compress_bwd", RangePolicy(0, E), KOKKOS_LAMBDA(int r) {
+        Net* __restrict__ gp = &g(r, 0);
+        const Net* __restrict__ pp = fused ? nullptr : &pre(r, 0);
+        Net a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:a0,a1,a2,a3)
+#endif
+        for (int d = 0; d < D; ++d) {
+          Net gd = gp[d];
+          if (!fused) {
+            const Net x = pp[d], sg = sigmoid(x, fast);
+            gp[d] = gd = gd * sg * (Net(1) + x * (Net(1) - sg));
+          }
+          a0 += gd * wx(d, 0);
+          a1 += gd * wx(d, 1);
+          a2 += gd * wx(d, 2);
+          a3 += gd * wx(d, 3);
+        }
+        x4_adj(r, 0) += a0;
+        x4_adj(r, 1) += a1;
+        x4_adj(r, 2) += a2;
+        x4_adj(r, 3) += a3;
+      });
+  if (f.wi.extent(0) > 0) linear_bwd(ie_adj, g, f.wi);
+  return;
+#endif
   Kokkos::parallel_for(
       "compress_bwd", norm_policy(E), KOKKOS_LAMBDA(const Team& t) {
         const int r = t.league_rank() * kNormRows + t.team_rank();

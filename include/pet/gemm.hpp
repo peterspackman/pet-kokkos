@@ -208,9 +208,21 @@ inline void vendor_gemm(CBLAS_TRANSPOSE oa, CBLAS_TRANSPOSE ob, int m, int n, in
 
 // C(i, j) += b(j): the bias pass for every path that cannot fuse it.
 inline void add_bias(const View2D& C, const View1D& b) {
-  const int n = C.extent(1);
+  const int m = C.extent(0), n = C.extent(1);
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
   Kokkos::parallel_for(
-      "bias", RangePolicy(0, C.extent(0) * n),
+      "bias", RangePolicy(0, m), KOKKOS_LAMBDA(int r) {
+        Net* __restrict__ cp = &C(r, 0);
+        const Net* __restrict__ bp = b.data();
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+        for (int j = 0; j < n; ++j) cp[j] += bp[j];
+      });
+  return;
+#endif
+  Kokkos::parallel_for(
+      "bias", RangePolicy(0, m * n),
       KOKKOS_LAMBDA(int i) { C(i / n, i % n) += b(i % n); });
 }
 
@@ -383,6 +395,7 @@ inline void gemm(char transA, char transB, Net alpha, const View2D& A, const Vie
         "bias_rows", RangePolicy(0, m), KOKKOS_LAMBDA(int i) {
           for (int j = 0; j < n; ++j) C(i, j) = bias(j);
         });
+  mlip::blas::sync_host_blas_threads();
   ExecSpace().fence();  // A, B and C come from kernels that may still be running
   vendor_gemm(ta ? CblasTrans : CblasNoTrans, tb ? CblasTrans : CblasNoTrans, m, n, k, alpha, A.data(),
               pitch(A), B.data(), pitch(B), bias_first ? Net(1) : beta, C.data(), pitch(C));

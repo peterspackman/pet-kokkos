@@ -3353,7 +3353,8 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       }
 
       const bool need_d_up = (li > 0);
-      auto d_node_up = IrrepTensor::alloc(ws, lp + ".dup", N, layer.linear_up.out, true);
+      IrrepTensor d_node_up;
+      if (need_d_up) d_node_up = IrrepTensor::alloc(ws, lp + ".dup", N, layer.linear_up.out, false);
       IrrepTensor d_msg_pg;
 
       if (N_out > 0) {

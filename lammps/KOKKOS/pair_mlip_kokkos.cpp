@@ -588,11 +588,14 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::nodes_forward(mlip:
   const int S = static_cast<int>(d_srv_idx.extent(0));
   const int G = static_cast<int>(d_gh_order.extent(0));
   if (D <= 0) return;
-  if (static_cast<int>(d_node_out.extent(0)) < S || static_cast<int>(d_node_out.extent(1)) != D)
-    d_node_out = mlip::View2D("mlip:node_out", std::max(S, 1), D);
-  if (static_cast<int>(d_node_in.extent(0)) < G || static_cast<int>(d_node_in.extent(1)) != D)
-    d_node_in = mlip::View2D("mlip:node_in", std::max(G, 1), D);
-  auto out = d_node_out, in = d_node_in;
+  const std::size_t need_out = std::max<std::size_t>(std::size_t(S) * D, 1);
+  const std::size_t need_in = std::max<std::size_t>(std::size_t(G) * D, 1);
+  if (d_node_out_buf.extent(0) < need_out)
+    d_node_out_buf = mlip::View1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlip:node_out"), need_out);
+  if (d_node_in_buf.extent(0) < need_in)
+    d_node_in_buf = mlip::View1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlip:node_in"), need_in);
+  mlip::View2D out(d_node_out_buf.data(), std::max(S, 1), D);
+  mlip::View2D in(d_node_in_buf.data(), std::max(G, 1), D);
   auto idx = d_srv_idx, gh = d_gh_order;
   if (S > 0)
     Kokkos::parallel_for(
@@ -615,11 +618,14 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::nodes_reverse(mlip:
   const int S = static_cast<int>(d_srv_idx.extent(0));
   const int G = static_cast<int>(d_gh_order.extent(0));
   if (D <= 0) return;
-  if (static_cast<int>(d_node_in.extent(0)) < G || static_cast<int>(d_node_in.extent(1)) != D)
-    d_node_in = mlip::View2D("mlip:node_in", std::max(G, 1), D);
-  if (static_cast<int>(d_node_out.extent(0)) < S || static_cast<int>(d_node_out.extent(1)) != D)
-    d_node_out = mlip::View2D("mlip:node_out", std::max(S, 1), D);
-  auto out = d_node_in, in = d_node_out;
+  const std::size_t need_in = std::max<std::size_t>(std::size_t(G) * D, 1);
+  const std::size_t need_out = std::max<std::size_t>(std::size_t(S) * D, 1);
+  if (d_node_in_buf.extent(0) < need_in)
+    d_node_in_buf = mlip::View1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlip:node_in"), need_in);
+  if (d_node_out_buf.extent(0) < need_out)
+    d_node_out_buf = mlip::View1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlip:node_out"), need_out);
+  mlip::View2D out(d_node_in_buf.data(), std::max(G, 1), D);
+  mlip::View2D in(d_node_out_buf.data(), std::max(S, 1), D);
   auto gh = d_gh_order, off = d_rev_off, pos = d_rev_pos;
   if (G > 0)
     Kokkos::parallel_for(

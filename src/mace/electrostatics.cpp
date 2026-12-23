@@ -38,6 +38,15 @@ KOKKOS_INLINE_FUNCTION double d_smooth_inv_r_dd(double d, double w) {
   return (d_erf_dd * denom - erf_u) / (denom * denom);
 }
 
+KOKKOS_INLINE_FUNCTION void smooth_inv_r_vd(double d, double w, double& val, double& dval) {
+  const double u = 0.5 * d / w;
+  const double erf_u = Kokkos::erf(u);
+  const double d_erf_dd = (kInvSqrtPi / w) * Kokkos::exp(-u * u);
+  const double inv_den = 1.0 / (d + 1e-6);
+  val = erf_u * inv_den;
+  dval = (d_erf_dd - val) * inv_den;
+}
+
 KOKKOS_INLINE_FUNCTION void atomic_add_voigt_sym(RView2D strain, int b,
                                                  double ax, double ay, double az,
                                                  double bx, double by, double bz) {
@@ -693,8 +702,8 @@ struct PmeGraph {
   }
 
   void irfft_spec_d_sum() {
-    Kokkos::deep_copy(ExecSpace(), spec, spec_d_sum);
-    KokkosFFT::execute(*bwd, spec, grid, KokkosFFT::Normalization::none);
+    // spec_d_sum is dead immediately after this IRFFT -> execute directly without copying into spec.
+    KokkosFFT::execute(*bwd, spec_d_sum, grid, KokkosFFT::Normalization::none);
   }
 
   void energy_fwd_from_spec(double sig_d2, RView1D energy, int b, double share,
@@ -1071,6 +1080,29 @@ void update_kspace_trig(KSpaceGeometry& kg, const BatchedGraph& g) {
   auto cos_kr = kg.cos_kr;
   auto sin_kr = kg.sin_kr;
 
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+  Kokkos::parallel_for(
+      "mp::ks_trig_cpu", RangePolicy(0, kg.n_k), KOKKOS_LAMBDA(const int ki) {
+        const int b = k_graph(ki);
+        const int a0 = aoff(b), a1 = aoff(b + 1);
+        const int na = a1 - a0;
+        const int base = poff(b) + (ki - koff(b)) * na;
+        const double kx = k_vecs(ki, 0), ky = k_vecs(ki, 1), kz = k_vecs(ki, 2);
+        Real* __restrict__ cp = cos_kr.data() + base;
+        Real* __restrict__ sp = sin_kr.data() + base;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+        for (int al = 0; al < na; ++al) {
+          const int i = a0 + al;
+          const double ph = kx * static_cast<double>(pos(i, 0)) +
+                            ky * static_cast<double>(pos(i, 1)) +
+                            kz * static_cast<double>(pos(i, 2));
+          cp[al] = static_cast<Real>(std::cos(ph));
+          sp[al] = static_cast<Real>(std::sin(ph));
+        }
+      });
+#else
   // Team-parallel over k-vectors, threads across atoms in graph b -> 100% coalesced!
   Kokkos::parallel_for(
       "mp::ks_trig", TeamPolicy(kg.n_k, kTeamSize),
@@ -1088,6 +1120,7 @@ void update_kspace_trig(KSpaceGeometry& kg, const BatchedGraph& g) {
           sin_kr(base + al) = Kokkos::sin(ph);
         });
       });
+#endif
 }
 
 bool try_update_kspace_cell(KSpaceGeometry& kg, const BatchedGraph& g, const PolarParams& p) {
@@ -1510,6 +1543,9 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
   auto feat_si_c = p.d_features_self_constants;
 
   if (kg.any_open && NP > 0) {
+    // 100% atomic-free backward: thread j accumulates both its receiver (i -> j) and sender (j -> i)
+    // force terms plus its own d_q(j) using the exact same R_{ab} = (r_i + e_a) - (r_j + e_b) distances,
+    // with fused smooth_inv_r_vd (1 erf/exp) and diagonal av == bv factoring (13 distances vs 16).
     Kokkos::parallel_for(
         "mp::rs_feat_bwd", RangePolicy(0, NP), KOKKOS_LAMBDA(const int j) {
           const int b = batch(j);
@@ -1517,29 +1553,27 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
           const int a0 = aoff(b), a1 = aoff(b + 1);
           const double inv_off = 1.0 / off;
 
-          if (field_si) {
-            for (int s = 0; s < n_sig; ++s) {
-              Kokkos::atomic_add(&d_q(j, 0), d_feat(j, s) * feat_si_c(s));
-              for (int m = 0; m < 3; ++m)
-                Kokkos::atomic_add(&d_q(j, 1 + m),
-                                   d_feat(j, n_sig + s * 3 + m) * feat_si_c(n_sig + s * 3 + m));
-            }
-          }
+          const double cj1 = q(j, 3) * inv_off;
+          const double cj2 = q(j, 1) * inv_off;
+          const double cj3 = q(j, 2) * inv_off;
+          const double cj0 = q(j, 0) - (cj1 + cj2 + cj3);
+          const double cj[4] = {cj0, cj1, cj2, cj3};
 
-          double dphi[4][8];
+          double dphi_j[4][8];
           for (int s = 0; s < n_sig; ++s) {
             const double df0 = d_feat(j, s);
             const double dfy = d_feat(j, n_sig + s * 3 + 0);
             const double dfz = d_feat(j, n_sig + s * 3 + 1);
             const double dfx = d_feat(j, n_sig + s * 3 + 2);
             const double l1f = kCoulombPref * c1_arr[s] * inv_off;
-            dphi[1][s] = l1f * dfx;
-            dphi[2][s] = l1f * dfy;
-            dphi[3][s] = l1f * dfz;
-            dphi[0][s] = kCoulombPref * kTwoSqrtPi * df0 - (dphi[1][s] + dphi[2][s] + dphi[3][s]);
+            dphi_j[1][s] = l1f * dfx;
+            dphi_j[2][s] = l1f * dfy;
+            dphi_j[3][s] = l1f * dfz;
+            dphi_j[0][s] = kCoulombPref * kTwoSqrtPi * df0 - (dphi_j[1][s] + dphi_j[2][s] + dphi_j[3][s]);
           }
 
           const double rj0 = pos(j, 0), rj1 = pos(j, 1), rj2 = pos(j, 2);
+          double dcj[4] = {0.0, 0.0, 0.0, 0.0};
           double drj0 = 0.0, drj1 = 0.0, drj2 = 0.0;
 
           for (int i = a0; i < a1; ++i) {
@@ -1550,52 +1584,92 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
             const double ci0 = q(i, 0) - (ci1 + ci2 + ci3);
             const double ci[4] = {ci0, ci1, ci2, ci3};
 
+            double dphi_i[4][8];
+            for (int s = 0; s < n_sig; ++s) {
+              const double df0 = d_feat(i, s);
+              const double dfy = d_feat(i, n_sig + s * 3 + 0);
+              const double dfz = d_feat(i, n_sig + s * 3 + 1);
+              const double dfx = d_feat(i, n_sig + s * 3 + 2);
+              const double l1f = kCoulombPref * c1_arr[s] * inv_off;
+              dphi_i[1][s] = l1f * dfx;
+              dphi_i[2][s] = l1f * dfy;
+              dphi_i[3][s] = l1f * dfz;
+              dphi_i[0][s] = kCoulombPref * kTwoSqrtPi * df0 - (dphi_i[1][s] + dphi_i[2][s] + dphi_i[3][s]);
+            }
+
             const double dx0 = pos(i, 0) - rj0;
             const double dy0 = pos(i, 1) - rj1;
             const double dz0 = pos(i, 2) - rj2;
 
-            double dci[4] = {0.0, 0.0, 0.0, 0.0};
-            double dri0 = 0.0, dri1 = 0.0, dri2 = 0.0;
+            // Diagonal pairs av == bv (all 4 share displacement (dx0, dy0, dz0))
+            {
+              const double d = Kokkos::sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
+              const double inv_d = (d > 1e-15) ? (1.0 / d) : 0.0;
+              double d_pair_dd = 0.0;
+              for (int s = 0; s < n_sig; ++s) {
+                double fv, dfv;
+                smooth_inv_r_vd(d, tot_w[s], fv, dfv);
+                double diag_w = 0.0;
+                for (int a = 0; a < 4; ++a) {
+                  dcj[a] += dphi_i[a][s] * fv;
+                  diag_w += dphi_j[a][s] * ci[a] + dphi_i[a][s] * cj[a];
+                }
+                d_pair_dd += diag_w * dfv;
+              }
+              const double fac = d_pair_dd * inv_d;
+              drj0 -= fac * dx0;
+              drj1 -= fac * dy0;
+              drj2 -= fac * dz0;
+            }
 
+            // Off-diagonal pairs av != bv
             for (int av = 0; av < 4; ++av) {
               const double ax = dx0 + (av == 1 ? off : 0.0);
               const double ay = dy0 + (av == 2 ? off : 0.0);
               const double az = dz0 + (av == 3 ? off : 0.0);
               const double qa = ci[av];
               for (int bv = 0; bv < 4; ++bv) {
+                if (av == bv) continue;
                 const double rx = ax - (bv == 1 ? off : 0.0);
                 const double ry = ay - (bv == 2 ? off : 0.0);
                 const double rz = az - (bv == 3 ? off : 0.0);
                 const double d = Kokkos::sqrt(rx * rx + ry * ry + rz * rz);
                 const double inv_d = (d > 1e-15) ? (1.0 / d) : 0.0;
+                const double qb = cj[bv];
                 double d_pair_dd = 0.0;
                 for (int s = 0; s < n_sig; ++s) {
-                  const double dp = dphi[bv][s];
-                  dci[av] += dp * smooth_inv_r(d, tot_w[s]);
-                  d_pair_dd += dp * qa * d_smooth_inv_r_dd(d, tot_w[s]);
+                  double fv, dfv;
+                  smooth_inv_r_vd(d, tot_w[s], fv, dfv);
+                  dcj[bv] += dphi_i[av][s] * fv;
+                  d_pair_dd += (dphi_j[bv][s] * qa + dphi_i[av][s] * qb) * dfv;
                 }
                 const double fac = d_pair_dd * inv_d;
-                dri0 += fac * rx;
-                dri1 += fac * ry;
-                dri2 += fac * rz;
                 drj0 -= fac * rx;
                 drj1 -= fac * ry;
                 drj2 -= fac * rz;
               }
             }
-
-            Kokkos::atomic_add(&d_q(i, 0), dci[0]);
-            Kokkos::atomic_add(&d_q(i, 1), (dci[2] - dci[0]) * inv_off);
-            Kokkos::atomic_add(&d_q(i, 2), (dci[3] - dci[0]) * inv_off);
-            Kokkos::atomic_add(&d_q(i, 3), (dci[1] - dci[0]) * inv_off);
-            Kokkos::atomic_add(&d_pos(i, 0), dri0);
-            Kokkos::atomic_add(&d_pos(i, 1), dri1);
-            Kokkos::atomic_add(&d_pos(i, 2), dri2);
           }
 
-          Kokkos::atomic_add(&d_pos(j, 0), drj0);
-          Kokkos::atomic_add(&d_pos(j, 1), drj1);
-          Kokkos::atomic_add(&d_pos(j, 2), drj2);
+          double dq0 = dcj[0];
+          double dq1 = (dcj[2] - dcj[0]) * inv_off;
+          double dq2 = (dcj[3] - dcj[0]) * inv_off;
+          double dq3 = (dcj[1] - dcj[0]) * inv_off;
+          if (field_si) {
+            for (int s = 0; s < n_sig; ++s) {
+              dq0 += d_feat(j, s) * feat_si_c(s);
+              dq1 += d_feat(j, n_sig + s * 3 + 0) * feat_si_c(n_sig + s * 3 + 0);
+              dq2 += d_feat(j, n_sig + s * 3 + 1) * feat_si_c(n_sig + s * 3 + 1);
+              dq3 += d_feat(j, n_sig + s * 3 + 2) * feat_si_c(n_sig + s * 3 + 2);
+            }
+          }
+          d_q(j, 0) += dq0;
+          d_q(j, 1) += dq1;
+          d_q(j, 2) += dq2;
+          d_q(j, 3) += dq3;
+          d_pos(j, 0) += drj0;
+          d_pos(j, 1) += drj1;
+          d_pos(j, 2) += drj2;
         });
   }
 
@@ -1733,131 +1807,140 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
           const double pref = 2.0 * kFieldConst / vol;
           const double sd2 = sig_d * sig_d;
 
-          // Zero-atomic strain reduction + build Bc/Bs[nk, 10 + 9*n_sig]
+          // Parallel strain reduction + build Bc/Bs[nk, 10 + 9*n_sig]
+          auto ks_fbwd_body = KOKKOS_LAMBDA(const int kl, Sum6& acc) {
+            const int ki = k0 + kl;
+            const double kx = k_vecs(ki, 0), ky = k_vecs(ki, 1), kz = k_vecs(ki, 2);
+            const double k2 = k_norm2(ki);
+            const double inv_k2 = 1.0 / k2;
+            const double ed = ed_v(ki);
+            const double wk = pref * inv_k2;
+
+            const double c0 = Qc_sub(kl, 0), s0 = Qs_sub(kl, 0);
+            const double c1 = Qc_sub(kl, 1), s1 = Qs_sub(kl, 1);
+            const double c2 = Qc_sub(kl, 2), s2 = Qs_sub(kl, 2);
+            const double c3 = Qc_sub(kl, 3), s3 = Qs_sub(kl, 3);
+            const double rr = ed * (c0 - (ky * s1 + kz * s2 + kx * s3));
+            const double ri = ed * (-s0 - (ky * c1 + kz * c2 + kx * c3));
+
+            double d_rr = 0.0, d_ri = 0.0;
+            double d_kx = 0.0, d_ky = 0.0, d_kz = 0.0;
+            double total_val_k = 0.0;
+
+            const double kxx = kx * kx, kyy = ky * ky, kzz = kz * kz;
+            const double kxy = kx * ky, kxz = kx * kz, kyz = ky * kz;
+
+            for (int s = 0; s < n_sig; ++s) {
+              const double es = es_v(ki, s);
+              const double sr2 = sig_r[s] * sig_r[s];
+              const double a0s = wk * kTwoSqrtPi * es;
+              const double df0c = Dc_sub(kl, s), df0s = Ds_sub(kl, s);
+              const double val0 = a0s * (rr * df0c - ri * df0s);
+              total_val_k += val0;
+              d_rr += a0s * df0c;
+              d_ri -= a0s * df0s;
+              const double dk_es0 = -sr2 * val0;
+              d_kx += dk_es0 * kx;
+              d_ky += dk_es0 * ky;
+              d_kz += dk_es0 * kz;
+
+              const double a1s = -wk * c1_arr[s] * es;
+              const double kperm[3] = {ky, kz, kx};
+              double val1_s = 0.0;
+              for (int m = 0; m < 3; ++m) {
+                const double dc = Dc_sub(kl, n_sig + s * 3 + m);
+                const double ds = Ds_sub(kl, n_sig + s * 3 + m);
+                const double comb = ri * dc + rr * ds;
+                const double term = a1s * kperm[m] * comb;
+                val1_s += term;
+                d_ri += a1s * kperm[m] * dc;
+                d_rr += a1s * kperm[m] * ds;
+                const double dk_lin = a1s * comb;
+                if (m == 0) d_ky += dk_lin;
+                else if (m == 1) d_kz += dk_lin;
+                else d_kx += dk_lin;
+              }
+              total_val_k += val1_s;
+              const double dk_es1 = -sr2 * val1_s;
+              d_kx += dk_es1 * kx;
+              d_ky += dk_es1 * ky;
+              d_kz += dk_es1 * kz;
+
+              const int base = 10 + s * 9;
+              const double c0p = -a0s * ri, s0p = -a0s * rr;
+              Bc_sub(kl, base + 0) = c0p * kx;
+              Bc_sub(kl, base + 1) = c0p * ky;
+              Bc_sub(kl, base + 2) = c0p * kz;
+              Bs_sub(kl, base + 0) = s0p * kx;
+              Bs_sub(kl, base + 1) = s0p * ky;
+              Bs_sub(kl, base + 2) = s0p * kz;
+
+              const double c1p = a1s * rr, s1p = -a1s * ri;
+              Bc_sub(kl, base + 3) = c1p * kxx;
+              Bc_sub(kl, base + 4) = c1p * kyy;
+              Bc_sub(kl, base + 5) = c1p * kzz;
+              Bc_sub(kl, base + 6) = c1p * kxy;
+              Bc_sub(kl, base + 7) = c1p * kxz;
+              Bc_sub(kl, base + 8) = c1p * kyz;
+              Bs_sub(kl, base + 3) = s1p * kxx;
+              Bs_sub(kl, base + 4) = s1p * kyy;
+              Bs_sub(kl, base + 5) = s1p * kzz;
+              Bs_sub(kl, base + 6) = s1p * kxy;
+              Bs_sub(kl, base + 7) = s1p * kxz;
+              Bs_sub(kl, base + 8) = s1p * kyz;
+            }
+
+            const double dk_invk2 = -2.0 * inv_k2 * total_val_k;
+            const double dk_ed = -sd2 * (d_rr * rr + d_ri * ri);
+            const double drr = d_rr * ed;
+            const double dri = d_ri * ed;
+            d_kx += (dk_invk2 + dk_ed) * kx - drr * s3 - dri * c3;
+            d_ky += (dk_invk2 + dk_ed) * ky - drr * s1 - dri * c1;
+            d_kz += (dk_invk2 + dk_ed) * kz - drr * s2 - dri * c2;
+
+            acc.v[0] += -total_val_k - kx * d_kx;
+            acc.v[1] += -total_val_k - ky * d_ky;
+            acc.v[2] += -total_val_k - kz * d_kz;
+            acc.v[3] += -0.5 * (kx * d_ky + ky * d_kx);
+            acc.v[4] += -0.5 * (kx * d_kz + kz * d_kx);
+            acc.v[5] += -0.5 * (ky * d_kz + kz * d_ky);
+
+            Bc_sub(kl, 0) = drr;        Bs_sub(kl, 0) = -dri;
+            Bc_sub(kl, 1) = -dri * ky;  Bs_sub(kl, 1) = -drr * ky;
+            Bc_sub(kl, 2) = -dri * kz;  Bs_sub(kl, 2) = -drr * kz;
+            Bc_sub(kl, 3) = -dri * kx;  Bs_sub(kl, 3) = -drr * kx;
+
+            const double cp = -drr, sp = dri;
+            Bc_sub(kl, 4) = cp * kxx; Bs_sub(kl, 4) = sp * kxx;
+            Bc_sub(kl, 5) = cp * kyy; Bs_sub(kl, 5) = sp * kyy;
+            Bc_sub(kl, 6) = cp * kzz; Bs_sub(kl, 6) = sp * kzz;
+            Bc_sub(kl, 7) = cp * kxy; Bs_sub(kl, 7) = sp * kxy;
+            Bc_sub(kl, 8) = cp * kxz; Bs_sub(kl, 8) = sp * kxz;
+            Bc_sub(kl, 9) = cp * kyz; Bs_sub(kl, 9) = sp * kyz;
+          };
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+          Sum6 st;
+          Kokkos::parallel_reduce("mp::ks_fbwd_kmat", RangePolicy(0, nk), ks_fbwd_body, st);
+          for (int k = 0; k < 6; ++k) d_strain(b, k) += static_cast<Real>(share * st.v[k]);
+#else
+          const int n_blks = std::max(1, std::min(64, (nk + 255) / 256));
           Kokkos::parallel_for(
-              "mp::ks_fbwd_kmat", TeamPolicy(1, (kWarpSize > 1) ? 256 : 1),
+              "mp::ks_fbwd_kmat", TeamPolicy(n_blks, 256),
               KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                const int blk = team.league_rank();
+                const int chunk = (nk + n_blks - 1) / n_blks;
+                const int kl0 = blk * chunk;
+                const int kl1 = (kl0 + chunk < nk) ? (kl0 + chunk) : nk;
+                if (kl0 >= kl1) return;
                 Sum6 st;
                 Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team, nk),
-                    [&](const int kl, Sum6& acc) {
-                      const int ki = k0 + kl;
-                      const double kx = k_vecs(ki, 0), ky = k_vecs(ki, 1), kz = k_vecs(ki, 2);
-                      const double k2 = k_norm2(ki);
-                      const double inv_k2 = 1.0 / k2;
-                      const double ed = ed_v(ki);
-                      const double wk = pref * inv_k2;
-
-                      const double c0 = Qc_sub(kl, 0), s0 = Qs_sub(kl, 0);
-                      const double c1 = Qc_sub(kl, 1), s1 = Qs_sub(kl, 1);
-                      const double c2 = Qc_sub(kl, 2), s2 = Qs_sub(kl, 2);
-                      const double c3 = Qc_sub(kl, 3), s3 = Qs_sub(kl, 3);
-                      const double rr = ed * (c0 - (ky * s1 + kz * s2 + kx * s3));
-                      const double ri = ed * (-s0 - (ky * c1 + kz * c2 + kx * c3));
-
-                      double d_rr = 0.0, d_ri = 0.0;
-                      double d_kx = 0.0, d_ky = 0.0, d_kz = 0.0;
-                      double total_val_k = 0.0;
-
-                      const double kxx = kx * kx, kyy = ky * ky, kzz = kz * kz;
-                      const double kxy = kx * ky, kxz = kx * kz, kyz = ky * kz;
-
-                      for (int s = 0; s < n_sig; ++s) {
-                        const double es = es_v(ki, s);
-                        const double sr2 = sig_r[s] * sig_r[s];
-                        const double a0s = wk * kTwoSqrtPi * es;
-                        const double df0c = Dc_sub(kl, s), df0s = Ds_sub(kl, s);
-                        const double val0 = a0s * (rr * df0c - ri * df0s);
-                        total_val_k += val0;
-                        d_rr += a0s * df0c;
-                        d_ri -= a0s * df0s;
-                        const double dk_es0 = -sr2 * val0;
-                        d_kx += dk_es0 * kx;
-                        d_ky += dk_es0 * ky;
-                        d_kz += dk_es0 * kz;
-
-                        const double a1s = -wk * c1_arr[s] * es;
-                        const double kperm[3] = {ky, kz, kx};
-                        double val1_s = 0.0;
-                        for (int m = 0; m < 3; ++m) {
-                          const double dc = Dc_sub(kl, n_sig + s * 3 + m);
-                          const double ds = Ds_sub(kl, n_sig + s * 3 + m);
-                          const double comb = ri * dc + rr * ds;
-                          const double term = a1s * kperm[m] * comb;
-                          val1_s += term;
-                          d_ri += a1s * kperm[m] * dc;
-                          d_rr += a1s * kperm[m] * ds;
-                          const double dk_lin = a1s * comb;
-                          if (m == 0) d_ky += dk_lin;
-                          else if (m == 1) d_kz += dk_lin;
-                          else d_kx += dk_lin;
-                        }
-                        total_val_k += val1_s;
-                        const double dk_es1 = -sr2 * val1_s;
-                        d_kx += dk_es1 * kx;
-                        d_ky += dk_es1 * ky;
-                        d_kz += dk_es1 * kz;
-
-                        // Fill projection phase-derivative columns for width s
-                        const int base = 10 + s * 9;
-                        const double c0p = -a0s * ri, s0p = -a0s * rr;
-                        Bc_sub(kl, base + 0) = c0p * kx;
-                        Bc_sub(kl, base + 1) = c0p * ky;
-                        Bc_sub(kl, base + 2) = c0p * kz;
-                        Bs_sub(kl, base + 0) = s0p * kx;
-                        Bs_sub(kl, base + 1) = s0p * ky;
-                        Bs_sub(kl, base + 2) = s0p * kz;
-
-                        const double c1p = a1s * rr, s1p = -a1s * ri;
-                        Bc_sub(kl, base + 3) = c1p * kxx;
-                        Bc_sub(kl, base + 4) = c1p * kyy;
-                        Bc_sub(kl, base + 5) = c1p * kzz;
-                        Bc_sub(kl, base + 6) = c1p * kxy;
-                        Bc_sub(kl, base + 7) = c1p * kxz;
-                        Bc_sub(kl, base + 8) = c1p * kyz;
-                        Bs_sub(kl, base + 3) = s1p * kxx;
-                        Bs_sub(kl, base + 4) = s1p * kyy;
-                        Bs_sub(kl, base + 5) = s1p * kzz;
-                        Bs_sub(kl, base + 6) = s1p * kxy;
-                        Bs_sub(kl, base + 7) = s1p * kxz;
-                        Bs_sub(kl, base + 8) = s1p * kyz;
-                      }
-
-                      const double dk_invk2 = -2.0 * inv_k2 * total_val_k;
-                      const double dk_ed = -sd2 * (d_rr * rr + d_ri * ri);
-                      const double drr = d_rr * ed;
-                      const double dri = d_ri * ed;
-                      d_kx += (dk_invk2 + dk_ed) * kx - drr * s3 - dri * c3;
-                      d_ky += (dk_invk2 + dk_ed) * ky - drr * s1 - dri * c1;
-                      d_kz += (dk_invk2 + dk_ed) * kz - drr * s2 - dri * c2;
-
-                      acc.v[0] += -total_val_k - kx * d_kx;
-                      acc.v[1] += -total_val_k - ky * d_ky;
-                      acc.v[2] += -total_val_k - kz * d_kz;
-                      acc.v[3] += -0.5 * (kx * d_ky + ky * d_kx);
-                      acc.v[4] += -0.5 * (kx * d_kz + kz * d_kx);
-                      acc.v[5] += -0.5 * (ky * d_kz + kz * d_ky);
-
-                      // Cols 0..3: dq[0..3] (cols 1..3 also reused for q0*dpos!)
-                      Bc_sub(kl, 0) = drr;        Bs_sub(kl, 0) = -dri;
-                      Bc_sub(kl, 1) = -dri * ky;  Bs_sub(kl, 1) = -drr * ky;
-                      Bc_sub(kl, 2) = -dri * kz;  Bs_sub(kl, 2) = -drr * kz;
-                      Bc_sub(kl, 3) = -dri * kx;  Bs_sub(kl, 3) = -drr * kx;
-
-                      // Cols 4..9: (-drr*cs + dri*sn) * k_a * k_b
-                      const double cp = -drr, sp = dri;
-                      Bc_sub(kl, 4) = cp * kxx; Bs_sub(kl, 4) = sp * kxx;
-                      Bc_sub(kl, 5) = cp * kyy; Bs_sub(kl, 5) = sp * kyy;
-                      Bc_sub(kl, 6) = cp * kzz; Bs_sub(kl, 6) = sp * kzz;
-                      Bc_sub(kl, 7) = cp * kxy; Bs_sub(kl, 7) = sp * kxy;
-                      Bc_sub(kl, 8) = cp * kxz; Bs_sub(kl, 8) = sp * kxz;
-                      Bc_sub(kl, 9) = cp * kyz; Bs_sub(kl, 9) = sp * kyz;
-                    },
-                    st);
+                    Kokkos::TeamThreadRange(team, kl0, kl1), ks_fbwd_body, st);
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                  for (int k = 0; k < 6; ++k) d_strain(b, k) += static_cast<Real>(share * st.v[k]);
+                  for (int k = 0; k < 6; ++k)
+                    Kokkos::atomic_add(&d_strain(b, k), static_cast<Real>(share * st.v[k]));
                 });
               });
+#endif
 
           gemm_real(G_sub, C_mat, Bc_sub, Real(1), Real(0), true, false);
           gemm_real(G_sub, S_mat, Bs_sub, Real(1), Real(1), true, false);
@@ -2237,13 +2320,33 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
         if (!incl_si) {
           const int a0_l = pg.a0;
           const int na_l = pg.na;
-          const int tsz = (kWarpSize > 1) ? 256 : 1;
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+          double sisum = 0.0;
+          Kokkos::parallel_reduce(
+              "mp::pme_efwd_si", RangePolicy(0, na_l),
+              KOKKOS_LAMBDA(const int al, double& acc) {
+                const int i = a0_l + al;
+                double si = 0.0;
+                for (int m = 0; m < 4; ++m) si += coul_si(m) * q(i, m) * q(i, m);
+                const double d_si = -0.5 * si;
+                if (per_atom_e.extent(0) > 0) per_atom_e(i) += static_cast<Real>(d_si);
+                acc += d_si;
+              },
+              sisum);
+          energy(b) += static_cast<Real>(sisum);
+#else
+          const int n_blks = std::max(1, std::min(64, (na_l + 255) / 256));
           Kokkos::parallel_for(
-              "mp::pme_efwd_si", TeamPolicy(1, tsz),
+              "mp::pme_efwd_si", TeamPolicy(n_blks, 256),
               KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                const int blk = team.league_rank();
+                const int chunk = (na_l + n_blks - 1) / n_blks;
+                const int l0 = blk * chunk;
+                const int l1 = (l0 + chunk < na_l) ? (l0 + chunk) : na_l;
+                if (l0 >= l1) return;
                 double sisum = 0.0;
                 Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team, na_l),
+                    Kokkos::TeamThreadRange(team, l0, l1),
                     [&](const int al, double& acc) {
                       const int i = a0_l + al;
                       double si = 0.0;
@@ -2253,8 +2356,11 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
                       acc += d_si;
                     },
                     sisum);
-                Kokkos::single(Kokkos::PerTeam(team), [&]() { energy(b) += static_cast<Real>(sisum); });
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                  Kokkos::atomic_add(&energy(b), static_cast<Real>(sisum));
+                });
               });
+#endif
         }
       }
       return;
@@ -2312,23 +2418,35 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
 
           const double inv_vol = kFieldConst / g.volumes[b];
           const double share = kspace_rank_share(g, na);
+          auto ks_efwd_body = KOKKOS_LAMBDA(const int kl, double& acc) {
+            const int ki = k0 + kl;
+            const double kx = k_vecs(ki, 0), ky = k_vecs(ki, 1), kz = k_vecs(ki, 2);
+            const double raw_r = Qc_sub(kl, 0) - (ky * Qs_sub(kl, 1) + kz * Qs_sub(kl, 2) + kx * Qs_sub(kl, 3));
+            const double raw_i = -Qs_sub(kl, 0) - (ky * Qc_sub(kl, 1) + kz * Qc_sub(kl, 2) + kx * Qc_sub(kl, 3));
+            const double ed = ed_v(ki);
+            acc += inv_vol * (ed * ed / k_norm2(ki)) * (raw_r * raw_r + raw_i * raw_i);
+          };
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+          double esum = 0.0;
+          Kokkos::parallel_reduce("mp::ks_efwd_sum", RangePolicy(0, nk), ks_efwd_body, esum);
+          energy(b) += static_cast<Real>(share * esum);
+#else
+          const int n_blks = std::max(1, std::min(64, (nk + 255) / 256));
           Kokkos::parallel_for(
-              "mp::ks_efwd_sum", TeamPolicy(1, (kWarpSize > 1) ? 256 : 1),
+              "mp::ks_efwd_sum", TeamPolicy(n_blks, 256),
               KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                const int blk = team.league_rank();
+                const int chunk = (nk + n_blks - 1) / n_blks;
+                const int kl0 = blk * chunk;
+                const int kl1 = (kl0 + chunk < nk) ? (kl0 + chunk) : nk;
+                if (kl0 >= kl1) return;
                 double esum = 0.0;
-                Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team, nk),
-                    [&](const int kl, double& acc) {
-                      const int ki = k0 + kl;
-                      const double kx = k_vecs(ki, 0), ky = k_vecs(ki, 1), kz = k_vecs(ki, 2);
-                      const double raw_r = Qc_sub(kl, 0) - (ky * Qs_sub(kl, 1) + kz * Qs_sub(kl, 2) + kx * Qs_sub(kl, 3));
-                      const double raw_i = -Qs_sub(kl, 0) - (ky * Qc_sub(kl, 1) + kz * Qc_sub(kl, 2) + kx * Qc_sub(kl, 3));
-                      const double ed = ed_v(ki);
-                      acc += inv_vol * (ed * ed / k_norm2(ki)) * (raw_r * raw_r + raw_i * raw_i);
-                    },
-                    esum);
-                Kokkos::single(Kokkos::PerTeam(team), [&]() { energy(b) += static_cast<Real>(share * esum); });
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, kl0, kl1), ks_efwd_body, esum);
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                  Kokkos::atomic_add(&energy(b), static_cast<Real>(share * esum));
+                });
               });
+#endif
           if (per_atom_e.extent(0) > 0) {
             Kokkos::parallel_for(
                 "mp::ks_efwd_pa", RangePolicy(0, na), KOKKOS_LAMBDA(const int al) {
@@ -2337,12 +2455,33 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
           }
         }
         if (!incl_si && na > 0) {
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+          double sisum = 0.0;
+          Kokkos::parallel_reduce(
+              "mp::ks_efwd_si", RangePolicy(0, na),
+              KOKKOS_LAMBDA(const int al, double& acc) {
+                const int i = a0 + al;
+                double si = 0.0;
+                for (int m = 0; m < 4; ++m) si += coul_si(m) * q(i, m) * q(i, m);
+                const double d_si = -0.5 * si;
+                if (per_atom_e.extent(0) > 0) per_atom_e(i) += static_cast<Real>(d_si);
+                acc += d_si;
+              },
+              sisum);
+          energy(b) += static_cast<Real>(sisum);
+#else
+          const int n_blks = std::max(1, std::min(64, (na + 255) / 256));
           Kokkos::parallel_for(
-              "mp::ks_efwd_si", TeamPolicy(1, (kWarpSize > 1) ? 256 : 1),
+              "mp::ks_efwd_si", TeamPolicy(n_blks, 256),
               KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                const int blk = team.league_rank();
+                const int chunk = (na + n_blks - 1) / n_blks;
+                const int l0 = blk * chunk;
+                const int l1 = (l0 + chunk < na) ? (l0 + chunk) : na;
+                if (l0 >= l1) return;
                 double sisum = 0.0;
                 Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team, na),
+                    Kokkos::TeamThreadRange(team, l0, l1),
                     [&](const int al, double& acc) {
                       const int i = a0 + al;
                       double si = 0.0;
@@ -2352,8 +2491,11 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
                       acc += d_si;
                     },
                     sisum);
-                Kokkos::single(Kokkos::PerTeam(team), [&]() { energy(b) += sisum; });
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                  Kokkos::atomic_add(&energy(b), static_cast<Real>(sisum));
+                });
               });
+#endif
         }
       }
       return;
@@ -2485,8 +2627,10 @@ void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain,
                 const double rz = az + (bv == 3 ? off : 0.0);
                 const double d = Kokkos::sqrt(rx * rx + ry * ry + rz * rz);
                 const double inv_d = (d > 1e-15) ? (1.0 / d) : 0.0;
-                dcj[bv] += kCoulombPref * qa * smooth_inv_r(d, sig_d);
-                const double fac = kCoulombPref * qa * cj[bv] * d_smooth_inv_r_dd(d, sig_d) * inv_d;
+                double fv, dfv;
+                smooth_inv_r_vd(d, sig_d, fv, dfv);
+                dcj[bv] += kCoulombPref * qa * fv;
+                const double fac = kCoulombPref * qa * cj[bv] * dfv * inv_d;
                 drj0 += fac * rx;
                 drj1 += fac * ry;
                 drj2 += fac * rz;
@@ -2610,58 +2754,70 @@ void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain,
           const double share = kspace_rank_share(g, na);
 
           const double inv_vol = kFieldConst / g.volumes[b];
+          auto ks_ebwd_body = KOKKOS_LAMBDA(const int kl, Sum6& acc) {
+            const int ki = k0 + kl;
+            const double kx = k_vecs(ki, 0), ky = k_vecs(ki, 1), kz = k_vecs(ki, 2);
+            const double inv_k2 = 1.0 / k_norm2(ki);
+            const double ed = ed_v(ki);
+            const double c0 = Qc_sub(kl, 0), s0 = Qs_sub(kl, 0);
+            const double c1 = Qc_sub(kl, 1), s1 = Qs_sub(kl, 1);
+            const double c2 = Qc_sub(kl, 2), s2 = Qs_sub(kl, 2);
+            const double c3 = Qc_sub(kl, 3), s3 = Qs_sub(kl, 3);
+            const double raw_r = c0 - (ky * s1 + kz * s2 + kx * s3);
+            const double raw_i = -s0 - (ky * c1 + kz * c2 + kx * c3);
+            const double w = inv_vol * (ed * ed * inv_k2);
+            const double ek = w * (raw_r * raw_r + raw_i * raw_i);
+            const double drr = 2.0 * w * raw_r;
+            const double dri = 2.0 * w * raw_i;
+
+            const double fac_k = -2.0 * (sd2 + inv_k2) * ek;
+            const double d_kx = fac_k * kx - drr * s3 - dri * c3;
+            const double d_ky = fac_k * ky - drr * s1 - dri * c1;
+            const double d_kz = fac_k * kz - drr * s2 - dri * c2;
+
+            acc.v[0] += -ek - kx * d_kx;
+            acc.v[1] += -ek - ky * d_ky;
+            acc.v[2] += -ek - kz * d_kz;
+            acc.v[3] += -0.5 * (kx * d_ky + ky * d_kx);
+            acc.v[4] += -0.5 * (kx * d_kz + kz * d_kx);
+            acc.v[5] += -0.5 * (ky * d_kz + kz * d_ky);
+
+            Bc_sub(kl, 0) = drr;        Bs_sub(kl, 0) = -dri;
+            Bc_sub(kl, 1) = -dri * ky;  Bs_sub(kl, 1) = -drr * ky;
+            Bc_sub(kl, 2) = -dri * kz;  Bs_sub(kl, 2) = -drr * kz;
+            Bc_sub(kl, 3) = -dri * kx;  Bs_sub(kl, 3) = -drr * kx;
+
+            const double cp = -drr, sp = dri;
+            Bc_sub(kl, 4) = cp * kx * kx; Bs_sub(kl, 4) = sp * kx * kx;
+            Bc_sub(kl, 5) = cp * ky * ky; Bs_sub(kl, 5) = sp * ky * ky;
+            Bc_sub(kl, 6) = cp * kz * kz; Bs_sub(kl, 6) = sp * kz * kz;
+            Bc_sub(kl, 7) = cp * kx * ky; Bs_sub(kl, 7) = sp * kx * ky;
+            Bc_sub(kl, 8) = cp * kx * kz; Bs_sub(kl, 8) = sp * kx * kz;
+            Bc_sub(kl, 9) = cp * ky * kz; Bs_sub(kl, 9) = sp * ky * kz;
+          };
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+          Sum6 st;
+          Kokkos::parallel_reduce("mp::ks_ebwd_kmat", RangePolicy(0, nk), ks_ebwd_body, st);
+          for (int k = 0; k < 6; ++k) d_strain(b, k) += static_cast<Real>(share * st.v[k]);
+#else
+          const int n_blks = std::max(1, std::min(64, (nk + 255) / 256));
           Kokkos::parallel_for(
-              "mp::ks_ebwd_kmat", TeamPolicy(1, (kWarpSize > 1) ? 256 : 1),
+              "mp::ks_ebwd_kmat", TeamPolicy(n_blks, 256),
               KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+                const int blk = team.league_rank();
+                const int chunk = (nk + n_blks - 1) / n_blks;
+                const int kl0 = blk * chunk;
+                const int kl1 = (kl0 + chunk < nk) ? (kl0 + chunk) : nk;
+                if (kl0 >= kl1) return;
                 Sum6 st;
                 Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team, nk),
-                    [&](const int kl, Sum6& acc) {
-                      const int ki = k0 + kl;
-                      const double kx = k_vecs(ki, 0), ky = k_vecs(ki, 1), kz = k_vecs(ki, 2);
-                      const double inv_k2 = 1.0 / k_norm2(ki);
-                      const double ed = ed_v(ki);
-                      const double c0 = Qc_sub(kl, 0), s0 = Qs_sub(kl, 0);
-                      const double c1 = Qc_sub(kl, 1), s1 = Qs_sub(kl, 1);
-                      const double c2 = Qc_sub(kl, 2), s2 = Qs_sub(kl, 2);
-                      const double c3 = Qc_sub(kl, 3), s3 = Qs_sub(kl, 3);
-                      const double raw_r = c0 - (ky * s1 + kz * s2 + kx * s3);
-                      const double raw_i = -s0 - (ky * c1 + kz * c2 + kx * c3);
-                      const double w = inv_vol * (ed * ed * inv_k2);
-                      const double ek = w * (raw_r * raw_r + raw_i * raw_i);
-                      const double drr = 2.0 * w * raw_r;
-                      const double dri = 2.0 * w * raw_i;
-
-                      const double fac_k = -2.0 * (sd2 + inv_k2) * ek;
-                      const double d_kx = fac_k * kx - drr * s3 - dri * c3;
-                      const double d_ky = fac_k * ky - drr * s1 - dri * c1;
-                      const double d_kz = fac_k * kz - drr * s2 - dri * c2;
-
-                      acc.v[0] += -ek - kx * d_kx;
-                      acc.v[1] += -ek - ky * d_ky;
-                      acc.v[2] += -ek - kz * d_kz;
-                      acc.v[3] += -0.5 * (kx * d_ky + ky * d_kx);
-                      acc.v[4] += -0.5 * (kx * d_kz + kz * d_kx);
-                      acc.v[5] += -0.5 * (ky * d_kz + kz * d_ky);
-
-                      Bc_sub(kl, 0) = drr;        Bs_sub(kl, 0) = -dri;
-                      Bc_sub(kl, 1) = -dri * ky;  Bs_sub(kl, 1) = -drr * ky;
-                      Bc_sub(kl, 2) = -dri * kz;  Bs_sub(kl, 2) = -drr * kz;
-                      Bc_sub(kl, 3) = -dri * kx;  Bs_sub(kl, 3) = -drr * kx;
-
-                      const double cp = -drr, sp = dri;
-                      Bc_sub(kl, 4) = cp * kx * kx; Bs_sub(kl, 4) = sp * kx * kx;
-                      Bc_sub(kl, 5) = cp * ky * ky; Bs_sub(kl, 5) = sp * ky * ky;
-                      Bc_sub(kl, 6) = cp * kz * kz; Bs_sub(kl, 6) = sp * kz * kz;
-                      Bc_sub(kl, 7) = cp * kx * ky; Bs_sub(kl, 7) = sp * kx * ky;
-                      Bc_sub(kl, 8) = cp * kx * kz; Bs_sub(kl, 8) = sp * kx * kz;
-                      Bc_sub(kl, 9) = cp * ky * kz; Bs_sub(kl, 9) = sp * ky * kz;
-                    },
-                    st);
+                    Kokkos::TeamThreadRange(team, kl0, kl1), ks_ebwd_body, st);
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                  for (int k = 0; k < 6; ++k) d_strain(b, k) += static_cast<Real>(share * st.v[k]);
+                  for (int k = 0; k < 6; ++k)
+                    Kokkos::atomic_add(&d_strain(b, k), static_cast<Real>(share * st.v[k]));
                 });
               });
+#endif
 
           gemm_real(G_sub, C_mat, Bc_sub, Real(1), Real(0), true, false);
           gemm_real(G_sub, S_mat, Bs_sub, Real(1), Real(1), true, false);

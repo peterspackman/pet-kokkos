@@ -738,15 +738,18 @@ void species_equiv_linear_fwd(Workspace& ws, IrrepTensor& out, const IrrepTensor
               else y(perm(p) * dim + m, o) = y_b(row, o);
             });
       } else {
-        auto wt = ins.weight_t;
+        auto w = ins.weight;
         Kokkos::parallel_for(
             "mp::spec_lin_fwd", RangePolicy(0, N * dim * mo), KOKKOS_LAMBDA(const int idx) {
               const int o = idx % mo;
               const int row = idx / mo;
               const int n = row / dim;
-              const int s_off = species(n) * mi;
+              const int s_off = species(n) * mo;
               Net sum = Net(0);
-              for (int i = 0; i < mi; ++i) sum += x(row, i) * wt(s_off + i, o);
+#if defined(_OPENMP) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#pragma omp simd reduction(+:sum)
+#endif
+              for (int i = 0; i < mi; ++i) sum += x(row, i) * w(s_off + o, i);
               if (acc) y(row, o) += sum;
               else y(row, o) = sum;
             });
@@ -819,15 +822,18 @@ void species_equiv_linear_bwd(Workspace& ws, IrrepTensor& d_in, const IrrepTenso
               else dx(perm(p) * dim + m, i) = dx_b(row, i);
             });
       } else {
-        auto w = ins.weight;
+        auto wt = ins.weight_t;
         Kokkos::parallel_for(
             "mp::spec_lin_bwd", RangePolicy(0, N * dim * mi), KOKKOS_LAMBDA(const int idx) {
               const int i = idx % mi;
               const int row = idx / mi;
               const int n = row / dim;
-              const int s_off = species(n) * mo;
+              const int s_off = species(n) * mi;
               Net sum = Net(0);
-              for (int o = 0; o < mo; ++o) sum += dy(row, o) * w(s_off + o, i);
+#if defined(_OPENMP) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#pragma omp simd reduction(+:sum)
+#endif
+              for (int o = 0; o < mo; ++o) sum += dy(row, o) * wt(s_off + i, o);
               if (acc) dx(row, i) += sum;
               else dx(row, i) = sum;
             });
@@ -905,7 +911,7 @@ void gate_fwd(IrrepTensor& out, const IrrepTensor& in, const GateSpec& g) {
         out0(n, c) = s_cst * silu_fn(in0(n, c));
       });
 
-  // Gated non-scalar groups
+  // Gated non-scalar groups (hoist sigmoid_fn outside m = 0..dim -> 3-7x fewer exp calls!)
   int g_off = ns;
   for (std::size_t k = 0; k < g.gated.size(); ++k) {
     const int dim = g.gated[k].dim();
@@ -914,12 +920,14 @@ void gate_fwd(IrrepTensor& out, const IrrepTensor& in, const GateSpec& g) {
     auto out_k = out.groups[k + 1];
     const int off = g_off;
     Kokkos::parallel_for(
-        "mp::gate_v_fwd", RangePolicy(0, N * dim * mul), KOKKOS_LAMBDA(const int idx) {
+        "mp::gate_v_fwd", RangePolicy(0, N * mul), KOKKOS_LAMBDA(const int idx) {
+          const int n = idx / mul;
           const int c = idx % mul;
-          const int row = idx / mul;
-          const int n = row / dim;
           const Net gv = g_cst * sigmoid_fn(in0(n, off + c));
-          out_k(row, c) = in_k(row, c) * gv;
+          for (int m = 0; m < dim; ++m) {
+            const int row = n * dim + m;
+            out_k(row, c) = in_k(row, c) * gv;
+          }
         });
     g_off += mul;
   }
@@ -1436,12 +1444,24 @@ void add_irrep_tensors(IrrepTensor& dst, const IrrepTensor& src) {
     const int R = static_cast<int>(d.extent(0));
     const int C = static_cast<int>(d.extent(1));
     if (R == 0 || C == 0) continue;
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+    Kokkos::parallel_for(
+        "mp::add_ir", RangePolicy(0, R), KOKKOS_LAMBDA(const int r) {
+          Net* __restrict__ dp = &d(r, 0);
+          const Net* __restrict__ sp = &s(r, 0);
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+          for (int c = 0; c < C; ++c) dp[c] += sp[c];
+        });
+#else
     Kokkos::parallel_for(
         "mp::add_ir", RangePolicy(0, R * C), KOKKOS_LAMBDA(const int idx) {
           const int r = idx / C;
           const int c = idx % C;
           d(r, c) += s(r, c);
         });
+#endif
   }
 }
 

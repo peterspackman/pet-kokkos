@@ -1,5 +1,6 @@
 #include "mlip/blas.hpp"
 
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 
@@ -7,6 +8,8 @@
 #include <cuda_runtime.h>
 #elif defined(KOKKOS_ENABLE_HIP)
 #include <hip/hip_runtime.h>
+#elif defined(MLIP_HAVE_OPENBLAS_THREADS)
+extern "C" void openblas_set_num_threads(int num_threads);
 #endif
 
 namespace mlip::blas {
@@ -181,6 +184,18 @@ void* hipblaslt_workspace(std::size_t* bytes_out) {
 }
 #endif
 
+#else
+void sync_host_blas_threads() {
+  static std::once_flag once;
+  std::call_once(once, []() {
+#if defined(MLIP_HAVE_OPENBLAS_THREADS)
+    if (std::getenv("OPENBLAS_NUM_THREADS") == nullptr) {
+      const int n = std::max(1, ExecSpace().concurrency());
+      openblas_set_num_threads(n);
+    }
+#endif
+  });
+}
 #endif
 
 }  // namespace mlip::blas

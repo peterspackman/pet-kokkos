@@ -100,7 +100,7 @@ template <class DeviceType> class PairMLIPKokkos : public PairMLIP, public Kokko
   bool p2p_atoms = false;
   mlip::IView1D d_gh_order, d_srv_idx, d_rev_off, d_rev_pos;
   mlip::RView1D d_val_out, d_val_in;
-  mlip::View2D d_node_out, d_node_in;
+  mlip::View1D d_node_out_buf, d_node_in_buf;
   std::vector<int> gh_sc, gh_sd, srv_sc, srv_sd;
   void lammps_forward(mlip::RView1D a);
 };

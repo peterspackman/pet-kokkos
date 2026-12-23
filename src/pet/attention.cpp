@@ -19,7 +19,10 @@
 #include "pet/gemm.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <type_traits>
+#include <vector>
 
 namespace pet {
 
@@ -1563,6 +1566,433 @@ void zero_dead(View2D x, const Tokens& tk) {
       });
 }
 
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+namespace cpu_attn {
+
+// Thread-local L1/L2 scratch reused across all (atom, head) evaluations on CPU.
+struct Scratch {
+  std::vector<Net> q, k, v, d_o, lcf, mat, dp, dq_buf, dk_buf, dv_buf, m_vec, invl_vec, dq_dot, cf_acc;
+  std::vector<int> q_idx, k_idx;
+};
+
+inline Scratch& scratch() {
+  static thread_local Scratch s;
+  return s;
+}
+
+// 4x4 register-blocked C[M, N] = A[M, K] @ B[N, K]^T with SIMD inner loop over K.
+template <int HD>
+inline void matmul_nt(Net* __restrict__ C, const Net* __restrict__ A, const Net* __restrict__ B,
+                      int M, int N, int nd, Net sc) {
+  const int K = HD > 0 ? HD : nd;
+  int i = 0;
+  for (; i + 3 < M; i += 4) {
+    const Net* __restrict__ a0 = A + std::size_t(i + 0) * K;
+    const Net* __restrict__ a1 = A + std::size_t(i + 1) * K;
+    const Net* __restrict__ a2 = A + std::size_t(i + 2) * K;
+    const Net* __restrict__ a3 = A + std::size_t(i + 3) * K;
+    Net* __restrict__ c0 = C + std::size_t(i + 0) * N;
+    Net* __restrict__ c1 = C + std::size_t(i + 1) * N;
+    Net* __restrict__ c2 = C + std::size_t(i + 2) * N;
+    Net* __restrict__ c3 = C + std::size_t(i + 3) * N;
+    int j = 0;
+    for (; j + 3 < N; j += 4) {
+      const Net* __restrict__ b0 = B + std::size_t(j + 0) * K;
+      const Net* __restrict__ b1 = B + std::size_t(j + 1) * K;
+      const Net* __restrict__ b2 = B + std::size_t(j + 2) * K;
+      const Net* __restrict__ b3 = B + std::size_t(j + 3) * K;
+      Net s00 = 0, s01 = 0, s02 = 0, s03 = 0;
+      Net s10 = 0, s11 = 0, s12 = 0, s13 = 0;
+      Net s20 = 0, s21 = 0, s22 = 0, s23 = 0;
+      Net s30 = 0, s31 = 0, s32 = 0, s33 = 0;
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:s00,s01,s02,s03,s10,s11,s12,s13,s20,s21,s22,s23,s30,s31,s32,s33)
+#endif
+      for (int d = 0; d < K; ++d) {
+        const Net av0 = a0[d], av1 = a1[d], av2 = a2[d], av3 = a3[d];
+        const Net bv0 = b0[d], bv1 = b1[d], bv2 = b2[d], bv3 = b3[d];
+        s00 += av0 * bv0; s01 += av0 * bv1; s02 += av0 * bv2; s03 += av0 * bv3;
+        s10 += av1 * bv0; s11 += av1 * bv1; s12 += av1 * bv2; s13 += av1 * bv3;
+        s20 += av2 * bv0; s21 += av2 * bv1; s22 += av2 * bv2; s23 += av2 * bv3;
+        s30 += av3 * bv0; s31 += av3 * bv1; s32 += av3 * bv2; s33 += av3 * bv3;
+      }
+      c0[j + 0] = s00 * sc; c0[j + 1] = s01 * sc; c0[j + 2] = s02 * sc; c0[j + 3] = s03 * sc;
+      c1[j + 0] = s10 * sc; c1[j + 1] = s11 * sc; c1[j + 2] = s12 * sc; c1[j + 3] = s13 * sc;
+      c2[j + 0] = s20 * sc; c2[j + 1] = s21 * sc; c2[j + 2] = s22 * sc; c2[j + 3] = s23 * sc;
+      c3[j + 0] = s30 * sc; c3[j + 1] = s31 * sc; c3[j + 2] = s32 * sc; c3[j + 3] = s33 * sc;
+    }
+    for (; j < N; ++j) {
+      const Net* __restrict__ b0 = B + std::size_t(j) * K;
+      Net s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:s0,s1,s2,s3)
+#endif
+      for (int d = 0; d < K; ++d) {
+        const Net bv = b0[d];
+        s0 += a0[d] * bv; s1 += a1[d] * bv; s2 += a2[d] * bv; s3 += a3[d] * bv;
+      }
+      c0[j] = s0 * sc; c1[j] = s1 * sc; c2[j] = s2 * sc; c3[j] = s3 * sc;
+    }
+  }
+  for (; i < M; ++i) {
+    const Net* __restrict__ a0 = A + std::size_t(i) * K;
+    Net* __restrict__ c0 = C + std::size_t(i) * N;
+    int j = 0;
+    for (; j + 3 < N; j += 4) {
+      const Net* __restrict__ b0 = B + std::size_t(j + 0) * K;
+      const Net* __restrict__ b1 = B + std::size_t(j + 1) * K;
+      const Net* __restrict__ b2 = B + std::size_t(j + 2) * K;
+      const Net* __restrict__ b3 = B + std::size_t(j + 3) * K;
+      Net s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:s0,s1,s2,s3)
+#endif
+      for (int d = 0; d < K; ++d) {
+        const Net av = a0[d];
+        s0 += av * b0[d]; s1 += av * b1[d]; s2 += av * b2[d]; s3 += av * b3[d];
+      }
+      c0[j + 0] = s0 * sc; c0[j + 1] = s1 * sc; c0[j + 2] = s2 * sc; c0[j + 3] = s3 * sc;
+    }
+    for (; j < N; ++j) {
+      const Net* __restrict__ b0 = B + std::size_t(j) * K;
+      Net s0 = 0;
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:s0)
+#endif
+      for (int d = 0; d < K; ++d) s0 += a0[d] * b0[d];
+      c0[j] = s0 * sc;
+    }
+  }
+}
+
+// C[M, K] = (A[M, N] @ B[N, K]) * scale; unit-stride SIMD along K, 4-unrolled along N.
+template <int HD>
+inline void matmul_nn_row(Net* __restrict__ out_row, const Net* __restrict__ a_row,
+                          const Net* __restrict__ B, int N, int nd, Net scale) {
+  const int K = HD > 0 ? HD : nd;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+  for (int d = 0; d < K; ++d) out_row[d] = Net(0);
+  int j = 0;
+  for (; j + 3 < N; j += 4) {
+    const Net w0 = a_row[j + 0], w1 = a_row[j + 1], w2 = a_row[j + 2], w3 = a_row[j + 3];
+    const Net* __restrict__ b0 = B + std::size_t(j + 0) * K;
+    const Net* __restrict__ b1 = B + std::size_t(j + 1) * K;
+    const Net* __restrict__ b2 = B + std::size_t(j + 2) * K;
+    const Net* __restrict__ b3 = B + std::size_t(j + 3) * K;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+    for (int d = 0; d < K; ++d) out_row[d] += w0 * b0[d] + w1 * b1[d] + w2 * b2[d] + w3 * b3[d];
+  }
+  for (; j < N; ++j) {
+    const Net w0 = a_row[j];
+    const Net* __restrict__ b0 = B + std::size_t(j) * K;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+    for (int d = 0; d < K; ++d) out_row[d] += w0 * b0[d];
+  }
+  if (scale != Net(1)) {
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+    for (int d = 0; d < K; ++d) out_row[d] *= scale;
+  }
+}
+
+template <int HD>
+void forward(Workspace& ws, View2D qkv, View2D cf_seq, View2D merged, View2D ml, const Tokens& tk,
+             int S, int H, int hd, Net sc, bool save) {
+  const int N = tk.N, D = H * hd;
+  const int nd = HD > 0 ? HD : hd;
+  // Precompute log(cf) ONCE per (atom, slot) instead of H*S times per atom!
+  View2D log_cf = ws.tmp(N, S);
+  Kokkos::parallel_for(
+      "attn_logcf", RangePolicy(0, N), KOKKOS_LAMBDA(int n) {
+        const Net* __restrict__ cfp = &cf_seq(n, 0);
+        Net* __restrict__ lcp = &log_cf(n, 0);
+        for (int k = 0; k < S; ++k) {
+          const Net cf = cfp[k];
+          lcp[k] = cf > Net(0) ? fast_log(cf) : kOff;
+        }
+      });
+
+  Kokkos::parallel_for(
+      "attention_cpu", RangePolicy(0, N * H), KOKKOS_LAMBDA(int nh) {
+        const int n = nh / H, h = nh % H;
+        const int qo = h * hd, ko = D + qo, vo = 2 * D + qo;
+        const int cnt = tk.count(n);
+        if (save) {
+          for (int sq = cnt; sq < S; ++sq) {
+            const int si = nh * S + sq;
+            ml(si, 0) = kOff;
+            ml(si, 1) = Net(0);
+          }
+        }
+        if (cnt <= 0) return;
+
+        Scratch& st = scratch();
+        st.q_idx.clear();
+        st.k_idx.clear();
+        const Net* __restrict__ lcf_n = &log_cf(n, 0);
+        for (int k = 0; k < cnt; ++k) {
+          if (!off(lcf_n[k])) st.k_idx.push_back(k);
+        }
+        for (int q = 0; q < cnt; ++q) {
+          if (q > 0 && off(lcf_n[q])) {
+            const int rq = tk.row(n, q);
+            Net* __restrict__ dst = &merged(rq, qo);
+            for (int d = 0; d < nd; ++d) dst[d] = Net(0);
+            if (save) {
+              const int si = nh * S + q;
+              ml(si, 0) = kOff;
+              ml(si, 1) = Net(0);
+            }
+          } else {
+            st.q_idx.push_back(q);
+          }
+        }
+        const int nq = static_cast<int>(st.q_idx.size());
+        const int nk = static_cast<int>(st.k_idx.size());
+        if (nq == 0) return;
+        if (nk == 0) {
+          for (int qi = 0; qi < nq; ++qi) {
+            const int q = st.q_idx[qi], rq = tk.row(n, q);
+            Net* __restrict__ dst = &merged(rq, qo);
+            for (int d = 0; d < nd; ++d) dst[d] = Net(0);
+            if (save) {
+              const int si = nh * S + q;
+              ml(si, 0) = kOff;
+              ml(si, 1) = Net(0);
+            }
+          }
+          return;
+        }
+
+        st.q.resize(std::size_t(nq) * nd);
+        st.k.resize(std::size_t(nk) * nd);
+        st.v.resize(std::size_t(nk) * nd);
+        st.lcf.resize(nk);
+        st.mat.resize(std::size_t(nq) * nk);
+        st.dq_buf.resize(nd);
+
+        for (int qi = 0; qi < nq; ++qi) {
+          const int rq = tk.row(n, st.q_idx[qi]);
+          std::memcpy(st.q.data() + std::size_t(qi) * nd, &qkv(rq, qo), nd * sizeof(Net));
+        }
+        for (int ki = 0; ki < nk; ++ki) {
+          const int k = st.k_idx[ki], rk = tk.row(n, k);
+          st.lcf[ki] = lcf_n[k];
+          std::memcpy(st.k.data() + std::size_t(ki) * nd, &qkv(rk, ko), nd * sizeof(Net));
+          std::memcpy(st.v.data() + std::size_t(ki) * nd, &qkv(rk, vo), nd * sizeof(Net));
+        }
+
+        // S = (Q @ K^T) * sc
+        matmul_nt<HD>(st.mat.data(), st.q.data(), st.k.data(), nq, nk, nd, sc);
+
+        // 2-pass SIMD softmax + O = A @ V
+        const Net* __restrict__ lcfp = st.lcf.data();
+        for (int qi = 0; qi < nq; ++qi) {
+          Net* __restrict__ row = st.mat.data() + std::size_t(qi) * nk;
+          Net mx = kOff;
+#if defined(_OPENMP)
+#pragma omp simd reduction(max:mx)
+#endif
+          for (int ki = 0; ki < nk; ++ki) {
+            const Net s = row[ki] + lcfp[ki];
+            row[ki] = s;
+            if (s > mx) mx = s;
+          }
+          Net sum = Net(0);
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:sum)
+#endif
+          for (int ki = 0; ki < nk; ++ki) {
+            const Net p = std::exp(row[ki] - mx);
+            row[ki] = p;
+            sum += p;
+          }
+          const Net invl = sum > Net(0) ? Net(1) / sum : Net(0);
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+          for (int ki = 0; ki < nk; ++ki) row[ki] *= invl;
+          if (save) {
+            const int si = nh * S + st.q_idx[qi];
+            ml(si, 0) = mx;
+            ml(si, 1) = invl;
+          }
+          matmul_nn_row<HD>(st.dq_buf.data(), row, st.v.data(), nk, nd, Net(1));
+          const int rq = tk.row(n, st.q_idx[qi]);
+          std::memcpy(&merged(rq, qo), st.dq_buf.data(), nd * sizeof(Net));
+        }
+      });
+}
+
+template <int HD>
+void backward(Workspace& ws, View2D qkv, View2D dmerged, View2D merged, View2D ml, View2D cf_seq,
+              View2D qkv_adj, View2D cfh, const Tokens& tk, int S, int H, int hd, Net sc) {
+  const int N = tk.N, D = H * hd;
+  const int nd = HD > 0 ? HD : hd;
+  View2D log_cf = ws.tmp(N, S);
+  Kokkos::parallel_for(
+      "attn_bwd_logcf", RangePolicy(0, N), KOKKOS_LAMBDA(int n) {
+        const Net* __restrict__ cfp = &cf_seq(n, 0);
+        Net* __restrict__ lcp = &log_cf(n, 0);
+        for (int k = 0; k < S; ++k) {
+          const Net cf = cfp[k];
+          lcp[k] = cf > Net(0) ? fast_log(cf) : kOff;
+        }
+      });
+
+  Kokkos::parallel_for(
+      "attn_bwd_cpu", RangePolicy(0, N * H), KOKKOS_LAMBDA(int nh) {
+        const int n = nh / H, h = nh % H;
+        const int qo = h * hd, ko = D + qo, vo = 2 * D + qo;
+        const int cnt = tk.count(n);
+        for (int sk = 0; sk < S; ++sk) cfh(n * S + sk, h) = Net(0);
+        if (cnt <= 0) return;
+
+        Scratch& st = scratch();
+        st.q_idx.clear();
+        st.k_idx.clear();
+        const Net* __restrict__ lcf_n = &log_cf(n, 0);
+        for (int k = 0; k < cnt; ++k) {
+          if (!off(lcf_n[k])) {
+            st.k_idx.push_back(k);
+          } else {
+            const int rk = tk.row(n, k);
+            Net* __restrict__ dkp = &qkv_adj(rk, ko);
+            Net* __restrict__ dvp = &qkv_adj(rk, vo);
+            for (int d = 0; d < nd; ++d) dkp[d] = Net(0), dvp[d] = Net(0);
+          }
+        }
+        for (int q = 0; q < cnt; ++q) {
+          const int si = nh * S + q;
+          if (ml(si, 1) > Net(0)) {
+            st.q_idx.push_back(q);
+          } else {
+            const int rq = tk.row(n, q);
+            Net* __restrict__ dqp = &qkv_adj(rq, qo);
+            for (int d = 0; d < nd; ++d) dqp[d] = Net(0);
+          }
+        }
+        const int nq = static_cast<int>(st.q_idx.size());
+        const int nk = static_cast<int>(st.k_idx.size());
+        if (nq == 0 || nk == 0) {
+          for (int qi = 0; qi < nq; ++qi) {
+            const int rq = tk.row(n, st.q_idx[qi]);
+            Net* __restrict__ dqp = &qkv_adj(rq, qo);
+            for (int d = 0; d < nd; ++d) dqp[d] = Net(0);
+          }
+          for (int ki = 0; ki < nk; ++ki) {
+            const int rk = tk.row(n, st.k_idx[ki]);
+            Net* __restrict__ dkp = &qkv_adj(rk, ko);
+            Net* __restrict__ dvp = &qkv_adj(rk, vo);
+            for (int d = 0; d < nd; ++d) dkp[d] = Net(0), dvp[d] = Net(0);
+          }
+          return;
+        }
+
+        st.q.resize(std::size_t(nq) * nd);
+        st.d_o.resize(std::size_t(nq) * nd);
+        st.k.resize(std::size_t(nk) * nd);
+        st.v.resize(std::size_t(nk) * nd);
+        st.lcf.resize(nk);
+        st.m_vec.resize(nq);
+        st.invl_vec.resize(nq);
+        st.dq_dot.resize(nq);
+        st.mat.resize(std::size_t(nq) * nk);  // holds A[nq, nk]
+        st.dp.resize(std::size_t(nq) * nk);   // holds dP then dS[nq, nk]
+        st.cf_acc.assign(nk, Net(0));
+        st.dq_buf.resize(nd);
+        st.dk_buf.resize(std::size_t(nk) * nd);
+        st.dv_buf.resize(std::size_t(nk) * nd);
+
+        for (int qi = 0; qi < nq; ++qi) {
+          const int q = st.q_idx[qi], rq = tk.row(n, q), si = nh * S + q;
+          const Net* __restrict__ qp = &qkv(rq, qo);
+          const Net* __restrict__ dop = &dmerged(rq, qo);
+          const Net* __restrict__ op = &merged(rq, qo);
+          std::memcpy(st.q.data() + std::size_t(qi) * nd, qp, nd * sizeof(Net));
+          std::memcpy(st.d_o.data() + std::size_t(qi) * nd, dop, nd * sizeof(Net));
+          st.m_vec[qi] = ml(si, 0);
+          st.invl_vec[qi] = ml(si, 1);
+          Net dot = Net(0);
+#if defined(_OPENMP)
+#pragma omp simd reduction(+:dot)
+#endif
+          for (int d = 0; d < nd; ++d) dot += op[d] * dop[d];
+          st.dq_dot[qi] = dot;
+        }
+        for (int ki = 0; ki < nk; ++ki) {
+          const int k = st.k_idx[ki], rk = tk.row(n, k);
+          st.lcf[ki] = lcf_n[k];
+          std::memcpy(st.k.data() + std::size_t(ki) * nd, &qkv(rk, ko), nd * sizeof(Net));
+          std::memcpy(st.v.data() + std::size_t(ki) * nd, &qkv(rk, vo), nd * sizeof(Net));
+        }
+
+        // Single pass: S = (Q @ K^T) * sc and dP = dO @ V^T
+        matmul_nt<HD>(st.mat.data(), st.q.data(), st.k.data(), nq, nk, nd, sc);
+        matmul_nt<HD>(st.dp.data(), st.d_o.data(), st.v.data(), nq, nk, nd, Net(1));
+
+        // Zero dK, dV accumulators
+        std::fill(st.dk_buf.begin(), st.dk_buf.end(), Net(0));
+        std::fill(st.dv_buf.begin(), st.dv_buf.end(), Net(0));
+
+        const Net* __restrict__ lcfp = st.lcf.data();
+        Net* __restrict__ cf_accp = st.cf_acc.data();
+        for (int qi = 0; qi < nq; ++qi) {
+          Net* __restrict__ a_row = st.mat.data() + std::size_t(qi) * nk;
+          Net* __restrict__ ds_row = st.dp.data() + std::size_t(qi) * nk;
+          const Net mq = st.m_vec[qi], invlq = st.invl_vec[qi], dqq = st.dq_dot[qi];
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+          for (int ki = 0; ki < nk; ++ki) {
+            const Net a = std::exp(a_row[ki] + lcfp[ki] - mq) * invlq;
+            const Net ds = a * (ds_row[ki] - dqq);
+            a_row[ki] = a;
+            ds_row[ki] = ds;
+            cf_accp[ki] += ds;
+          }
+          // dQ[qi] = (dS[qi] @ K) * sc
+          matmul_nn_row<HD>(st.dq_buf.data(), ds_row, st.k.data(), nk, nd, sc);
+          const int rq = tk.row(n, st.q_idx[qi]);
+          std::memcpy(&qkv_adj(rq, qo), st.dq_buf.data(), nd * sizeof(Net));
+
+          // Rank-1 outer updates into L1-resident dK and dV: unit-stride SIMD along nd!
+          const Net* __restrict__ q_row = st.q.data() + std::size_t(qi) * nd;
+          const Net* __restrict__ do_row = st.d_o.data() + std::size_t(qi) * nd;
+          for (int ki = 0; ki < nk; ++ki) {
+            const Net dsv = ds_row[ki] * sc;
+            const Net av = a_row[ki];
+            Net* __restrict__ dk_row = st.dk_buf.data() + std::size_t(ki) * nd;
+            Net* __restrict__ dv_row = st.dv_buf.data() + std::size_t(ki) * nd;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+            for (int d = 0; d < nd; ++d) {
+              dk_row[d] += dsv * q_row[d];
+              dv_row[d] += av * do_row[d];
+            }
+          }
+        }
+
+        for (int ki = 0; ki < nk; ++ki) {
+          const int k = st.k_idx[ki], rk = tk.row(n, k);
+          cfh(n * S + k, h) = cf_accp[ki];
+          std::memcpy(&qkv_adj(rk, ko), st.dk_buf.data() + std::size_t(ki) * nd, nd * sizeof(Net));
+          std::memcpy(&qkv_adj(rk, vo), st.dv_buf.data() + std::size_t(ki) * nd, nd * sizeof(Net));
+        }
+      });
+}
+
+}  // namespace cpu_attn
+#endif
+
 template <int HD>
 void attention_impl(Workspace& ws, const std::string& key, View2D out, View2D qkv, View2D cf_seq,
                     const WeightRef& w_out, View1D b_out, const Tokens& tk, int S, int H, int hd,
@@ -1576,6 +2006,12 @@ void attention_impl(Workspace& ws, const std::string& key, View2D out, View2D qk
     zero_dead(merged, tk);
     linear(out, merged, w_out, b_out);
   };
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+  if (N > 0) {
+    cpu_attn::forward<HD>(ws, qkv, cf_seq, merged, ml, tk, S, H, hd, sc, save);
+    return finish();
+  }
+#endif
 #if defined(PET_MFMA)
   if constexpr (HD > 0 && HD % 16 == 0)
     if (N > 0) {
@@ -1927,6 +2363,13 @@ void attention_bwd_impl(Workspace& ws, const std::string& key, View2D in_adj, Vi
       cf_and_input_adjoint();
       return;
     }
+#endif
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+  if (N > 0) {
+    cpu_attn::backward<HD>(ws, qkv, dmerged, merged, ml, cf_seq, qkv_adj, cfh, tk, S, H, hd, sc);
+    cf_and_input_adjoint();
+    return;
+  }
 #endif
   if constexpr (kStaged) {
     // Where two teams fit an SM's shared memory (with the driver's 1 KiB each),
