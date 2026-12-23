@@ -2767,11 +2767,13 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
         // Fused spline backward accumulates directly into d_sh and d_edge_dr (zero [E, W] DRAM!)
         conv_tp_scatter_bwd_spline(d_node_up, d_sh, d_edge_dr, d_msg_conv, lc.node_up, sh,
                                    g.edge_dist, g.edge_src, g.edge_dst, g.src_offsets,
+                                   g.dst_offsets, g.dst_edges,
                                    layer.conv_tp, *tp_sp, need_d_up, edge_pair);
       } else {
         View2D d_tp_w = ws.n2(lp + ".dtpw", E, layer.conv_tp.weight_numel);
         conv_tp_scatter_bwd(d_node_up, d_sh, d_tp_w, d_msg_conv, lc.node_up, sh, lc.tp_w,
-                            g.edge_src, g.edge_dst, g.src_offsets, layer.conv_tp, need_d_up);
+                            g.edge_src, g.edge_dst, g.src_offsets, g.dst_offsets, g.dst_edges,
+                            layer.conv_tp, need_d_up);
 
         // tp_w backward (multiply by cutoff only if post_cut)
         View2D d_tp_w_raw = d_tp_w;

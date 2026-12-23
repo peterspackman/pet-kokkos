@@ -221,6 +221,15 @@ struct ProductBasisBlock {
   IrrepsSpec irreps_out;
   std::vector<SymContractionOut> contractions;
   EquivLinear linear;
+
+  // Fused register-resident coupled CG basis (lmax_in==3, correlation==3, l_out==0..Lmax)
+  // Projects 94/410/888 flat monomial weights onto exact 13/29/49 CG basis weights (14-18x smaller!).
+  bool has_coupled_basis = false;
+  int coupled_lmax_out = -1;  // 0 (13), 1 (29), or 2 (49)
+  int coupled_P = 0;
+  int coupled_C = 0;
+  bool coupled_agnostic = false;
+  View2D coupled_w;  // [E * coupled_P, C] (E=1 if agnostic)
 };
 
 struct ReadoutBlock {

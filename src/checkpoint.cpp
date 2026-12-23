@@ -1,5 +1,6 @@
 #include "mace_polar/model.hpp"
 #include "mace_polar/safetensors.hpp"
+#include "sym_coupled_cg.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -908,6 +909,187 @@ ProductBasisBlock parse_product(const json& j, const SafeTensors& st, const std:
     pb.contractions.push_back(std::move(sc));
   }
   pb.linear = parse_linear(j.at("linear"), st, label + ".linear");
+
+  // Try projecting onto exact universal coupled CG basis (13/29/49 weights vs 94/410/888!)
+  const char* env_cb = std::getenv("MACE_POLAR_COUPLED_SYM");
+  const bool allow_cb = !(env_cb && env_cb[0] == '0');
+  const int n_con = static_cast<int>(pb.contractions.size());
+  if (allow_cb && n_con >= 1 && n_con <= 3 && pb.irreps_in.num_groups() == 4) {
+    bool elig = true;
+    const int C0 = pb.contractions[0].num_features;
+    int E_eff = pb.contractions[0].orders[0].num_elements;
+    for (int ci = 0; ci < n_con; ++ci) {
+      const auto& sc = pb.contractions[ci];
+      if (sc.l_out != ci || sc.m_dim != 2 * ci + 1 || sc.num_ell != 16 ||
+          sc.num_features != C0 || sc.correlation != 3 || sc.orders.size() != 3) {
+        elig = false;
+        break;
+      }
+      for (int oi = 0; oi < 3; ++oi) {
+        if (sc.orders[oi].nu != oi + 1 || sc.orders[oi].num_elements != E_eff) {
+          elig = false;
+          break;
+        }
+      }
+      if (!elig) break;
+    }
+
+    if (elig) {
+      constexpr int kNSamp = 48;
+      // Deterministic pseudo-random normal-like probe points in [-1.5, 1.5]
+      double X[kNSamp][16];
+      uint64_t rng = 0x9e3779b97f4a7c15ull;
+      auto next_u = [&]() -> double {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return static_cast<double>((rng * 2685821657736338717ull) >> 11) * (1.0 / 9007199254740992.0);
+      };
+      for (int s = 0; s < kNSamp; ++s) {
+        for (int k = 0; k < 16; ++k) {
+          // Sum of 3 uniforms centered at 0 -> smooth bounded distribution
+          X[s][k] = (next_u() + next_u() + next_u() - 1.5) * 1.1;
+        }
+      }
+
+      // Evaluate universal coupled basis at all probe points
+      std::vector<double> B0(kNSamp * 13), B1(kNSamp * 3 * 16), B2(kNSamp * 5 * 20);
+      for (int s = 0; s < kNSamp; ++s) {
+        double b0[13], b1[3][16], b2[5][20];
+        detail::eval_coupled_basis_host(X[s], b0, b1, b2);
+        for (int p = 0; p < 13; ++p) B0[s * 13 + p] = b0[p];
+        for (int m = 0; m < 3; ++m)
+          for (int p = 0; p < 16; ++p) B1[(s * 3 + m) * 16 + p] = b1[m][p];
+        for (int m = 0; m < 5; ++m)
+          for (int p = 0; p < 20; ++p) B2[(s * 5 + m) * 20 + p] = b2[m][p];
+      }
+
+      // Tiny dense Gaussian elimination with partial pivoting: solve A[P, P] @ Sol[P, K] = Rhs[P, K]
+      auto solve_ls = [](const std::vector<double>& B, int M, int P,
+                         const std::vector<double>& Y, int K,
+                         std::vector<double>& coef_out, double& max_rel_res) -> bool {
+        std::vector<double> A(P * P, 0.0), R(P * K, 0.0);
+        for (int r = 0; r < M; ++r) {
+          const double* brow = B.data() + r * P;
+          const double* yrow = Y.data() + r * K;
+          for (int i = 0; i < P; ++i) {
+            const double bi = brow[i];
+            for (int j = 0; j < P; ++j) A[i * P + j] += bi * brow[j];
+            for (int k = 0; k < K; ++k) R[i * K + k] += bi * yrow[k];
+          }
+        }
+        // Pivoted Gaussian elimination
+        for (int i = 0; i < P; ++i) {
+          int piv = i;
+          double maxv = std::fabs(A[i * P + i]);
+          for (int r = i + 1; r < P; ++r) {
+            const double v = std::fabs(A[r * P + i]);
+            if (v > maxv) { maxv = v; piv = r; }
+          }
+          if (maxv < 1e-14) return false;
+          if (piv != i) {
+            for (int j = i; j < P; ++j) std::swap(A[i * P + j], A[piv * P + j]);
+            for (int k = 0; k < K; ++k) std::swap(R[i * K + k], R[piv * K + k]);
+          }
+          const double inv = 1.0 / A[i * P + i];
+          for (int r = i + 1; r < P; ++r) {
+            const double f = A[r * P + i] * inv;
+            for (int j = i + 1; j < P; ++j) A[r * P + j] -= f * A[i * P + j];
+            for (int k = 0; k < K; ++k) R[r * K + k] -= f * R[i * K + k];
+          }
+        }
+        coef_out.assign(P * K, 0.0);
+        for (int i = P - 1; i >= 0; --i) {
+          const double inv = 1.0 / A[i * P + i];
+          for (int k = 0; k < K; ++k) {
+            double s = R[i * K + k];
+            for (int j = i + 1; j < P; ++j) s -= A[i * P + j] * coef_out[j * K + k];
+            coef_out[i * K + k] = s * inv;
+          }
+        }
+        double err2 = 0.0, ref2 = 0.0;
+        for (int r = 0; r < M; ++r) {
+          const double* brow = B.data() + r * P;
+          const double* yrow = Y.data() + r * K;
+          for (int k = 0; k < K; ++k) {
+            double pred = 0.0;
+            for (int p = 0; p < P; ++p) pred += brow[p] * coef_out[p * K + k];
+            const double d = pred - yrow[k];
+            err2 += d * d;
+            ref2 += yrow[k] * yrow[k];
+          }
+        }
+        max_rel_res = std::sqrt(err2) / std::max(std::sqrt(ref2), 1e-12);
+        return (max_rel_res < 1e-6);
+      };
+
+      const int P_arr[3] = {13, 16, 20};
+      const int P_off[3] = {0, 13, 29};
+      const int P_tot = (n_con == 1) ? 13 : ((n_con == 2) ? 29 : 49);
+      std::vector<double> w_coupled(std::size_t(E_eff) * P_tot * C0, 0.0);
+      bool all_ok = true;
+
+      for (int ci = 0; ci < n_con && all_ok; ++ci) {
+        const auto& cj = j.at("contractions").at(ci);
+        const int m_dim = 2 * ci + 1;
+        const int P = P_arr[ci];
+        const auto& Bmat = (ci == 0) ? B0 : ((ci == 1) ? B1 : B2);
+        const int M = kNSamp * m_dim;
+
+        for (int oi = 0; oi < 3 && all_ok; ++oi) {
+          const auto& oj = cj.at("orders").at(oi);
+          const int K = oj.at("num_params").get<int>();
+          const int nu = oi + 1;
+          std::vector<double> Y(M * K, 0.0);
+          for (const auto& tj : oj.at("terms")) {
+            const int m = tj.at("m").get<int>();
+            const auto& idxs = tj.at("idx");
+            const int i0 = idxs.at(0).get<int>();
+            const int i1 = (nu >= 2) ? idxs.at(1).get<int>() : 0;
+            const int i2 = (nu >= 3) ? idxs.at(2).get<int>() : 0;
+            const auto& ks = tj.at("k");
+            const auto& us = tj.at("u");
+            for (int s = 0; s < kNSamp; ++s) {
+              double val = X[s][i0];
+              if (nu >= 2) val *= X[s][i1];
+              if (nu >= 3) val *= X[s][i2];
+              double* yrow = Y.data() + (s * m_dim + m) * K;
+              for (std::size_t jk = 0; jk < ks.size(); ++jk) {
+                yrow[ks[jk].get<int>()] += us[jk].get<double>() * val;
+              }
+            }
+          }
+          std::vector<double> C_proj;
+          double rel_res = 1.0;
+          if (!solve_ls(Bmat, M, P, Y, K, C_proj, rel_res)) {
+            all_ok = false;
+            break;
+          }
+          const auto& wt = st.at(oj.at("weight").get<std::string>());  // [E_eff, K, C0]
+          for (int e = 0; e < E_eff; ++e) {
+            const double* w_sp = wt.data.data() + std::size_t(e) * K * C0;
+            for (int p = 0; p < P; ++p) {
+              double* dst = w_coupled.data() + (std::size_t(e) * P_tot + P_off[ci] + p) * C0;
+              for (int k = 0; k < K; ++k) {
+                const double cp = C_proj[p * K + k];
+                if (std::fabs(cp) < 1e-15) continue;
+                const double* wrow = w_sp + std::size_t(k) * C0;
+                for (int c = 0; c < C0; ++c) dst[c] += cp * wrow[c];
+              }
+            }
+          }
+        }
+      }
+
+      if (all_ok) {
+        pb.has_coupled_basis = true;
+        pb.coupled_lmax_out = n_con - 1;
+        pb.coupled_P = P_tot;
+        pb.coupled_C = C0;
+        pb.coupled_agnostic = pb.use_agnostic_product || (E_eff == 1);
+        pb.coupled_w = upload_net2(label + ".coupled_w", w_coupled, E_eff * P_tot, C0);
+      }
+    }
+  }
+
   return pb;
 }
 

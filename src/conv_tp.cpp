@@ -144,47 +144,87 @@ KOKKOS_INLINE_FUNCTION void l2_eval_w_vd(const View2D& sp_coeff, const View2D& t
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
 
-// Fused src-centric backward (bwd_edge + bwd_x in ONE pass over edges!)
-// Loads node_up(src, c) ONCE per atom, reads sp_coeff/dm/sh ONCE per edge,
-// reduces (d_sh[16], d_edge_dr) via warp shuffle + double-buffered 1 KB shmem (1 barrier/edge).
+KOKKOS_INLINE_FUNCTION void fast_atomic_add_net(Net* ptr, Net val) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(MACE_POLAR_FP64)
+  unsafeAtomicAdd(ptr, val);
+#elif defined(__CUDA_ARCH__)
+  atomicAdd(ptr, val);
+#else
+  Kokkos::atomic_add(ptr, val);
+#endif
+}
+
+template <bool AtomicEdge>
+KOKKOS_INLINE_FUNCTION void flush_edge_grads_16(
+    View2D d_sh, RView1D d_edge_dr, int e, int tid, int n_warps, bool use_spline,
+    const Net sbuf_e[8][17]) {
+  if (tid < 16) {
+    Net sum = Net(0);
+    for (int w = 0; w < n_warps; ++w) sum += sbuf_e[w][tid];
+    if constexpr (AtomicEdge) fast_atomic_add_net(&d_sh(e, tid), sum);
+    else d_sh(e, tid) += sum;
+  } else if (use_spline && tid == 16) {
+    Net sum = Net(0);
+    for (int w = 0; w < n_warps; ++w) sum += sbuf_e[w][16];
+    if constexpr (AtomicEdge) Kokkos::atomic_add(&d_edge_dr(e), static_cast<Real>(sum));
+    else d_edge_dr(e) += static_cast<Real>(sum);
+  }
+}
+
+// DST-centric zero-atomic-edge backward for Layer 0 (0e x l -> l, l=0..3, mul <= 256):
+// Hoists dm(dst, c) ONCE per dst atom (54-68x reuse of 16 channels vs 1 x0!),
+// sh[16] in double-buffered __shared__ (0 VGPRs), ZERO atomics on d_sh/d_edge_dr (single tile <= 256).
 template <bool UseSpline, bool NeedDX>
-struct ConvL0BwdFusedFunctor {
+struct ConvL0BwdDstFunctor {
   int mul, wo0, wo1, wo2, wo3, cb0, cb1, cb2, cb3, sp_K, sp_W;
   double sp_inv_h, sp_r_max;
   bool sp_sqrt_grid, has_pairs;
   View2D x0, dx0, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff;
   View1D cg_val;
   RView1D edge_dist, d_edge_dr;
-  IView1D edge_dst, src_offsets, edge_pair;
+  IView1D edge_src, dst_offsets, dst_edges, edge_pair;
 
   KOKKOS_INLINE_FUNCTION void operator()(const TeamPolicy::member_type& team) const {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    const int src = team.league_rank();
-    const int tid = team.team_rank();
+    const int dst = team.league_rank();
+    const int c = team.team_rank();
+    const bool active = (c < mul);
     const int n_warps = team.team_size() / kWarpSize;
-    const int warp = tid / kWarpSize;
-    const int lane = tid % kWarpSize;
-    const bool active = (tid < mul);
-    const int c = active ? tid : 0;
+    const int warp = c / kWarpSize;
+    const int lane = c % kWarpSize;
 
-    const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
+    const int k0 = dst_offsets(dst), k1 = dst_offsets(dst + 1);
+    if (k0 >= k1) return;
+
     const Net f0 = cg_val(cb0), f1 = cg_val(cb1), f2 = cg_val(cb2), f3 = cg_val(cb3);
-    const Net xv = active ? x0(src, c) : Net(0);
-    Net gx0 = Net(0);
+    const Net m0 = active ? dm0(dst, c) : Net(0);
+    const Net m1_0 = active ? dm1(dst * 3 + 0, c) : Net(0), m1_1 = active ? dm1(dst * 3 + 1, c) : Net(0),
+              m1_2 = active ? dm1(dst * 3 + 2, c) : Net(0);
+    const Net m2_0 = active ? dm2(dst * 5 + 0, c) : Net(0), m2_1 = active ? dm2(dst * 5 + 1, c) : Net(0),
+              m2_2 = active ? dm2(dst * 5 + 2, c) : Net(0), m2_3 = active ? dm2(dst * 5 + 3, c) : Net(0),
+              m2_4 = active ? dm2(dst * 5 + 4, c) : Net(0);
+    const Net m3_0 = active ? dm3(dst * 7 + 0, c) : Net(0), m3_1 = active ? dm3(dst * 7 + 1, c) : Net(0),
+              m3_2 = active ? dm3(dst * 7 + 2, c) : Net(0), m3_3 = active ? dm3(dst * 7 + 3, c) : Net(0),
+              m3_4 = active ? dm3(dst * 7 + 4, c) : Net(0), m3_5 = active ? dm3(dst * 7 + 5, c) : Net(0),
+              m3_6 = active ? dm3(dst * 7 + 6, c) : Net(0);
 
     __shared__ Net sbuf[2][8][17];
-    for (int e = e0; e < e1; ++e) {
-      const int dst = edge_dst(e);
+    __shared__ Net s_sh[2][16];
+    if (c < 16) s_sh[0][c] = sh(dst_edges(k0), c);
+    team.team_barrier();
+
+    for (int k = k0; k < k1; ++k) {
+      const int bid = (k - k0) & 1;
+      const int e = dst_edges(k);
+      const int src = edge_src(e);
+
       Net d0 = Net(0), d1 = Net(0), d2 = Net(0), d3 = Net(0);
       Net d4 = Net(0), d5 = Net(0), d6 = Net(0), d7 = Net(0), d8 = Net(0);
       Net d9 = Net(0), d10 = Net(0), d11 = Net(0), d12 = Net(0), d13 = Net(0), d14 = Net(0), d15 = Net(0);
       Net loc_dr = Net(0);
 
       if (active) {
-        const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
-        const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
-        const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
-                  sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
+        const Net xv = x0(src, c);
         int kw = 0; Net t_sp = Net(0), inv_h_eff = Net(0);
         if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp, inv_h_eff);
         Net w0, w1, w2, w3, dw0 = Net(0), dw1 = Net(0), dw2 = Net(0), dw3 = Net(0);
@@ -197,36 +237,32 @@ struct ConvL0BwdFusedFunctor {
           w0 = tp_w(e, wo0 + c); w1 = tp_w(e, wo1 + c); w2 = tp_w(e, wo2 + c); w3 = tp_w(e, wo3 + c);
         }
 
-        const Net m0 = dm0(dst, c);
-        const Net s0 = f0 * sh0 * m0;
+        const Net s0 = f0 * s_sh[bid][0] * m0;
         const Net g0 = xv * s0;
         d0 = f0 * w0 * xv * m0;
-        if (NeedDX) gx0 += w0 * s0;
 
-        const Net m1_0 = dm1(dst * 3 + 0, c), m1_1 = dm1(dst * 3 + 1, c), m1_2 = dm1(dst * 3 + 2, c);
         const Net f1w1x = f1 * w1 * xv;
         d1 = f1w1x * m1_0; d2 = f1w1x * m1_1; d3 = f1w1x * m1_2;
-        const Net s1 = f1 * (sh1 * m1_0 + sh2 * m1_1 + sh3 * m1_2);
+        const Net s1 = f1 * (s_sh[bid][1] * m1_0 + s_sh[bid][2] * m1_1 + s_sh[bid][3] * m1_2);
         const Net g1 = xv * s1;
-        if (NeedDX) gx0 += w1 * s1;
 
-        const Net m2_0 = dm2(dst * 5 + 0, c), m2_1 = dm2(dst * 5 + 1, c), m2_2 = dm2(dst * 5 + 2, c),
-                  m2_3 = dm2(dst * 5 + 3, c), m2_4 = dm2(dst * 5 + 4, c);
         const Net f2w2x = f2 * w2 * xv;
         d4 = f2w2x * m2_0; d5 = f2w2x * m2_1; d6 = f2w2x * m2_2; d7 = f2w2x * m2_3; d8 = f2w2x * m2_4;
-        const Net s2 = f2 * (sh4 * m2_0 + sh5 * m2_1 + sh6 * m2_2 + sh7 * m2_3 + sh8 * m2_4);
+        const Net s2 = f2 * (s_sh[bid][4] * m2_0 + s_sh[bid][5] * m2_1 + s_sh[bid][6] * m2_2 +
+                             s_sh[bid][7] * m2_3 + s_sh[bid][8] * m2_4);
         const Net g2 = xv * s2;
-        if (NeedDX) gx0 += w2 * s2;
 
-        const Net m3_0 = dm3(dst * 7 + 0, c), m3_1 = dm3(dst * 7 + 1, c), m3_2 = dm3(dst * 7 + 2, c),
-                  m3_3 = dm3(dst * 7 + 3, c), m3_4 = dm3(dst * 7 + 4, c), m3_5 = dm3(dst * 7 + 5, c), m3_6 = dm3(dst * 7 + 6, c);
         const Net f3w3x = f3 * w3 * xv;
         d9 = f3w3x * m3_0; d10 = f3w3x * m3_1; d11 = f3w3x * m3_2; d12 = f3w3x * m3_3;
         d13 = f3w3x * m3_4; d14 = f3w3x * m3_5; d15 = f3w3x * m3_6;
-        const Net s3 = f3 * (sh9 * m3_0 + sh10 * m3_1 + sh11 * m3_2 + sh12 * m3_3 + sh13 * m3_4 + sh14 * m3_5 + sh15 * m3_6);
+        const Net s3 = f3 * (s_sh[bid][9] * m3_0 + s_sh[bid][10] * m3_1 + s_sh[bid][11] * m3_2 +
+                             s_sh[bid][12] * m3_3 + s_sh[bid][13] * m3_4 + s_sh[bid][14] * m3_5 +
+                             s_sh[bid][15] * m3_6);
         const Net g3 = xv * s3;
-        if (NeedDX) gx0 += w3 * s3;
 
+        if constexpr (NeedDX) {
+          fast_atomic_add_net(&dx0(src, c), w0 * s0 + w1 * s1 + w2 * s2 + w3 * s3);
+        }
         if (UseSpline) loc_dr = g0 * dw0 + g1 * dw1 + g2 * dw2 + g3 * dw3;
         else { d_tp_w(e, wo0 + c) = g0; d_tp_w(e, wo1 + c) = g1; d_tp_w(e, wo2 + c) = g2; d_tp_w(e, wo3 + c) = g3; }
       }
@@ -237,7 +273,6 @@ struct ConvL0BwdFusedFunctor {
       d13 = warp_reduce_sum(d13); d14 = warp_reduce_sum(d14); d15 = warp_reduce_sum(d15);
       if (UseSpline) loc_dr = warp_reduce_sum(loc_dr);
 
-      const int bid = (e - e0) & 1;
       if (lane == 0) {
         sbuf[bid][warp][0] = d0; sbuf[bid][warp][1] = d1; sbuf[bid][warp][2] = d2; sbuf[bid][warp][3] = d3;
         sbuf[bid][warp][4] = d4; sbuf[bid][warp][5] = d5; sbuf[bid][warp][6] = d6; sbuf[bid][warp][7] = d7; sbuf[bid][warp][8] = d8;
@@ -245,27 +280,280 @@ struct ConvL0BwdFusedFunctor {
         sbuf[bid][warp][13] = d13; sbuf[bid][warp][14] = d14; sbuf[bid][warp][15] = d15;
         sbuf[bid][warp][16] = loc_dr;
       }
+      if (k + 1 < k1 && c < 16) s_sh[bid ^ 1][c] = sh(dst_edges(k + 1), c);
       team.team_barrier();
-      if (tid < 16) {
-        Net sum = Net(0);
-        for (int w = 0; w < n_warps; ++w) sum += sbuf[bid][w][tid];
-        d_sh(e, tid) += sum;
-      } else if (UseSpline && tid == 16) {
-        Net sum = Net(0);
-        for (int w = 0; w < n_warps; ++w) sum += sbuf[bid][w][16];
-        d_edge_dr(e) += static_cast<Real>(sum);
-      }
+      flush_edge_grads_16<false>(d_sh, d_edge_dr, e, c, n_warps, UseSpline, sbuf[bid]);
     }
-    if (NeedDX && active) dx0(src, c) = gx0;
 #else
     (void)team;
 #endif
   }
 };
 
-template <bool UseSpline, bool NeedDX>
-struct ConvL1BwdFusedFunctor {
-  int mul, sp_K, sp_W;
+// DST-centric split 2-pass backward for canonical L=1 (Pass 01: paths 0..4, 11 dm regs; Pass 23: paths 5..9, 29 dm regs)
+template <bool UseSpline, bool NeedDX, bool AtomicEdge>
+struct ConvL1BwdDst01Functor {
+  static constexpr int kTileC = 128;
+  int n_tiles, mul, sp_K, sp_W;
+  double sp_inv_h, sp_r_max;
+  bool sp_sqrt_grid, has_pairs;
+  L1Meta M;
+  View2D x0_v, x1_v, dx0, dx1, dm0, dm1, sh, d_sh, tp_w, d_tp_w, sp_coeff;
+  RView1D edge_dist, d_edge_dr;
+  IView1D edge_src, dst_offsets, dst_edges, edge_pair;
+
+  KOKKOS_INLINE_FUNCTION void operator()(const TeamPolicy::member_type& team) const {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const int lr = team.league_rank();
+    const int dst = lr / n_tiles;
+    const int tile = lr % n_tiles;
+    const int tid = team.team_rank();
+    const int c = tile * kTileC + tid;
+    const bool active = (c < mul);
+    const int n_warps = team.team_size() / kWarpSize;
+    const int warp = tid / kWarpSize;
+    const int lane = tid % kWarpSize;
+    const int k0 = dst_offsets(dst), k1 = dst_offsets(dst + 1);
+    if (k0 >= k1) return;
+
+    // Load l3 in {0, 1} dm ONCE per dst (11 regs!)
+    const Net m0_0 = active ? dm0(dst, M.co[0] + c) : Net(0);
+    const Net m0_1 = active ? dm0(dst, M.co[1] + c) : Net(0);
+    const Net m1_2_0 = active ? dm1(dst * 3 + 0, M.co[2] + c) : Net(0),
+              m1_2_1 = active ? dm1(dst * 3 + 1, M.co[2] + c) : Net(0),
+              m1_2_2 = active ? dm1(dst * 3 + 2, M.co[2] + c) : Net(0);
+    const Net m1_3_0 = active ? dm1(dst * 3 + 0, M.co[3] + c) : Net(0),
+              m1_3_1 = active ? dm1(dst * 3 + 1, M.co[3] + c) : Net(0),
+              m1_3_2 = active ? dm1(dst * 3 + 2, M.co[3] + c) : Net(0);
+    const Net m1_4_0 = active ? dm1(dst * 3 + 0, M.co[4] + c) : Net(0),
+              m1_4_1 = active ? dm1(dst * 3 + 1, M.co[4] + c) : Net(0),
+              m1_4_2 = active ? dm1(dst * 3 + 2, M.co[4] + c) : Net(0);
+
+    __shared__ Net sbuf[2][8][10];
+    __shared__ Net s_sh[2][9];
+    if (tid < 9) s_sh[0][tid] = sh(dst_edges(k0), tid);
+    team.team_barrier();
+
+    for (int k = k0; k < k1; ++k) {
+      const int bid = (k - k0) & 1;
+      const int e = dst_edges(k);
+      const int src = edge_src(e);
+      Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
+      Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
+      Net loc_dr = Net(0);
+
+      if (active) {
+        const Net xv0 = x0_v(src, c);
+        const Net xv1_0 = x1_v(src * 3 + 0, c), xv1_1 = x1_v(src * 3 + 1, c), xv1_2 = x1_v(src * 3 + 2, c);
+        const Net sh0 = s_sh[bid][0], sh1 = s_sh[bid][1], sh2 = s_sh[bid][2], sh3 = s_sh[bid][3];
+        const Net sh4 = s_sh[bid][4], sh5 = s_sh[bid][5], sh6 = s_sh[bid][6], sh7 = s_sh[bid][7], sh8 = s_sh[bid][8];
+        int kw = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
+        if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp, sp_inv_h_n);
+        Net gx0 = Net(0), gx1_0 = Net(0), gx1_1 = Net(0), gx1_2 = Net(0);
+        Net w, dw, gw;
+
+        l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 0, e, c, kw, t_sp, sp_inv_h_n, w, dw);
+        gw = detail::l1_bwd_edge_ins0(xv0, w, m0_0, sh0, dsh0);
+        if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[0] + c) = gw * M.pw[0];
+        if constexpr (NeedDX) detail::l1_bwd_x_ins0(w, m0_0, sh0, gx0);
+
+        l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 1, e, c, kw, t_sp, sp_inv_h_n, w, dw);
+        gw = detail::l1_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, m0_1, sh1, sh2, sh3, dsh1, dsh2, dsh3);
+        if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[1] + c) = gw * M.pw[1];
+        if constexpr (NeedDX) detail::l1_bwd_x_ins1(w, m0_1, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2);
+
+        l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 2, e, c, kw, t_sp, sp_inv_h_n, w, dw);
+        gw = detail::l1_bwd_edge_ins2(xv0, w, m1_2_0, m1_2_1, m1_2_2, sh1, sh2, sh3, dsh1, dsh2, dsh3);
+        if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[2] + c) = gw * M.pw[2];
+        if constexpr (NeedDX) detail::l1_bwd_x_ins2(w, m1_2_0, m1_2_1, m1_2_2, sh1, sh2, sh3, gx0);
+
+        l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 3, e, c, kw, t_sp, sp_inv_h_n, w, dw);
+        gw = detail::l1_bwd_edge_ins3(xv1_0, xv1_1, xv1_2, w, m1_3_0, m1_3_1, m1_3_2, sh0, dsh0);
+        if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[3] + c) = gw * M.pw[3];
+        if constexpr (NeedDX) detail::l1_bwd_x_ins3(w, m1_3_0, m1_3_1, m1_3_2, sh0, gx1_0, gx1_1, gx1_2);
+
+        l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 4, e, c, kw, t_sp, sp_inv_h_n, w, dw);
+        gw = detail::l1_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, m1_4_0, m1_4_1, m1_4_2, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8);
+        if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[4] + c) = gw * M.pw[4];
+        if constexpr (NeedDX) detail::l1_bwd_x_ins4(w, m1_4_0, m1_4_1, m1_4_2, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2);
+
+        if constexpr (NeedDX) {
+          fast_atomic_add_net(&dx0(src, c), gx0);
+          fast_atomic_add_net(&dx1(src * 3 + 0, c), gx1_0);
+          fast_atomic_add_net(&dx1(src * 3 + 1, c), gx1_1);
+          fast_atomic_add_net(&dx1(src * 3 + 2, c), gx1_2);
+        }
+      }
+
+      dsh0 = warp_reduce_sum(dsh0); dsh1 = warp_reduce_sum(dsh1); dsh2 = warp_reduce_sum(dsh2); dsh3 = warp_reduce_sum(dsh3);
+      dsh4 = warp_reduce_sum(dsh4); dsh5 = warp_reduce_sum(dsh5); dsh6 = warp_reduce_sum(dsh6); dsh7 = warp_reduce_sum(dsh7); dsh8 = warp_reduce_sum(dsh8);
+      if (UseSpline) loc_dr = warp_reduce_sum(loc_dr);
+      if (lane == 0) {
+        sbuf[bid][warp][0] = dsh0; sbuf[bid][warp][1] = dsh1; sbuf[bid][warp][2] = dsh2; sbuf[bid][warp][3] = dsh3;
+        sbuf[bid][warp][4] = dsh4; sbuf[bid][warp][5] = dsh5; sbuf[bid][warp][6] = dsh6; sbuf[bid][warp][7] = dsh7; sbuf[bid][warp][8] = dsh8;
+        sbuf[bid][warp][9] = loc_dr;
+      }
+      if (k + 1 < k1 && tid < 9) s_sh[bid ^ 1][tid] = sh(dst_edges(k + 1), tid);
+      team.team_barrier();
+      if (tid < 9) {
+        Net sum = Net(0);
+        for (int w = 0; w < n_warps; ++w) sum += sbuf[bid][w][tid];
+        if constexpr (AtomicEdge) fast_atomic_add_net(&d_sh(e, tid), sum);
+        else d_sh(e, tid) += sum;
+      } else if (UseSpline && tid == 9) {
+        Net sum = Net(0);
+        for (int w = 0; w < n_warps; ++w) sum += sbuf[bid][w][9];
+        if constexpr (AtomicEdge) Kokkos::atomic_add(&d_edge_dr(e), static_cast<Real>(sum));
+        else d_edge_dr(e) += static_cast<Real>(sum);
+      }
+    }
+#else
+    (void)team;
+#endif
+  }
+};
+
+template <bool UseSpline, bool NeedDX, bool AtomicEdge>
+struct ConvL1BwdDst23Functor {
+  static constexpr int kTileC = 128;
+  int n_tiles, mul, sp_K, sp_W;
+  double sp_inv_h, sp_r_max;
+  bool sp_sqrt_grid, has_pairs;
+  L1Meta M;
+  View2D x0_v, x1_v, dx0, dx1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff;
+  RView1D edge_dist, d_edge_dr;
+  IView1D edge_src, dst_offsets, dst_edges, edge_pair;
+
+  KOKKOS_INLINE_FUNCTION void operator()(const TeamPolicy::member_type& team) const {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const int lr = team.league_rank();
+    const int dst = lr / n_tiles;
+    const int tile = lr % n_tiles;
+    const int tid = team.team_rank();
+    const int c = tile * kTileC + tid;
+    const bool active = (c < mul);
+    const int n_warps = team.team_size() / kWarpSize;
+    const int warp = tid / kWarpSize;
+    const int lane = tid % kWarpSize;
+    const int k0 = dst_offsets(dst), k1 = dst_offsets(dst + 1);
+    if (k0 >= k1) return;
+
+    // Load l3 in {2, 3} dm ONCE per dst (29 regs!)
+    const Net m2_5_0 = active ? dm2(dst * 5 + 0, M.co[5] + c) : Net(0), m2_5_1 = active ? dm2(dst * 5 + 1, M.co[5] + c) : Net(0),
+              m2_5_2 = active ? dm2(dst * 5 + 2, M.co[5] + c) : Net(0), m2_5_3 = active ? dm2(dst * 5 + 3, M.co[5] + c) : Net(0),
+              m2_5_4 = active ? dm2(dst * 5 + 4, M.co[5] + c) : Net(0);
+    const Net m2_6_0 = active ? dm2(dst * 5 + 0, M.co[6] + c) : Net(0), m2_6_1 = active ? dm2(dst * 5 + 1, M.co[6] + c) : Net(0),
+              m2_6_2 = active ? dm2(dst * 5 + 2, M.co[6] + c) : Net(0), m2_6_3 = active ? dm2(dst * 5 + 3, M.co[6] + c) : Net(0),
+              m2_6_4 = active ? dm2(dst * 5 + 4, M.co[6] + c) : Net(0);
+    const Net m2_7_0 = active ? dm2(dst * 5 + 0, M.co[7] + c) : Net(0), m2_7_1 = active ? dm2(dst * 5 + 1, M.co[7] + c) : Net(0),
+              m2_7_2 = active ? dm2(dst * 5 + 2, M.co[7] + c) : Net(0), m2_7_3 = active ? dm2(dst * 5 + 3, M.co[7] + c) : Net(0),
+              m2_7_4 = active ? dm2(dst * 5 + 4, M.co[7] + c) : Net(0);
+    const Net m3_8_0 = active ? dm3(dst * 7 + 0, M.co[8] + c) : Net(0), m3_8_1 = active ? dm3(dst * 7 + 1, M.co[8] + c) : Net(0),
+              m3_8_2 = active ? dm3(dst * 7 + 2, M.co[8] + c) : Net(0), m3_8_3 = active ? dm3(dst * 7 + 3, M.co[8] + c) : Net(0),
+              m3_8_4 = active ? dm3(dst * 7 + 4, M.co[8] + c) : Net(0), m3_8_5 = active ? dm3(dst * 7 + 5, M.co[8] + c) : Net(0),
+              m3_8_6 = active ? dm3(dst * 7 + 6, M.co[8] + c) : Net(0);
+    const Net m3_9_0 = active ? dm3(dst * 7 + 0, M.co[9] + c) : Net(0), m3_9_1 = active ? dm3(dst * 7 + 1, M.co[9] + c) : Net(0),
+              m3_9_2 = active ? dm3(dst * 7 + 2, M.co[9] + c) : Net(0), m3_9_3 = active ? dm3(dst * 7 + 3, M.co[9] + c) : Net(0),
+              m3_9_4 = active ? dm3(dst * 7 + 4, M.co[9] + c) : Net(0), m3_9_5 = active ? dm3(dst * 7 + 5, M.co[9] + c) : Net(0),
+              m3_9_6 = active ? dm3(dst * 7 + 6, M.co[9] + c) : Net(0);
+
+    __shared__ Net sbuf[2][8][17];
+    __shared__ Net s_sh[2][16];
+    if (tid < 16) s_sh[0][tid] = sh(dst_edges(k0), tid);
+    team.team_barrier();
+
+    for (int k = k0; k < k1; ++k) {
+      const int bid = (k - k0) & 1;
+      const int e = dst_edges(k);
+      const int src = edge_src(e);
+      Net dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
+      Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
+      Net dsh9 = Net(0), dsh10 = Net(0), dsh11 = Net(0), dsh12 = Net(0),
+          dsh13 = Net(0), dsh14 = Net(0), dsh15 = Net(0);
+      Net loc_dr = Net(0);
+
+      if (active) {
+        const Net xv0 = x0_v(src, c);
+        const Net xv1_0 = x1_v(src * 3 + 0, c), xv1_1 = x1_v(src * 3 + 1, c), xv1_2 = x1_v(src * 3 + 2, c);
+        const Net sh1 = s_sh[bid][1], sh2 = s_sh[bid][2], sh3 = s_sh[bid][3];
+        const Net sh4 = s_sh[bid][4], sh5 = s_sh[bid][5], sh6 = s_sh[bid][6], sh7 = s_sh[bid][7], sh8 = s_sh[bid][8];
+        const Net sh9 = s_sh[bid][9], sh10 = s_sh[bid][10], sh11 = s_sh[bid][11], sh12 = s_sh[bid][12],
+                  sh13 = s_sh[bid][13], sh14 = s_sh[bid][14], sh15 = s_sh[bid][15];
+        int kw = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
+        if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp, sp_inv_h_n);
+        Net gx0 = Net(0), gx1_0 = Net(0), gx1_1 = Net(0), gx1_2 = Net(0);
+        Net w, dw, gw;
+
+        l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 5, e, c, kw, t_sp, sp_inv_h_n, w, dw);
+        gw = detail::l1_bwd_edge_ins5(xv0, w, m2_5_0, m2_5_1, m2_5_2, m2_5_3, m2_5_4, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8);
+        if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[5] + c) = gw * M.pw[5];
+        if constexpr (NeedDX) detail::l1_bwd_x_ins5(w, m2_5_0, m2_5_1, m2_5_2, m2_5_3, m2_5_4, sh4, sh5, sh6, sh7, sh8, gx0);
+
+        l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 6, e, c, kw, t_sp, sp_inv_h_n, w, dw);
+        gw = detail::l1_bwd_edge_ins6(xv1_0, xv1_1, xv1_2, w, m2_6_0, m2_6_1, m2_6_2, m2_6_3, m2_6_4, sh1, sh2, sh3, dsh1, dsh2, dsh3);
+        if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[6] + c) = gw * M.pw[6];
+        if constexpr (NeedDX) detail::l1_bwd_x_ins6(w, m2_6_0, m2_6_1, m2_6_2, m2_6_3, m2_6_4, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2);
+
+        l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 7, e, c, kw, t_sp, sp_inv_h_n, w, dw);
+        gw = detail::l1_bwd_edge_ins7(xv1_0, xv1_1, xv1_2, w, m2_7_0, m2_7_1, m2_7_2, m2_7_3, m2_7_4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15);
+        if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[7] + c) = gw * M.pw[7];
+        if constexpr (NeedDX) detail::l1_bwd_x_ins7(w, m2_7_0, m2_7_1, m2_7_2, m2_7_3, m2_7_4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx1_0, gx1_1, gx1_2);
+
+        l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 8, e, c, kw, t_sp, sp_inv_h_n, w, dw);
+        gw = detail::l1_bwd_edge_ins8(xv0, w, m3_8_0, m3_8_1, m3_8_2, m3_8_3, m3_8_4, m3_8_5, m3_8_6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15);
+        if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[8] + c) = gw * M.pw[8];
+        if constexpr (NeedDX) detail::l1_bwd_x_ins8(w, m3_8_0, m3_8_1, m3_8_2, m3_8_3, m3_8_4, m3_8_5, m3_8_6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx0);
+
+        l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 9, e, c, kw, t_sp, sp_inv_h_n, w, dw);
+        gw = detail::l1_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, m3_9_0, m3_9_1, m3_9_2, m3_9_3, m3_9_4, m3_9_5, m3_9_6, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8);
+        if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[9] + c) = gw * M.pw[9];
+        if constexpr (NeedDX) detail::l1_bwd_x_ins9(w, m3_9_0, m3_9_1, m3_9_2, m3_9_3, m3_9_4, m3_9_5, m3_9_6, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2);
+
+        if constexpr (NeedDX) {
+          fast_atomic_add_net(&dx0(src, c), gx0);
+          fast_atomic_add_net(&dx1(src * 3 + 0, c), gx1_0);
+          fast_atomic_add_net(&dx1(src * 3 + 1, c), gx1_1);
+          fast_atomic_add_net(&dx1(src * 3 + 2, c), gx1_2);
+        }
+      }
+
+      dsh1 = warp_reduce_sum(dsh1); dsh2 = warp_reduce_sum(dsh2); dsh3 = warp_reduce_sum(dsh3);
+      dsh4 = warp_reduce_sum(dsh4); dsh5 = warp_reduce_sum(dsh5); dsh6 = warp_reduce_sum(dsh6); dsh7 = warp_reduce_sum(dsh7); dsh8 = warp_reduce_sum(dsh8);
+      dsh9 = warp_reduce_sum(dsh9); dsh10 = warp_reduce_sum(dsh10); dsh11 = warp_reduce_sum(dsh11); dsh12 = warp_reduce_sum(dsh12);
+      dsh13 = warp_reduce_sum(dsh13); dsh14 = warp_reduce_sum(dsh14); dsh15 = warp_reduce_sum(dsh15);
+      if (UseSpline) loc_dr = warp_reduce_sum(loc_dr);
+      if (lane == 0) {
+        sbuf[bid][warp][0] = Net(0); sbuf[bid][warp][1] = dsh1; sbuf[bid][warp][2] = dsh2; sbuf[bid][warp][3] = dsh3;
+        sbuf[bid][warp][4] = dsh4; sbuf[bid][warp][5] = dsh5; sbuf[bid][warp][6] = dsh6; sbuf[bid][warp][7] = dsh7; sbuf[bid][warp][8] = dsh8;
+        sbuf[bid][warp][9] = dsh9; sbuf[bid][warp][10] = dsh10; sbuf[bid][warp][11] = dsh11; sbuf[bid][warp][12] = dsh12;
+        sbuf[bid][warp][13] = dsh13; sbuf[bid][warp][14] = dsh14; sbuf[bid][warp][15] = dsh15;
+        sbuf[bid][warp][16] = loc_dr;
+      }
+      if (k + 1 < k1 && tid < 16) s_sh[bid ^ 1][tid] = sh(dst_edges(k + 1), tid);
+      team.team_barrier();
+      if (tid >= 1 && tid < 16) {
+        Net sum = Net(0);
+        for (int w = 0; w < n_warps; ++w) sum += sbuf[bid][w][tid];
+        if constexpr (AtomicEdge) fast_atomic_add_net(&d_sh(e, tid), sum);
+        else d_sh(e, tid) += sum;
+      } else if (UseSpline && tid == 16) {
+        Net sum = Net(0);
+        for (int w = 0; w < n_warps; ++w) sum += sbuf[bid][w][16];
+        if constexpr (AtomicEdge) Kokkos::atomic_add(&d_edge_dr(e), static_cast<Real>(sum));
+        else d_edge_dr(e) += static_cast<Real>(sum);
+      }
+    }
+#else
+    (void)team;
+#endif
+  }
+};
+
+// SRC-centric tiled 1-pass backward for canonical L=1 (for mul > 128 or sqrt_grid: 1 pass, zero dx atomics!)
+template <bool UseSpline, bool NeedDX, bool AtomicEdge>
+struct ConvL1BwdSrcFunctor {
+  static constexpr int kTileC = 256;
+  int n_tiles, mul, sp_K, sp_W;
   double sp_inv_h, sp_r_max;
   bool sp_sqrt_grid, has_pairs;
   L1Meta M;
@@ -275,23 +563,40 @@ struct ConvL1BwdFusedFunctor {
 
   KOKKOS_INLINE_FUNCTION void operator()(const TeamPolicy::member_type& team) const {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    const int src = team.league_rank();
+    const int lr = team.league_rank();
+    const int src = lr / n_tiles;
+    const int tile = lr % n_tiles;
     const int tid = team.team_rank();
+    const int c = tile * kTileC + tid;
+    const bool active = (c < mul);
     const int n_warps = team.team_size() / kWarpSize;
     const int warp = tid / kWarpSize;
     const int lane = tid % kWarpSize;
-    const bool active = (tid < mul);
-    const int c = active ? tid : 0;
 
     const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
     const Net xv0 = active ? x0_v(src, c) : Net(0);
-    const Net xv1_0 = active ? x1_v(src * 3 + 0, c) : Net(0);
-    const Net xv1_1 = active ? x1_v(src * 3 + 1, c) : Net(0);
-    const Net xv1_2 = active ? x1_v(src * 3 + 2, c) : Net(0);
+    const Net xv1_0 = active ? x1_v(src * 3 + 0, c) : Net(0),
+              xv1_1 = active ? x1_v(src * 3 + 1, c) : Net(0),
+              xv1_2 = active ? x1_v(src * 3 + 2, c) : Net(0);
     Net gx0 = Net(0), gx1_0 = Net(0), gx1_1 = Net(0), gx1_2 = Net(0);
 
+    if (e0 >= e1) {
+      if constexpr (NeedDX) {
+        if (active) {
+          dx0(src, c) = Net(0);
+          dx1(src * 3 + 0, c) = Net(0); dx1(src * 3 + 1, c) = Net(0); dx1(src * 3 + 2, c) = Net(0);
+        }
+      }
+      return;
+    }
+
     __shared__ Net sbuf[2][8][17];
+    __shared__ Net s_sh[2][16];
+    if (tid < 16) s_sh[0][tid] = sh(e0, tid);
+    team.team_barrier();
+
     for (int e = e0; e < e1; ++e) {
+      const int bid = (e - e0) & 1;
       const int dst = edge_dst(e);
       Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
       Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
@@ -300,92 +605,24 @@ struct ConvL1BwdFusedFunctor {
       Net loc_dr = Net(0);
 
       if (active) {
-        const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
-        const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
-        const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
-                  sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
+        const Net sh0 = s_sh[bid][0], sh1 = s_sh[bid][1], sh2 = s_sh[bid][2], sh3 = s_sh[bid][3];
+        const Net sh4 = s_sh[bid][4], sh5 = s_sh[bid][5], sh6 = s_sh[bid][6], sh7 = s_sh[bid][7], sh8 = s_sh[bid][8];
+        const Net sh9 = s_sh[bid][9], sh10 = s_sh[bid][10], sh11 = s_sh[bid][11], sh12 = s_sh[bid][12],
+                  sh13 = s_sh[bid][13], sh14 = s_sh[bid][14], sh15 = s_sh[bid][15];
         int kw = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
         if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp, sp_inv_h_n);
         Net w, dw, gw;
 
-        // l3 = 0 (paths 0, 1)
-        {
-          const Net m0_0 = dm0(dst, M.co[0] + c);
-          l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 0, e, c, kw, t_sp, sp_inv_h_n, w, dw);
-          gw = detail::l1_bwd_edge_ins0(xv0, w, m0_0, sh0, dsh0);
-          if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[0] + c) = gw * M.pw[0];
-          if (NeedDX) detail::l1_bwd_x_ins0(w, m0_0, sh0, gx0);
-
-          const Net m0_1 = dm0(dst, M.co[1] + c);
-          l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 1, e, c, kw, t_sp, sp_inv_h_n, w, dw);
-          gw = detail::l1_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, m0_1, sh1, sh2, sh3, dsh1, dsh2, dsh3);
-          if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[1] + c) = gw * M.pw[1];
-          if (NeedDX) detail::l1_bwd_x_ins1(w, m0_1, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2);
-        }
-        // l3 = 1 (paths 2, 3, 4)
-        {
-          const Net d0 = dm1(dst * 3 + 0, M.co[2] + c), d1 = dm1(dst * 3 + 1, M.co[2] + c), d2 = dm1(dst * 3 + 2, M.co[2] + c);
-          l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 2, e, c, kw, t_sp, sp_inv_h_n, w, dw);
-          gw = detail::l1_bwd_edge_ins2(xv0, w, d0, d1, d2, sh1, sh2, sh3, dsh1, dsh2, dsh3);
-          if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[2] + c) = gw * M.pw[2];
-          if (NeedDX) detail::l1_bwd_x_ins2(w, d0, d1, d2, sh1, sh2, sh3, gx0);
-        }
-        {
-          const Net d0 = dm1(dst * 3 + 0, M.co[3] + c), d1 = dm1(dst * 3 + 1, M.co[3] + c), d2 = dm1(dst * 3 + 2, M.co[3] + c);
-          l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 3, e, c, kw, t_sp, sp_inv_h_n, w, dw);
-          gw = detail::l1_bwd_edge_ins3(xv1_0, xv1_1, xv1_2, w, d0, d1, d2, sh0, dsh0);
-          if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[3] + c) = gw * M.pw[3];
-          if (NeedDX) detail::l1_bwd_x_ins3(w, d0, d1, d2, sh0, gx1_0, gx1_1, gx1_2);
-        }
-        {
-          const Net d0 = dm1(dst * 3 + 0, M.co[4] + c), d1 = dm1(dst * 3 + 1, M.co[4] + c), d2 = dm1(dst * 3 + 2, M.co[4] + c);
-          l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 4, e, c, kw, t_sp, sp_inv_h_n, w, dw);
-          gw = detail::l1_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, d0, d1, d2, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8);
-          if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[4] + c) = gw * M.pw[4];
-          if (NeedDX) detail::l1_bwd_x_ins4(w, d0, d1, d2, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2);
-        }
-        // l3 = 2 (paths 5, 6, 7)
-        {
-          const Net d0 = dm2(dst * 5 + 0, M.co[5] + c), d1 = dm2(dst * 5 + 1, M.co[5] + c), d2 = dm2(dst * 5 + 2, M.co[5] + c),
-                    d3 = dm2(dst * 5 + 3, M.co[5] + c), d4 = dm2(dst * 5 + 4, M.co[5] + c);
-          l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 5, e, c, kw, t_sp, sp_inv_h_n, w, dw);
-          gw = detail::l1_bwd_edge_ins5(xv0, w, d0, d1, d2, d3, d4, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8);
-          if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[5] + c) = gw * M.pw[5];
-          if (NeedDX) detail::l1_bwd_x_ins5(w, d0, d1, d2, d3, d4, sh4, sh5, sh6, sh7, sh8, gx0);
-        }
-        {
-          const Net d0 = dm2(dst * 5 + 0, M.co[6] + c), d1 = dm2(dst * 5 + 1, M.co[6] + c), d2 = dm2(dst * 5 + 2, M.co[6] + c),
-                    d3 = dm2(dst * 5 + 3, M.co[6] + c), d4 = dm2(dst * 5 + 4, M.co[6] + c);
-          l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 6, e, c, kw, t_sp, sp_inv_h_n, w, dw);
-          gw = detail::l1_bwd_edge_ins6(xv1_0, xv1_1, xv1_2, w, d0, d1, d2, d3, d4, sh1, sh2, sh3, dsh1, dsh2, dsh3);
-          if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[6] + c) = gw * M.pw[6];
-          if (NeedDX) detail::l1_bwd_x_ins6(w, d0, d1, d2, d3, d4, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2);
-        }
-        {
-          const Net d0 = dm2(dst * 5 + 0, M.co[7] + c), d1 = dm2(dst * 5 + 1, M.co[7] + c), d2 = dm2(dst * 5 + 2, M.co[7] + c),
-                    d3 = dm2(dst * 5 + 3, M.co[7] + c), d4 = dm2(dst * 5 + 4, M.co[7] + c);
-          l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 7, e, c, kw, t_sp, sp_inv_h_n, w, dw);
-          gw = detail::l1_bwd_edge_ins7(xv1_0, xv1_1, xv1_2, w, d0, d1, d2, d3, d4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15);
-          if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[7] + c) = gw * M.pw[7];
-          if (NeedDX) detail::l1_bwd_x_ins7(w, d0, d1, d2, d3, d4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx1_0, gx1_1, gx1_2);
-        }
-        // l3 = 3 (paths 8, 9)
-        {
-          const Net d0 = dm3(dst * 7 + 0, M.co[8] + c), d1 = dm3(dst * 7 + 1, M.co[8] + c), d2 = dm3(dst * 7 + 2, M.co[8] + c),
-                    d3 = dm3(dst * 7 + 3, M.co[8] + c), d4 = dm3(dst * 7 + 4, M.co[8] + c), d5 = dm3(dst * 7 + 5, M.co[8] + c), d6 = dm3(dst * 7 + 6, M.co[8] + c);
-          l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 8, e, c, kw, t_sp, sp_inv_h_n, w, dw);
-          gw = detail::l1_bwd_edge_ins8(xv0, w, d0, d1, d2, d3, d4, d5, d6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15);
-          if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[8] + c) = gw * M.pw[8];
-          if (NeedDX) detail::l1_bwd_x_ins8(w, d0, d1, d2, d3, d4, d5, d6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx0);
-        }
-        {
-          const Net d0 = dm3(dst * 7 + 0, M.co[9] + c), d1 = dm3(dst * 7 + 1, M.co[9] + c), d2 = dm3(dst * 7 + 2, M.co[9] + c),
-                    d3 = dm3(dst * 7 + 3, M.co[9] + c), d4 = dm3(dst * 7 + 4, M.co[9] + c), d5 = dm3(dst * 7 + 5, M.co[9] + c), d6 = dm3(dst * 7 + 6, M.co[9] + c);
-          l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 9, e, c, kw, t_sp, sp_inv_h_n, w, dw);
-          gw = detail::l1_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, d0, d1, d2, d3, d4, d5, d6, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8);
-          if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[9] + c) = gw * M.pw[9];
-          if (NeedDX) detail::l1_bwd_x_ins9(w, d0, d1, d2, d3, d4, d5, d6, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2);
-        }
+        { const Net m0 = dm0(dst, M.co[0] + c); l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 0, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l1_bwd_edge_ins0(xv0, w, m0, sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[0] + c) = gw * M.pw[0]; if constexpr (NeedDX) detail::l1_bwd_x_ins0(w, m0, sh0, gx0); }
+        { const Net m0 = dm0(dst, M.co[1] + c); l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 1, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l1_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, m0, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[1] + c) = gw * M.pw[1]; if constexpr (NeedDX) detail::l1_bwd_x_ins1(w, m0, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
+        { const Net m0 = dm1(dst * 3 + 0, M.co[2] + c), m1 = dm1(dst * 3 + 1, M.co[2] + c), m2 = dm1(dst * 3 + 2, M.co[2] + c); l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 2, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l1_bwd_edge_ins2(xv0, w, m0, m1, m2, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[2] + c) = gw * M.pw[2]; if constexpr (NeedDX) detail::l1_bwd_x_ins2(w, m0, m1, m2, sh1, sh2, sh3, gx0); }
+        { const Net m0 = dm1(dst * 3 + 0, M.co[3] + c), m1 = dm1(dst * 3 + 1, M.co[3] + c), m2 = dm1(dst * 3 + 2, M.co[3] + c); l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 3, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l1_bwd_edge_ins3(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[3] + c) = gw * M.pw[3]; if constexpr (NeedDX) detail::l1_bwd_x_ins3(w, m0, m1, m2, sh0, gx1_0, gx1_1, gx1_2); }
+        { const Net m0 = dm1(dst * 3 + 0, M.co[4] + c), m1 = dm1(dst * 3 + 1, M.co[4] + c), m2 = dm1(dst * 3 + 2, M.co[4] + c); l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 4, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l1_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[4] + c) = gw * M.pw[4]; if constexpr (NeedDX) detail::l1_bwd_x_ins4(w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
+        { const Net m0 = dm2(dst * 5 + 0, M.co[5] + c), m1 = dm2(dst * 5 + 1, M.co[5] + c), m2 = dm2(dst * 5 + 2, M.co[5] + c), m3 = dm2(dst * 5 + 3, M.co[5] + c), m4 = dm2(dst * 5 + 4, M.co[5] + c); l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 5, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l1_bwd_edge_ins5(xv0, w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[5] + c) = gw * M.pw[5]; if constexpr (NeedDX) detail::l1_bwd_x_ins5(w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, gx0); }
+        { const Net m0 = dm2(dst * 5 + 0, M.co[6] + c), m1 = dm2(dst * 5 + 1, M.co[6] + c), m2 = dm2(dst * 5 + 2, M.co[6] + c), m3 = dm2(dst * 5 + 3, M.co[6] + c), m4 = dm2(dst * 5 + 4, M.co[6] + c); l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 6, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l1_bwd_edge_ins6(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[6] + c) = gw * M.pw[6]; if constexpr (NeedDX) detail::l1_bwd_x_ins6(w, m0, m1, m2, m3, m4, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
+        { const Net m0 = dm2(dst * 5 + 0, M.co[7] + c), m1 = dm2(dst * 5 + 1, M.co[7] + c), m2 = dm2(dst * 5 + 2, M.co[7] + c), m3 = dm2(dst * 5 + 3, M.co[7] + c), m4 = dm2(dst * 5 + 4, M.co[7] + c); l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 7, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l1_bwd_edge_ins7(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[7] + c) = gw * M.pw[7]; if constexpr (NeedDX) detail::l1_bwd_x_ins7(w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx1_0, gx1_1, gx1_2); }
+        { const Net m0 = dm3(dst * 7 + 0, M.co[8] + c), m1 = dm3(dst * 7 + 1, M.co[8] + c), m2 = dm3(dst * 7 + 2, M.co[8] + c), m3 = dm3(dst * 7 + 3, M.co[8] + c), m4 = dm3(dst * 7 + 4, M.co[8] + c), m5 = dm3(dst * 7 + 5, M.co[8] + c), m6 = dm3(dst * 7 + 6, M.co[8] + c); l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 8, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l1_bwd_edge_ins8(xv0, w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[8] + c) = gw * M.pw[8]; if constexpr (NeedDX) detail::l1_bwd_x_ins8(w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx0); }
+        { const Net m0 = dm3(dst * 7 + 0, M.co[9] + c), m1 = dm3(dst * 7 + 1, M.co[9] + c), m2 = dm3(dst * 7 + 2, M.co[9] + c), m3 = dm3(dst * 7 + 3, M.co[9] + c), m4 = dm3(dst * 7 + 4, M.co[9] + c), m5 = dm3(dst * 7 + 5, M.co[9] + c), m6 = dm3(dst * 7 + 6, M.co[9] + c); l1_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 9, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l1_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[9] + c) = gw * M.pw[9]; if constexpr (NeedDX) detail::l1_bwd_x_ins9(w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
       }
 
       dsh0 = warp_reduce_sum(dsh0); dsh1 = warp_reduce_sum(dsh1); dsh2 = warp_reduce_sum(dsh2); dsh3 = warp_reduce_sum(dsh3);
@@ -393,8 +630,6 @@ struct ConvL1BwdFusedFunctor {
       dsh9 = warp_reduce_sum(dsh9); dsh10 = warp_reduce_sum(dsh10); dsh11 = warp_reduce_sum(dsh11); dsh12 = warp_reduce_sum(dsh12);
       dsh13 = warp_reduce_sum(dsh13); dsh14 = warp_reduce_sum(dsh14); dsh15 = warp_reduce_sum(dsh15);
       if (UseSpline) loc_dr = warp_reduce_sum(loc_dr);
-
-      const int bid = (e - e0) & 1;
       if (lane == 0) {
         sbuf[bid][warp][0] = dsh0; sbuf[bid][warp][1] = dsh1; sbuf[bid][warp][2] = dsh2; sbuf[bid][warp][3] = dsh3;
         sbuf[bid][warp][4] = dsh4; sbuf[bid][warp][5] = dsh5; sbuf[bid][warp][6] = dsh6; sbuf[bid][warp][7] = dsh7; sbuf[bid][warp][8] = dsh8;
@@ -402,20 +637,15 @@ struct ConvL1BwdFusedFunctor {
         sbuf[bid][warp][13] = dsh13; sbuf[bid][warp][14] = dsh14; sbuf[bid][warp][15] = dsh15;
         sbuf[bid][warp][16] = loc_dr;
       }
+      if (e + 1 < e1 && tid < 16) s_sh[bid ^ 1][tid] = sh(e + 1, tid);
       team.team_barrier();
-      if (tid < 16) {
-        Net sum = Net(0);
-        for (int w = 0; w < n_warps; ++w) sum += sbuf[bid][w][tid];
-        d_sh(e, tid) += sum;
-      } else if (UseSpline && tid == 16) {
-        Net sum = Net(0);
-        for (int w = 0; w < n_warps; ++w) sum += sbuf[bid][w][16];
-        d_edge_dr(e) += static_cast<Real>(sum);
-      }
+      flush_edge_grads_16<AtomicEdge>(d_sh, d_edge_dr, e, tid, n_warps, UseSpline, sbuf[bid]);
     }
-    if (NeedDX && active) {
-      dx0(src, c) = gx0;
-      dx1(src * 3 + 0, c) = gx1_0; dx1(src * 3 + 1, c) = gx1_1; dx1(src * 3 + 2, c) = gx1_2;
+    if constexpr (NeedDX) {
+      if (active) {
+        dx0(src, c) = gx0;
+        dx1(src * 3 + 0, c) = gx1_0; dx1(src * 3 + 1, c) = gx1_1; dx1(src * 3 + 2, c) = gx1_2;
+      }
     }
 #else
     (void)team;
@@ -423,9 +653,14 @@ struct ConvL1BwdFusedFunctor {
   }
 };
 
-template <bool UseSpline, bool NeedDX>
-struct ConvL2BwdFusedFunctor {
-  int mul, sp_K, sp_W;
+// SRC-centric tiled 1-pass backward for canonical L=2:
+// Sequential e = src_offsets(src)..src_offsets(src+1), zero atomics on dx0/dx1/dx2,
+// single spline_locate_pair per edge, double-buffered __shared__ s_sh[2][16] (saves 16 VGPRs),
+// tiled kTileC=128 so mul=128/192/512 all stay in registers with zero spills!
+template <bool UseSpline, bool NeedDX, bool AtomicEdge>
+struct ConvL2BwdSrcFunctor {
+  static constexpr int kTileC = 256;
+  int n_tiles, mul, sp_K, sp_W;
   double sp_inv_h, sp_r_max;
   bool sp_sqrt_grid, has_pairs;
   L2Meta M;
@@ -435,25 +670,48 @@ struct ConvL2BwdFusedFunctor {
 
   KOKKOS_INLINE_FUNCTION void operator()(const TeamPolicy::member_type& team) const {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    const int src = team.league_rank();
+    const int lr = team.league_rank();
+    const int src = lr / n_tiles;
+    const int tile = lr % n_tiles;
     const int tid = team.team_rank();
+    const int c = tile * kTileC + tid;
+    const bool active = (c < mul);
     const int n_warps = team.team_size() / kWarpSize;
     const int warp = tid / kWarpSize;
     const int lane = tid % kWarpSize;
-    const bool active = (tid < mul);
-    const int c = active ? tid : 0;
 
     const int e0 = src_offsets(src), e1 = src_offsets(src + 1);
     const Net xv0 = active ? x0_v(src, c) : Net(0);
-    const Net xv1_0 = active ? x1_v(src * 3 + 0, c) : Net(0), xv1_1 = active ? x1_v(src * 3 + 1, c) : Net(0), xv1_2 = active ? x1_v(src * 3 + 2, c) : Net(0);
-    const Net xv2_0 = active ? x2_v(src * 5 + 0, c) : Net(0), xv2_1 = active ? x2_v(src * 5 + 1, c) : Net(0), xv2_2 = active ? x2_v(src * 5 + 2, c) : Net(0),
-              xv2_3 = active ? x2_v(src * 5 + 3, c) : Net(0), xv2_4 = active ? x2_v(src * 5 + 4, c) : Net(0);
-    Net gx0 = Net(0);
-    Net gx1_0 = Net(0), gx1_1 = Net(0), gx1_2 = Net(0);
+    const Net xv1_0 = active ? x1_v(src * 3 + 0, c) : Net(0),
+              xv1_1 = active ? x1_v(src * 3 + 1, c) : Net(0),
+              xv1_2 = active ? x1_v(src * 3 + 2, c) : Net(0);
+    const Net xv2_0 = active ? x2_v(src * 5 + 0, c) : Net(0),
+              xv2_1 = active ? x2_v(src * 5 + 1, c) : Net(0),
+              xv2_2 = active ? x2_v(src * 5 + 2, c) : Net(0),
+              xv2_3 = active ? x2_v(src * 5 + 3, c) : Net(0),
+              xv2_4 = active ? x2_v(src * 5 + 4, c) : Net(0);
+    Net gx0 = Net(0), gx1_0 = Net(0), gx1_1 = Net(0), gx1_2 = Net(0);
     Net gx2_0 = Net(0), gx2_1 = Net(0), gx2_2 = Net(0), gx2_3 = Net(0), gx2_4 = Net(0);
 
+    if (e0 >= e1) {
+      if constexpr (NeedDX) {
+        if (active) {
+          dx0(src, c) = Net(0);
+          dx1(src * 3 + 0, c) = Net(0); dx1(src * 3 + 1, c) = Net(0); dx1(src * 3 + 2, c) = Net(0);
+          dx2(src * 5 + 0, c) = Net(0); dx2(src * 5 + 1, c) = Net(0); dx2(src * 5 + 2, c) = Net(0);
+          dx2(src * 5 + 3, c) = Net(0); dx2(src * 5 + 4, c) = Net(0);
+        }
+      }
+      return;
+    }
+
     __shared__ Net sbuf[2][8][17];
+    __shared__ Net s_sh[2][16];
+    if (tid < 16) s_sh[0][tid] = sh(e0, tid);
+    team.team_barrier();
+
     for (int e = e0; e < e1; ++e) {
+      const int bid = (e - e0) & 1;
       const int dst = edge_dst(e);
       Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
       Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
@@ -462,38 +720,31 @@ struct ConvL2BwdFusedFunctor {
       Net loc_dr = Net(0);
 
       if (active) {
-        const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
-        const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
-        const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
-                  sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
+        const Net sh0 = s_sh[bid][0], sh1 = s_sh[bid][1], sh2 = s_sh[bid][2], sh3 = s_sh[bid][3];
+        const Net sh4 = s_sh[bid][4], sh5 = s_sh[bid][5], sh6 = s_sh[bid][6], sh7 = s_sh[bid][7], sh8 = s_sh[bid][8];
+        const Net sh9 = s_sh[bid][9], sh10 = s_sh[bid][10], sh11 = s_sh[bid][11], sh12 = s_sh[bid][12],
+                  sh13 = s_sh[bid][13], sh14 = s_sh[bid][14], sh15 = s_sh[bid][15];
         int kw = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
         if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, kw, t_sp, sp_inv_h_n);
         Net w, dw, gw;
 
-        // l3 = 0 (paths 0, 1, 2)
-        { const Net m = dm0(dst, M.co[0] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 0, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins0(xv0, w, m, sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[0] + c) = gw * M.pw[0]; if (NeedDX) detail::l2_bwd_x_ins0(w, m, sh0, gx0); }
-        { const Net m = dm0(dst, M.co[1] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 1, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, m, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[1] + c) = gw * M.pw[1]; if (NeedDX) detail::l2_bwd_x_ins1(w, m, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
-        { const Net m = dm0(dst, M.co[2] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 2, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins2(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[2] + c) = gw * M.pw[2]; if (NeedDX) detail::l2_bwd_x_ins2(w, m, sh4, sh5, sh6, sh7, sh8, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-
-        // l3 = 1 (paths 3..7)
-        { const Net d0 = dm1(dst * 3 + 0, M.co[3] + c), d1 = dm1(dst * 3 + 1, M.co[3] + c), d2 = dm1(dst * 3 + 2, M.co[3] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 3, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins3(xv0, w, d0, d1, d2, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[3] + c) = gw * M.pw[3]; if (NeedDX) detail::l2_bwd_x_ins3(w, d0, d1, d2, sh1, sh2, sh3, gx0); }
-        { const Net d0 = dm1(dst * 3 + 0, M.co[4] + c), d1 = dm1(dst * 3 + 1, M.co[4] + c), d2 = dm1(dst * 3 + 2, M.co[4] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 4, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, d0, d1, d2, sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[4] + c) = gw * M.pw[4]; if (NeedDX) detail::l2_bwd_x_ins4(w, d0, d1, d2, sh0, gx1_0, gx1_1, gx1_2); }
-        { const Net d0 = dm1(dst * 3 + 0, M.co[5] + c), d1 = dm1(dst * 3 + 1, M.co[5] + c), d2 = dm1(dst * 3 + 2, M.co[5] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 5, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins5(xv1_0, xv1_1, xv1_2, w, d0, d1, d2, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[5] + c) = gw * M.pw[5]; if (NeedDX) detail::l2_bwd_x_ins5(w, d0, d1, d2, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
-        { const Net d0 = dm1(dst * 3 + 0, M.co[6] + c), d1 = dm1(dst * 3 + 1, M.co[6] + c), d2 = dm1(dst * 3 + 2, M.co[6] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 6, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins6(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, d0, d1, d2, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[6] + c) = gw * M.pw[6]; if (NeedDX) detail::l2_bwd_x_ins6(w, d0, d1, d2, sh1, sh2, sh3, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-        { const Net d0 = dm1(dst * 3 + 0, M.co[7] + c), d1 = dm1(dst * 3 + 1, M.co[7] + c), d2 = dm1(dst * 3 + 2, M.co[7] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 7, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins7(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, d0, d1, d2, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[7] + c) = gw * M.pw[7]; if (NeedDX) detail::l2_bwd_x_ins7(w, d0, d1, d2, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-
-        // l3 = 2 (paths 8..12)
-        { const Net d0 = dm2(dst * 5 + 0, M.co[8] + c), d1 = dm2(dst * 5 + 1, M.co[8] + c), d2 = dm2(dst * 5 + 2, M.co[8] + c), d3 = dm2(dst * 5 + 3, M.co[8] + c), d4 = dm2(dst * 5 + 4, M.co[8] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 8, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins8(xv0, w, d0, d1, d2, d3, d4, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[8] + c) = gw * M.pw[8]; if (NeedDX) detail::l2_bwd_x_ins8(w, d0, d1, d2, d3, d4, sh4, sh5, sh6, sh7, sh8, gx0); }
-        { const Net d0 = dm2(dst * 5 + 0, M.co[9] + c), d1 = dm2(dst * 5 + 1, M.co[9] + c), d2 = dm2(dst * 5 + 2, M.co[9] + c), d3 = dm2(dst * 5 + 3, M.co[9] + c), d4 = dm2(dst * 5 + 4, M.co[9] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 9, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, d0, d1, d2, d3, d4, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[9] + c) = gw * M.pw[9]; if (NeedDX) detail::l2_bwd_x_ins9(w, d0, d1, d2, d3, d4, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
-        { const Net d0 = dm2(dst * 5 + 0, M.co[10] + c), d1 = dm2(dst * 5 + 1, M.co[10] + c), d2 = dm2(dst * 5 + 2, M.co[10] + c), d3 = dm2(dst * 5 + 3, M.co[10] + c), d4 = dm2(dst * 5 + 4, M.co[10] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 10, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins10(xv1_0, xv1_1, xv1_2, w, d0, d1, d2, d3, d4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[10] + c) = gw * M.pw[10]; if (NeedDX) detail::l2_bwd_x_ins10(w, d0, d1, d2, d3, d4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx1_0, gx1_1, gx1_2); }
-        { const Net d0 = dm2(dst * 5 + 0, M.co[11] + c), d1 = dm2(dst * 5 + 1, M.co[11] + c), d2 = dm2(dst * 5 + 2, M.co[11] + c), d3 = dm2(dst * 5 + 3, M.co[11] + c), d4 = dm2(dst * 5 + 4, M.co[11] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 11, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins11(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, d0, d1, d2, d3, d4, sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[11] + c) = gw * M.pw[11]; if (NeedDX) detail::l2_bwd_x_ins11(w, d0, d1, d2, d3, d4, sh0, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-        { const Net d0 = dm2(dst * 5 + 0, M.co[12] + c), d1 = dm2(dst * 5 + 1, M.co[12] + c), d2 = dm2(dst * 5 + 2, M.co[12] + c), d3 = dm2(dst * 5 + 3, M.co[12] + c), d4 = dm2(dst * 5 + 4, M.co[12] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 12, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins12(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, d0, d1, d2, d3, d4, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[12] + c) = gw * M.pw[12]; if (NeedDX) detail::l2_bwd_x_ins12(w, d0, d1, d2, d3, d4, sh4, sh5, sh6, sh7, sh8, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-
-        // l3 = 3 (paths 13..16)
-        { const Net d0 = dm3(dst * 7 + 0, M.co[13] + c), d1 = dm3(dst * 7 + 1, M.co[13] + c), d2 = dm3(dst * 7 + 2, M.co[13] + c), d3 = dm3(dst * 7 + 3, M.co[13] + c), d4 = dm3(dst * 7 + 4, M.co[13] + c), d5 = dm3(dst * 7 + 5, M.co[13] + c), d6 = dm3(dst * 7 + 6, M.co[13] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 13, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins13(xv0, w, d0, d1, d2, d3, d4, d5, d6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[13] + c) = gw * M.pw[13]; if (NeedDX) detail::l2_bwd_x_ins13(w, d0, d1, d2, d3, d4, d5, d6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx0); }
-        { const Net d0 = dm3(dst * 7 + 0, M.co[14] + c), d1 = dm3(dst * 7 + 1, M.co[14] + c), d2 = dm3(dst * 7 + 2, M.co[14] + c), d3 = dm3(dst * 7 + 3, M.co[14] + c), d4 = dm3(dst * 7 + 4, M.co[14] + c), d5 = dm3(dst * 7 + 5, M.co[14] + c), d6 = dm3(dst * 7 + 6, M.co[14] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 14, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins14(xv1_0, xv1_1, xv1_2, w, d0, d1, d2, d3, d4, d5, d6, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[14] + c) = gw * M.pw[14]; if (NeedDX) detail::l2_bwd_x_ins14(w, d0, d1, d2, d3, d4, d5, d6, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
-        { const Net d0 = dm3(dst * 7 + 0, M.co[15] + c), d1 = dm3(dst * 7 + 1, M.co[15] + c), d2 = dm3(dst * 7 + 2, M.co[15] + c), d3 = dm3(dst * 7 + 3, M.co[15] + c), d4 = dm3(dst * 7 + 4, M.co[15] + c), d5 = dm3(dst * 7 + 5, M.co[15] + c), d6 = dm3(dst * 7 + 6, M.co[15] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 15, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins15(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, d0, d1, d2, d3, d4, d5, d6, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[15] + c) = gw * M.pw[15]; if (NeedDX) detail::l2_bwd_x_ins15(w, d0, d1, d2, d3, d4, d5, d6, sh1, sh2, sh3, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
-        { const Net d0 = dm3(dst * 7 + 0, M.co[16] + c), d1 = dm3(dst * 7 + 1, M.co[16] + c), d2 = dm3(dst * 7 + 2, M.co[16] + c), d3 = dm3(dst * 7 + 3, M.co[16] + c), d4 = dm3(dst * 7 + 4, M.co[16] + c), d5 = dm3(dst * 7 + 5, M.co[16] + c), d6 = dm3(dst * 7 + 6, M.co[16] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 16, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins16(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, d0, d1, d2, d3, d4, d5, d6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[16] + c) = gw * M.pw[16]; if (NeedDX) detail::l2_bwd_x_ins16(w, d0, d1, d2, d3, d4, d5, d6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+        { const Net m = dm0(dst, M.co[0] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 0, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins0(xv0, w, m, sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[0] + c) = gw * M.pw[0]; if constexpr (NeedDX) detail::l2_bwd_x_ins0(w, m, sh0, gx0); }
+        { const Net m = dm0(dst, M.co[1] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 1, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, m, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[1] + c) = gw * M.pw[1]; if constexpr (NeedDX) detail::l2_bwd_x_ins1(w, m, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
+        { const Net m = dm0(dst, M.co[2] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 2, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins2(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[2] + c) = gw * M.pw[2]; if constexpr (NeedDX) detail::l2_bwd_x_ins2(w, m, sh4, sh5, sh6, sh7, sh8, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+        { const Net m0 = dm1(dst * 3 + 0, M.co[3] + c), m1 = dm1(dst * 3 + 1, M.co[3] + c), m2 = dm1(dst * 3 + 2, M.co[3] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 3, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins3(xv0, w, m0, m1, m2, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[3] + c) = gw * M.pw[3]; if constexpr (NeedDX) detail::l2_bwd_x_ins3(w, m0, m1, m2, sh1, sh2, sh3, gx0); }
+        { const Net m0 = dm1(dst * 3 + 0, M.co[4] + c), m1 = dm1(dst * 3 + 1, M.co[4] + c), m2 = dm1(dst * 3 + 2, M.co[4] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 4, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[4] + c) = gw * M.pw[4]; if constexpr (NeedDX) detail::l2_bwd_x_ins4(w, m0, m1, m2, sh0, gx1_0, gx1_1, gx1_2); }
+        { const Net m0 = dm1(dst * 3 + 0, M.co[5] + c), m1 = dm1(dst * 3 + 1, M.co[5] + c), m2 = dm1(dst * 3 + 2, M.co[5] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 5, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins5(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[5] + c) = gw * M.pw[5]; if constexpr (NeedDX) detail::l2_bwd_x_ins5(w, m0, m1, m2, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
+        { const Net m0 = dm1(dst * 3 + 0, M.co[6] + c), m1 = dm1(dst * 3 + 1, M.co[6] + c), m2 = dm1(dst * 3 + 2, M.co[6] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 6, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins6(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[6] + c) = gw * M.pw[6]; if constexpr (NeedDX) detail::l2_bwd_x_ins6(w, m0, m1, m2, sh1, sh2, sh3, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+        { const Net m0 = dm1(dst * 3 + 0, M.co[7] + c), m1 = dm1(dst * 3 + 1, M.co[7] + c), m2 = dm1(dst * 3 + 2, M.co[7] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 7, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins7(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[7] + c) = gw * M.pw[7]; if constexpr (NeedDX) detail::l2_bwd_x_ins7(w, m0, m1, m2, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+        { const Net m0 = dm2(dst * 5 + 0, M.co[8] + c), m1 = dm2(dst * 5 + 1, M.co[8] + c), m2 = dm2(dst * 5 + 2, M.co[8] + c), m3 = dm2(dst * 5 + 3, M.co[8] + c), m4 = dm2(dst * 5 + 4, M.co[8] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 8, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins8(xv0, w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[8] + c) = gw * M.pw[8]; if constexpr (NeedDX) detail::l2_bwd_x_ins8(w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, gx0); }
+        { const Net m0 = dm2(dst * 5 + 0, M.co[9] + c), m1 = dm2(dst * 5 + 1, M.co[9] + c), m2 = dm2(dst * 5 + 2, M.co[9] + c), m3 = dm2(dst * 5 + 3, M.co[9] + c), m4 = dm2(dst * 5 + 4, M.co[9] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 9, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[9] + c) = gw * M.pw[9]; if constexpr (NeedDX) detail::l2_bwd_x_ins9(w, m0, m1, m2, m3, m4, sh1, sh2, sh3, gx1_0, gx1_1, gx1_2); }
+        { const Net m0 = dm2(dst * 5 + 0, M.co[10] + c), m1 = dm2(dst * 5 + 1, M.co[10] + c), m2 = dm2(dst * 5 + 2, M.co[10] + c), m3 = dm2(dst * 5 + 3, M.co[10] + c), m4 = dm2(dst * 5 + 4, M.co[10] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 10, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins10(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[10] + c) = gw * M.pw[10]; if constexpr (NeedDX) detail::l2_bwd_x_ins10(w, m0, m1, m2, m3, m4, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx1_0, gx1_1, gx1_2); }
+        { const Net m0 = dm2(dst * 5 + 0, M.co[11] + c), m1 = dm2(dst * 5 + 1, M.co[11] + c), m2 = dm2(dst * 5 + 2, M.co[11] + c), m3 = dm2(dst * 5 + 3, M.co[11] + c), m4 = dm2(dst * 5 + 4, M.co[11] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 11, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins11(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[11] + c) = gw * M.pw[11]; if constexpr (NeedDX) detail::l2_bwd_x_ins11(w, m0, m1, m2, m3, m4, sh0, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+        { const Net m0 = dm2(dst * 5 + 0, M.co[12] + c), m1 = dm2(dst * 5 + 1, M.co[12] + c), m2 = dm2(dst * 5 + 2, M.co[12] + c), m3 = dm2(dst * 5 + 3, M.co[12] + c), m4 = dm2(dst * 5 + 4, M.co[12] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 12, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins12(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[12] + c) = gw * M.pw[12]; if constexpr (NeedDX) detail::l2_bwd_x_ins12(w, m0, m1, m2, m3, m4, sh4, sh5, sh6, sh7, sh8, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+        { const Net m0 = dm3(dst * 7 + 0, M.co[13] + c), m1 = dm3(dst * 7 + 1, M.co[13] + c), m2 = dm3(dst * 7 + 2, M.co[13] + c), m3 = dm3(dst * 7 + 3, M.co[13] + c), m4 = dm3(dst * 7 + 4, M.co[13] + c), m5 = dm3(dst * 7 + 5, M.co[13] + c), m6 = dm3(dst * 7 + 6, M.co[13] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 13, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins13(xv0, w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[13] + c) = gw * M.pw[13]; if constexpr (NeedDX) detail::l2_bwd_x_ins13(w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx0); }
+        { const Net m0 = dm3(dst * 7 + 0, M.co[14] + c), m1 = dm3(dst * 7 + 1, M.co[14] + c), m2 = dm3(dst * 7 + 2, M.co[14] + c), m3 = dm3(dst * 7 + 3, M.co[14] + c), m4 = dm3(dst * 7 + 4, M.co[14] + c), m5 = dm3(dst * 7 + 5, M.co[14] + c), m6 = dm3(dst * 7 + 6, M.co[14] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 14, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins14(xv1_0, xv1_1, xv1_2, w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[14] + c) = gw * M.pw[14]; if constexpr (NeedDX) detail::l2_bwd_x_ins14(w, m0, m1, m2, m3, m4, m5, m6, sh4, sh5, sh6, sh7, sh8, gx1_0, gx1_1, gx1_2); }
+        { const Net m0 = dm3(dst * 7 + 0, M.co[15] + c), m1 = dm3(dst * 7 + 1, M.co[15] + c), m2 = dm3(dst * 7 + 2, M.co[15] + c), m3 = dm3(dst * 7 + 3, M.co[15] + c), m4 = dm3(dst * 7 + 4, M.co[15] + c), m5 = dm3(dst * 7 + 5, M.co[15] + c), m6 = dm3(dst * 7 + 6, M.co[15] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 15, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins15(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, m5, m6, sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[15] + c) = gw * M.pw[15]; if constexpr (NeedDX) detail::l2_bwd_x_ins15(w, m0, m1, m2, m3, m4, m5, m6, sh1, sh2, sh3, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
+        { const Net m0 = dm3(dst * 7 + 0, M.co[16] + c), m1 = dm3(dst * 7 + 1, M.co[16] + c), m2 = dm3(dst * 7 + 2, M.co[16] + c), m3 = dm3(dst * 7 + 3, M.co[16] + c), m4 = dm3(dst * 7 + 4, M.co[16] + c), m5 = dm3(dst * 7 + 5, M.co[16] + c), m6 = dm3(dst * 7 + 6, M.co[16] + c); l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 16, e, c, kw, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins16(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[16] + c) = gw * M.pw[16]; if constexpr (NeedDX) detail::l2_bwd_x_ins16(w, m0, m1, m2, m3, m4, m5, m6, sh9, sh10, sh11, sh12, sh13, sh14, sh15, gx2_0, gx2_1, gx2_2, gx2_3, gx2_4); }
       }
 
       dsh0 = warp_reduce_sum(dsh0); dsh1 = warp_reduce_sum(dsh1); dsh2 = warp_reduce_sum(dsh2); dsh3 = warp_reduce_sum(dsh3);
@@ -501,8 +752,6 @@ struct ConvL2BwdFusedFunctor {
       dsh9 = warp_reduce_sum(dsh9); dsh10 = warp_reduce_sum(dsh10); dsh11 = warp_reduce_sum(dsh11); dsh12 = warp_reduce_sum(dsh12);
       dsh13 = warp_reduce_sum(dsh13); dsh14 = warp_reduce_sum(dsh14); dsh15 = warp_reduce_sum(dsh15);
       if (UseSpline) loc_dr = warp_reduce_sum(loc_dr);
-
-      const int bid = (e - e0) & 1;
       if (lane == 0) {
         sbuf[bid][warp][0] = dsh0; sbuf[bid][warp][1] = dsh1; sbuf[bid][warp][2] = dsh2; sbuf[bid][warp][3] = dsh3;
         sbuf[bid][warp][4] = dsh4; sbuf[bid][warp][5] = dsh5; sbuf[bid][warp][6] = dsh6; sbuf[bid][warp][7] = dsh7; sbuf[bid][warp][8] = dsh8;
@@ -510,21 +759,17 @@ struct ConvL2BwdFusedFunctor {
         sbuf[bid][warp][13] = dsh13; sbuf[bid][warp][14] = dsh14; sbuf[bid][warp][15] = dsh15;
         sbuf[bid][warp][16] = loc_dr;
       }
+      if (e + 1 < e1 && tid < 16) s_sh[bid ^ 1][tid] = sh(e + 1, tid);
       team.team_barrier();
-      if (tid < 16) {
-        Net sum = Net(0);
-        for (int w = 0; w < n_warps; ++w) sum += sbuf[bid][w][tid];
-        d_sh(e, tid) += sum;
-      } else if (UseSpline && tid == 16) {
-        Net sum = Net(0);
-        for (int w = 0; w < n_warps; ++w) sum += sbuf[bid][w][16];
-        d_edge_dr(e) += static_cast<Real>(sum);
-      }
+      flush_edge_grads_16<AtomicEdge>(d_sh, d_edge_dr, e, tid, n_warps, UseSpline, sbuf[bid]);
     }
-    if (NeedDX && active) {
-      dx0(src, c) = gx0;
-      dx1(src * 3 + 0, c) = gx1_0; dx1(src * 3 + 1, c) = gx1_1; dx1(src * 3 + 2, c) = gx1_2;
-      dx2(src * 5 + 0, c) = gx2_0; dx2(src * 5 + 1, c) = gx2_1; dx2(src * 5 + 2, c) = gx2_2; dx2(src * 5 + 3, c) = gx2_3; dx2(src * 5 + 4, c) = gx2_4;
+    if constexpr (NeedDX) {
+      if (active) {
+        dx0(src, c) = gx0;
+        dx1(src * 3 + 0, c) = gx1_0; dx1(src * 3 + 1, c) = gx1_1; dx1(src * 3 + 2, c) = gx1_2;
+        dx2(src * 5 + 0, c) = gx2_0; dx2(src * 5 + 1, c) = gx2_1; dx2(src * 5 + 2, c) = gx2_2;
+        dx2(src * 5 + 3, c) = gx2_3; dx2(src * 5 + 4, c) = gx2_4;
+      }
     }
 #else
     (void)team;
@@ -891,7 +1136,8 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
                               RView1D d_edge_dr, const IrrepTensor& d_msg,
                               const IrrepTensor& node_up, View2D sh, View2D tp_w,
                               RView1D edge_dist, IView1D edge_src, IView1D edge_dst,
-                              IView1D src_offsets, const ConvTP& tp, const RadialSpline* spline,
+                              IView1D src_offsets, IView1D dst_offsets, IView1D dst_edges,
+                              const ConvTP& tp, const RadialSpline* spline,
                               bool compute_d_node_up, IView1D edge_pair) {
   if (compute_d_node_up) {
     for (auto& g : d_node_up.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
@@ -926,17 +1172,22 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
     auto dm0 = d_msg.groups[0], dm1 = d_msg.groups[1], dm2 = d_msg.groups[2], dm3 = d_msg.groups[3];
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    if (compute_d_node_up && mul <= 256) {
+    if (mul <= 256) {
       const int tsz = (mul <= 64) ? 64 : ((mul <= 128) ? 128 : 256);
       auto dx0 = d_node_up.groups[0];
-      ConvL0BwdFusedFunctor<UseSpline, true> fn{
-          mul, wo0, wo1, wo2, wo3, cb0, cb1, cb2, cb3, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs,
-          x0, dx0, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff, cg_val,
-          edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
-      if (tsz <= 128)
-        Kokkos::parallel_for("mp::conv_tp_l0_bwd_fused", FusedBwdTeam128(N, tsz), fn);
-      else
-        Kokkos::parallel_for("mp::conv_tp_l0_bwd_fused", FusedBwdTeam256(N, tsz), fn);
+      auto launch_l0 = [&](auto need_dx_tag) {
+        constexpr bool kDX = decltype(need_dx_tag)::value;
+        ConvL0BwdDstFunctor<UseSpline, kDX> fn{
+            mul, wo0, wo1, wo2, wo3, cb0, cb1, cb2, cb3, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs,
+            x0, dx0, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff, cg_val,
+            edge_dist, d_edge_dr, edge_src, dst_offsets, dst_edges, edge_pair};
+        if (tsz <= 128)
+          Kokkos::parallel_for("mp::conv_tp_l0_bwd_dst", FusedBwdTeam128(N, tsz), fn);
+        else
+          Kokkos::parallel_for("mp::conv_tp_l0_bwd_dst", FusedBwdTeam256(N, tsz), fn);
+      };
+      if (compute_d_node_up) launch_l0(std::true_type{});
+      else                   launch_l0(std::false_type{});
       return;
     }
     Kokkos::parallel_for(
@@ -952,12 +1203,10 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
                     sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
           int k4 = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
           if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
-
           Net d0 = Net(0), d1 = Net(0), d2 = Net(0), d3 = Net(0);
           Net d4 = Net(0), d5 = Net(0), d6 = Net(0), d7 = Net(0), d8 = Net(0);
           Net d9 = Net(0), d10 = Net(0), d11 = Net(0), d12 = Net(0), d13 = Net(0), d14 = Net(0), d15 = Net(0);
           Net loc_dr = Net(0);
-
           for (int c = lane; c < mul; c += kWarpSize) {
             const Net xv = x0(src, c);
             Net w0, w1, w2, w3, dw0 = Net(0), dw1 = Net(0), dw2 = Net(0), dw3 = Net(0);
@@ -972,33 +1221,26 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
             const Net m0 = dm0(dst, c);
             const Net g0 = xv * f0 * sh0 * m0;
             d0 += w0 * xv * m0;
-
-            const Net m1_0 = dm1(dst * 3 + 0, c), m1_1 = dm1(dst * 3 + 1, c), m1_2 = dm1(dst * 3 + 2, c);
             const Net w1x = w1 * xv;
+            const Net m1_0 = dm1(dst * 3 + 0, c), m1_1 = dm1(dst * 3 + 1, c), m1_2 = dm1(dst * 3 + 2, c);
             d1 += w1x * m1_0; d2 += w1x * m1_1; d3 += w1x * m1_2;
             const Net g1 = xv * f1 * (sh1 * m1_0 + sh2 * m1_1 + sh3 * m1_2);
-
+            const Net w2x = w2 * xv;
             const Net m2_0 = dm2(dst * 5 + 0, c), m2_1 = dm2(dst * 5 + 1, c), m2_2 = dm2(dst * 5 + 2, c),
                       m2_3 = dm2(dst * 5 + 3, c), m2_4 = dm2(dst * 5 + 4, c);
-            const Net w2x = w2 * xv;
             d4 += w2x * m2_0; d5 += w2x * m2_1; d6 += w2x * m2_2; d7 += w2x * m2_3; d8 += w2x * m2_4;
             const Net g2 = xv * f2 * (sh4 * m2_0 + sh5 * m2_1 + sh6 * m2_2 + sh7 * m2_3 + sh8 * m2_4);
-
-            const Net m3_0 = dm3(dst * 7 + 0, c), m3_1 = dm3(dst * 7 + 1, c), m3_2 = dm3(dst * 7 + 2, c),
-                      m3_3 = dm3(dst * 7 + 3, c), m3_4 = dm3(dst * 7 + 4, c), m3_5 = dm3(dst * 7 + 5, c), m3_6 = dm3(dst * 7 + 6, c);
             const Net w3x = w3 * xv;
+            const Net m3_0 = dm3(dst * 7 + 0, c), m3_1 = dm3(dst * 7 + 1, c), m3_2 = dm3(dst * 7 + 2, c),
+                      m3_3 = dm3(dst * 7 + 3, c), m3_4 = dm3(dst * 7 + 4, c), m3_5 = dm3(dst * 7 + 5, c),
+                      m3_6 = dm3(dst * 7 + 6, c);
             d9 += w3x * m3_0; d10 += w3x * m3_1; d11 += w3x * m3_2; d12 += w3x * m3_3;
             d13 += w3x * m3_4; d14 += w3x * m3_5; d15 += w3x * m3_6;
-            const Net g3 = xv * f3 * (sh9 * m3_0 + sh10 * m3_1 + sh11 * m3_2 + sh12 * m3_3 + sh13 * m3_4 + sh14 * m3_5 + sh15 * m3_6);
-
-            if (UseSpline) {
-              loc_dr += g0 * dw0 + g1 * dw1 + g2 * dw2 + g3 * dw3;
-            } else {
-              d_tp_w(e, wo0 + c) = g0; d_tp_w(e, wo1 + c) = g1;
-              d_tp_w(e, wo2 + c) = g2; d_tp_w(e, wo3 + c) = g3;
-            }
+            const Net g3 = xv * f3 * (sh9 * m3_0 + sh10 * m3_1 + sh11 * m3_2 + sh12 * m3_3 +
+                                      sh13 * m3_4 + sh14 * m3_5 + sh15 * m3_6);
+            if (UseSpline) loc_dr += g0 * dw0 + g1 * dw1 + g2 * dw2 + g3 * dw3;
+            else { d_tp_w(e, wo0 + c) = g0; d_tp_w(e, wo1 + c) = g1; d_tp_w(e, wo2 + c) = g2; d_tp_w(e, wo3 + c) = g3; }
           }
-
           d0 = warp_reduce_sum(d0); d1 = warp_reduce_sum(d1); d2 = warp_reduce_sum(d2); d3 = warp_reduce_sum(d3);
           d4 = warp_reduce_sum(d4); d5 = warp_reduce_sum(d5); d6 = warp_reduce_sum(d6); d7 = warp_reduce_sum(d7); d8 = warp_reduce_sum(d8);
           d9 = warp_reduce_sum(d9); d10 = warp_reduce_sum(d10); d11 = warp_reduce_sum(d11); d12 = warp_reduce_sum(d12);
@@ -1114,123 +1356,56 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
     const Net pw8 = static_cast<Net>(tp.l1_pw_scale[8]), pw9 = static_cast<Net>(tp.l1_pw_scale[9]);
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    if (mul <= 256) {
+    {
       L1Meta M{};
       for (int i = 0; i < 10; ++i) {
         M.wo[i] = tp.instrs[i].w_offset;
         M.co[i] = tp.instrs[i].out_col_offset;
         M.pw[i] = static_cast<Net>(tp.l1_pw_scale[i]);
       }
-      const int tsz = (mul <= 64) ? 64 : ((mul <= 128) ? 128 : 256);
       auto dx0 = d_node_up.groups[0], dx1 = d_node_up.groups[1];
-      if (compute_d_node_up) {
-        ConvL1BwdFusedFunctor<UseSpline, true> fn{
-            mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
-            x0_v, x1_v, dx0, dx1, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
-            edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
-        if (tsz <= 128)
-          Kokkos::parallel_for("mp::conv_tp_l1_bwd_fused", FusedBwdTeam128(N, tsz), fn);
-        else
-          Kokkos::parallel_for("mp::conv_tp_l1_bwd_fused", FusedBwdTeam256(N, tsz), fn);
-      } else {
-        ConvL1BwdFusedFunctor<UseSpline, false> fn{
-            mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
-            x0_v, x1_v, dx0, dx1, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
-            edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
-        if (tsz <= 128)
-          Kokkos::parallel_for("mp::conv_tp_l1_bwd_fused_nox", FusedBwdTeam128(N, tsz), fn);
-        else
-          Kokkos::parallel_for("mp::conv_tp_l1_bwd_fused_nox", FusedBwdTeam256(N, tsz), fn);
+      if (mul <= 128 && !sp_sqrt_grid) {
+        const int tsz = (mul <= 64) ? 64 : 128;
+        auto launch_l1_dst = [&](auto need_dx_tag) {
+          constexpr bool kDX = decltype(need_dx_tag)::value;
+          ConvL1BwdDst01Functor<UseSpline, kDX, false> f01{
+              1, mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
+              x0_v, x1_v, dx0, dx1, dm0, dm1, sh, d_sh, tp_w, d_tp_w, sp_coeff,
+              edge_dist, d_edge_dr, edge_src, dst_offsets, dst_edges, edge_pair};
+          ConvL1BwdDst23Functor<UseSpline, kDX, false> f23{
+              1, mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
+              x0_v, x1_v, dx0, dx1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
+              edge_dist, d_edge_dr, edge_src, dst_offsets, dst_edges, edge_pair};
+          Kokkos::parallel_for("mp::conv_tp_l1_bwd_dst01", FusedBwdTeam128(N, tsz), f01);
+          Kokkos::parallel_for("mp::conv_tp_l1_bwd_dst23", FusedBwdTeam128(N, tsz), f23);
+        };
+        if (compute_d_node_up) launch_l1_dst(std::true_type{});
+        else                   launch_l1_dst(std::false_type{});
+        return;
       }
-      return;
+      {
+        constexpr int kTC = ConvL1BwdSrcFunctor<UseSpline, false, false>::kTileC;
+        const int n_tiles = (mul + kTC - 1) / kTC;
+        const int tsz = (n_tiles == 1) ? ((mul <= 64) ? 64 : ((mul <= 128) ? 128 : 256)) : kTC;
+        auto launch_l1_src = [&](auto need_dx_tag, auto atomic_tag) {
+          constexpr bool kDX = decltype(need_dx_tag)::value;
+          constexpr bool kAE = decltype(atomic_tag)::value;
+          ConvL1BwdSrcFunctor<UseSpline, kDX, kAE> fn{
+              n_tiles, mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
+              x0_v, x1_v, dx0, dx1, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
+              edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
+          if (tsz <= 128)
+            Kokkos::parallel_for("mp::conv_tp_l1_bwd_src", FusedBwdTeam128(N * n_tiles, tsz), fn);
+          else
+            Kokkos::parallel_for("mp::conv_tp_l1_bwd_src", FusedBwdTeam256(N * n_tiles, tsz), fn);
+        };
+        if (compute_d_node_up && n_tiles == 1)       launch_l1_src(std::true_type{}, std::false_type{});
+        else if (compute_d_node_up && n_tiles > 1)   launch_l1_src(std::true_type{}, std::true_type{});
+        else if (!compute_d_node_up && n_tiles == 1) launch_l1_src(std::false_type{}, std::false_type{});
+        else                                         launch_l1_src(std::false_type{}, std::true_type{});
+        return;
+      }
     }
-    Kokkos::parallel_for(
-        "mp::conv_tp_l1_bwd_edge_ws", EdgeWarpPolicy(0, E * kWarpSize),
-        KOKKOS_LAMBDA(const int gtid) {
-          const int e = gtid / kWarpSize;
-          const int lane = gtid % kWarpSize;
-          const int src = edge_src(e), dst = edge_dst(e);
-          const Net sh0 = sh(e, 0), sh1 = sh(e, 1), sh2 = sh(e, 2), sh3 = sh(e, 3);
-          const Net sh4 = sh(e, 4), sh5 = sh(e, 5), sh6 = sh(e, 6), sh7 = sh(e, 7), sh8 = sh(e, 8);
-          const Net sh9 = sh(e, 9), sh10 = sh(e, 10), sh11 = sh(e, 11), sh12 = sh(e, 12),
-                    sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
-          int k4 = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
-          if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
-
-          Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
-          Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
-          Net dsh9 = Net(0), dsh10 = Net(0), dsh11 = Net(0), dsh12 = Net(0),
-              dsh13 = Net(0), dsh14 = Net(0), dsh15 = Net(0);
-          Net loc_dr = Net(0);
-
-          auto get_w = [&](int wo, Net pw, Net& w, Net& dw) {
-            if (UseSpline) {
-              spline_eval_vd(sp_coeff, k4, wo, t_sp, sp_inv_h_n, w, dw);
-              w *= pw; dw *= pw;
-            } else {
-              w = tp_w(e, wo) * pw; dw = Net(0);
-            }
-          };
-
-          for (int c = lane; c < mul; c += kWarpSize) {
-            const Net xv0 = x0_v(src, c);
-            const Net xv1_0 = x1_v(src * 3 + 0, c), xv1_1 = x1_v(src * 3 + 1, c), xv1_2 = x1_v(src * 3 + 2, c);
-            Net w, dw, gw;
-
-            get_w(wo0 + c, pw0, w, dw);
-            gw = detail::l1_bwd_edge_ins0(xv0, w, dm0(dst, co0 + c), sh0, dsh0);
-            if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, wo0 + c) = gw * pw0;
-
-            get_w(wo1 + c, pw1, w, dw);
-            gw = detail::l1_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, dm0(dst, co1 + c), sh1, sh2, sh3, dsh1, dsh2, dsh3);
-            if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, wo1 + c) = gw * pw1;
-
-            get_w(wo2 + c, pw2, w, dw);
-            gw = detail::l1_bwd_edge_ins2(xv0, w, dm1(dst * 3 + 0, co2 + c), dm1(dst * 3 + 1, co2 + c), dm1(dst * 3 + 2, co2 + c), sh1, sh2, sh3, dsh1, dsh2, dsh3);
-            if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, wo2 + c) = gw * pw2;
-
-            get_w(wo3 + c, pw3, w, dw);
-            gw = detail::l1_bwd_edge_ins3(xv1_0, xv1_1, xv1_2, w, dm1(dst * 3 + 0, co3 + c), dm1(dst * 3 + 1, co3 + c), dm1(dst * 3 + 2, co3 + c), sh0, dsh0);
-            if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, wo3 + c) = gw * pw3;
-
-            get_w(wo4 + c, pw4, w, dw);
-            gw = detail::l1_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, dm1(dst * 3 + 0, co4 + c), dm1(dst * 3 + 1, co4 + c), dm1(dst * 3 + 2, co4 + c), sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8);
-            if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, wo4 + c) = gw * pw4;
-
-            get_w(wo5 + c, pw5, w, dw);
-            gw = detail::l1_bwd_edge_ins5(xv0, w, dm2(dst * 5 + 0, co5 + c), dm2(dst * 5 + 1, co5 + c), dm2(dst * 5 + 2, co5 + c), dm2(dst * 5 + 3, co5 + c), dm2(dst * 5 + 4, co5 + c), sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8);
-            if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, wo5 + c) = gw * pw5;
-
-            get_w(wo6 + c, pw6, w, dw);
-            gw = detail::l1_bwd_edge_ins6(xv1_0, xv1_1, xv1_2, w, dm2(dst * 5 + 0, co6 + c), dm2(dst * 5 + 1, co6 + c), dm2(dst * 5 + 2, co6 + c), dm2(dst * 5 + 3, co6 + c), dm2(dst * 5 + 4, co6 + c), sh1, sh2, sh3, dsh1, dsh2, dsh3);
-            if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, wo6 + c) = gw * pw6;
-
-            get_w(wo7 + c, pw7, w, dw);
-            gw = detail::l1_bwd_edge_ins7(xv1_0, xv1_1, xv1_2, w, dm2(dst * 5 + 0, co7 + c), dm2(dst * 5 + 1, co7 + c), dm2(dst * 5 + 2, co7 + c), dm2(dst * 5 + 3, co7 + c), dm2(dst * 5 + 4, co7 + c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15);
-            if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, wo7 + c) = gw * pw7;
-
-            get_w(wo8 + c, pw8, w, dw);
-            gw = detail::l1_bwd_edge_ins8(xv0, w, dm3(dst * 7 + 0, co8 + c), dm3(dst * 7 + 1, co8 + c), dm3(dst * 7 + 2, co8 + c), dm3(dst * 7 + 3, co8 + c), dm3(dst * 7 + 4, co8 + c), dm3(dst * 7 + 5, co8 + c), dm3(dst * 7 + 6, co8 + c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15);
-            if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, wo8 + c) = gw * pw8;
-
-            get_w(wo9 + c, pw9, w, dw);
-            gw = detail::l1_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, dm3(dst * 7 + 0, co9 + c), dm3(dst * 7 + 1, co9 + c), dm3(dst * 7 + 2, co9 + c), dm3(dst * 7 + 3, co9 + c), dm3(dst * 7 + 4, co9 + c), dm3(dst * 7 + 5, co9 + c), dm3(dst * 7 + 6, co9 + c), sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8);
-            if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, wo9 + c) = gw * pw9;
-          }
-
-          dsh0 = warp_reduce_sum(dsh0); dsh1 = warp_reduce_sum(dsh1); dsh2 = warp_reduce_sum(dsh2); dsh3 = warp_reduce_sum(dsh3);
-          dsh4 = warp_reduce_sum(dsh4); dsh5 = warp_reduce_sum(dsh5); dsh6 = warp_reduce_sum(dsh6); dsh7 = warp_reduce_sum(dsh7); dsh8 = warp_reduce_sum(dsh8);
-          dsh9 = warp_reduce_sum(dsh9); dsh10 = warp_reduce_sum(dsh10); dsh11 = warp_reduce_sum(dsh11); dsh12 = warp_reduce_sum(dsh12);
-          dsh13 = warp_reduce_sum(dsh13); dsh14 = warp_reduce_sum(dsh14); dsh15 = warp_reduce_sum(dsh15);
-          if (UseSpline) loc_dr = warp_reduce_sum(loc_dr);
-          if (lane == 0) {
-            d_sh(e, 0) += dsh0; d_sh(e, 1) += dsh1; d_sh(e, 2) += dsh2; d_sh(e, 3) += dsh3;
-            d_sh(e, 4) += dsh4; d_sh(e, 5) += dsh5; d_sh(e, 6) += dsh6; d_sh(e, 7) += dsh7; d_sh(e, 8) += dsh8;
-            d_sh(e, 9) += dsh9; d_sh(e, 10) += dsh10; d_sh(e, 11) += dsh11; d_sh(e, 12) += dsh12;
-            d_sh(e, 13) += dsh13; d_sh(e, 14) += dsh14; d_sh(e, 15) += dsh15;
-            if (UseSpline) d_edge_dr(e) += static_cast<Real>(loc_dr);
-          }
-        });
 #else
     Kokkos::parallel_for(
         "mp::conv_tp_l1_bwd_edge_cpu", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
@@ -1327,25 +1502,19 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
     if (mul <= 256) {
       const int tsz = (mul <= 64) ? 64 : ((mul <= 128) ? 128 : 256);
       auto dx0 = d_node_up.groups[0], dx1 = d_node_up.groups[1], dx2 = d_node_up.groups[2];
-      if (compute_d_node_up) {
-        ConvL2BwdFusedFunctor<UseSpline, true> fn{
-            mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
+      auto launch_l2 = [&](auto need_dx_tag) {
+        constexpr bool kDX = decltype(need_dx_tag)::value;
+        ConvL2BwdSrcFunctor<UseSpline, kDX, false> fn{
+            1, mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
             x0_v, x1_v, x2_v, dx0, dx1, dx2, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
             edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
         if (tsz <= 128)
-          Kokkos::parallel_for("mp::conv_tp_l2_bwd_fused", FusedBwdTeam128(N, tsz), fn);
+          Kokkos::parallel_for("mp::conv_tp_l2_bwd_src", FusedBwdTeam128(N, tsz), fn);
         else
-          Kokkos::parallel_for("mp::conv_tp_l2_bwd_fused", FusedBwdTeam256(N, tsz), fn);
-      } else {
-        ConvL2BwdFusedFunctor<UseSpline, false> fn{
-            mul, sp_K, sp_W, sp_inv_h, sp_r_max, sp_sqrt_grid, has_pairs, M,
-            x0_v, x1_v, x2_v, dx0, dx1, dx2, dm0, dm1, dm2, dm3, sh, d_sh, tp_w, d_tp_w, sp_coeff,
-            edge_dist, d_edge_dr, edge_dst, src_offsets, edge_pair};
-        if (tsz <= 128)
-          Kokkos::parallel_for("mp::conv_tp_l2_bwd_fused_nox", FusedBwdTeam128(N, tsz), fn);
-        else
-          Kokkos::parallel_for("mp::conv_tp_l2_bwd_fused_nox", FusedBwdTeam256(N, tsz), fn);
-      }
+          Kokkos::parallel_for("mp::conv_tp_l2_bwd_src", FusedBwdTeam256(N, tsz), fn);
+      };
+      if (compute_d_node_up) launch_l2(std::true_type{});
+      else                   launch_l2(std::false_type{});
       return;
     }
     Kokkos::parallel_for(
@@ -1360,42 +1529,35 @@ void conv_tp_scatter_bwd_impl(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w
                     sh13 = sh(e, 13), sh14 = sh(e, 14), sh15 = sh(e, 15);
           int k4 = 0; Net t_sp = Net(0), sp_inv_h_n = Net(0);
           if (UseSpline) spline_locate_pair(edge_dist(e), sp_inv_h, sp_r_max, sp_sqrt_grid, sp_K, sp_W, has_pairs ? edge_pair(e) : 0, k4, t_sp, sp_inv_h_n);
-
           Net dsh0 = Net(0), dsh1 = Net(0), dsh2 = Net(0), dsh3 = Net(0);
           Net dsh4 = Net(0), dsh5 = Net(0), dsh6 = Net(0), dsh7 = Net(0), dsh8 = Net(0);
           Net dsh9 = Net(0), dsh10 = Net(0), dsh11 = Net(0), dsh12 = Net(0),
               dsh13 = Net(0), dsh14 = Net(0), dsh15 = Net(0);
           Net loc_dr = Net(0);
-
           for (int c = lane; c < mul; c += kWarpSize) {
             const Net xv0 = x0_v(src, c);
             const Net xv1_0 = x1_v(src * 3 + 0, c), xv1_1 = x1_v(src * 3 + 1, c), xv1_2 = x1_v(src * 3 + 2, c);
             const Net xv2_0 = x2_v(src * 5 + 0, c), xv2_1 = x2_v(src * 5 + 1, c), xv2_2 = x2_v(src * 5 + 2, c),
                       xv2_3 = x2_v(src * 5 + 3, c), xv2_4 = x2_v(src * 5 + 4, c);
             Net w, dw, gw;
-
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 0, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins0(xv0, w, dm0(dst, M.co[0] + c), sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[0] + c) = gw * M.pw[0];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 1, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins1(xv1_0, xv1_1, xv1_2, w, dm0(dst, M.co[1] + c), sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[1] + c) = gw * M.pw[1];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 2, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins2(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, dm0(dst, M.co[2] + c), sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[2] + c) = gw * M.pw[2];
-
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 3, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins3(xv0, w, dm1(dst * 3 + 0, M.co[3] + c), dm1(dst * 3 + 1, M.co[3] + c), dm1(dst * 3 + 2, M.co[3] + c), sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[3] + c) = gw * M.pw[3];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 4, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins4(xv1_0, xv1_1, xv1_2, w, dm1(dst * 3 + 0, M.co[4] + c), dm1(dst * 3 + 1, M.co[4] + c), dm1(dst * 3 + 2, M.co[4] + c), sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[4] + c) = gw * M.pw[4];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 5, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins5(xv1_0, xv1_1, xv1_2, w, dm1(dst * 3 + 0, M.co[5] + c), dm1(dst * 3 + 1, M.co[5] + c), dm1(dst * 3 + 2, M.co[5] + c), sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[5] + c) = gw * M.pw[5];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 6, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins6(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, dm1(dst * 3 + 0, M.co[6] + c), dm1(dst * 3 + 1, M.co[6] + c), dm1(dst * 3 + 2, M.co[6] + c), sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[6] + c) = gw * M.pw[6];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 7, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins7(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, dm1(dst * 3 + 0, M.co[7] + c), dm1(dst * 3 + 1, M.co[7] + c), dm1(dst * 3 + 2, M.co[7] + c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[7] + c) = gw * M.pw[7];
-
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 8, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins8(xv0, w, dm2(dst * 5 + 0, M.co[8] + c), dm2(dst * 5 + 1, M.co[8] + c), dm2(dst * 5 + 2, M.co[8] + c), dm2(dst * 5 + 3, M.co[8] + c), dm2(dst * 5 + 4, M.co[8] + c), sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[8] + c) = gw * M.pw[8];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 9, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins9(xv1_0, xv1_1, xv1_2, w, dm2(dst * 5 + 0, M.co[9] + c), dm2(dst * 5 + 1, M.co[9] + c), dm2(dst * 5 + 2, M.co[9] + c), dm2(dst * 5 + 3, M.co[9] + c), dm2(dst * 5 + 4, M.co[9] + c), sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[9] + c) = gw * M.pw[9];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 10, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins10(xv1_0, xv1_1, xv1_2, w, dm2(dst * 5 + 0, M.co[10] + c), dm2(dst * 5 + 1, M.co[10] + c), dm2(dst * 5 + 2, M.co[10] + c), dm2(dst * 5 + 3, M.co[10] + c), dm2(dst * 5 + 4, M.co[10] + c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[10] + c) = gw * M.pw[10];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 11, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins11(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, dm2(dst * 5 + 0, M.co[11] + c), dm2(dst * 5 + 1, M.co[11] + c), dm2(dst * 5 + 2, M.co[11] + c), dm2(dst * 5 + 3, M.co[11] + c), dm2(dst * 5 + 4, M.co[11] + c), sh0, dsh0); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[11] + c) = gw * M.pw[11];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 12, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins12(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, dm2(dst * 5 + 0, M.co[12] + c), dm2(dst * 5 + 1, M.co[12] + c), dm2(dst * 5 + 2, M.co[12] + c), dm2(dst * 5 + 3, M.co[12] + c), dm2(dst * 5 + 4, M.co[12] + c), sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[12] + c) = gw * M.pw[12];
-
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 13, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins13(xv0, w, dm3(dst * 7 + 0, M.co[13] + c), dm3(dst * 7 + 1, M.co[13] + c), dm3(dst * 7 + 2, M.co[13] + c), dm3(dst * 7 + 3, M.co[13] + c), dm3(dst * 7 + 4, M.co[13] + c), dm3(dst * 7 + 5, M.co[13] + c), dm3(dst * 7 + 6, M.co[13] + c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[13] + c) = gw * M.pw[13];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 14, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins14(xv1_0, xv1_1, xv1_2, w, dm3(dst * 7 + 0, M.co[14] + c), dm3(dst * 7 + 1, M.co[14] + c), dm3(dst * 7 + 2, M.co[14] + c), dm3(dst * 7 + 3, M.co[14] + c), dm3(dst * 7 + 4, M.co[14] + c), dm3(dst * 7 + 5, M.co[14] + c), dm3(dst * 7 + 6, M.co[14] + c), sh4, sh5, sh6, sh7, sh8, dsh4, dsh5, dsh6, dsh7, dsh8); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[14] + c) = gw * M.pw[14];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 15, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins15(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, dm3(dst * 7 + 0, M.co[15] + c), dm3(dst * 7 + 1, M.co[15] + c), dm3(dst * 7 + 2, M.co[15] + c), dm3(dst * 7 + 3, M.co[15] + c), dm3(dst * 7 + 4, M.co[15] + c), dm3(dst * 7 + 5, M.co[15] + c), dm3(dst * 7 + 6, M.co[15] + c), sh1, sh2, sh3, dsh1, dsh2, dsh3); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[15] + c) = gw * M.pw[15];
             l2_eval_w_vd<UseSpline>(sp_coeff, tp_w, M, 16, e, c, k4, t_sp, sp_inv_h_n, w, dw); gw = detail::l2_bwd_edge_ins16(xv2_0, xv2_1, xv2_2, xv2_3, xv2_4, w, dm3(dst * 7 + 0, M.co[16] + c), dm3(dst * 7 + 1, M.co[16] + c), dm3(dst * 7 + 2, M.co[16] + c), dm3(dst * 7 + 3, M.co[16] + c), dm3(dst * 7 + 4, M.co[16] + c), dm3(dst * 7 + 5, M.co[16] + c), dm3(dst * 7 + 6, M.co[16] + c), sh9, sh10, sh11, sh12, sh13, sh14, sh15, dsh9, dsh10, dsh11, dsh12, dsh13, dsh14, dsh15); if (UseSpline) loc_dr += gw * dw; else d_tp_w(e, M.wo[16] + c) = gw * M.pw[16];
           }
-
           dsh0 = warp_reduce_sum(dsh0); dsh1 = warp_reduce_sum(dsh1); dsh2 = warp_reduce_sum(dsh2); dsh3 = warp_reduce_sum(dsh3);
           dsh4 = warp_reduce_sum(dsh4); dsh5 = warp_reduce_sum(dsh5); dsh6 = warp_reduce_sum(dsh6); dsh7 = warp_reduce_sum(dsh7); dsh8 = warp_reduce_sum(dsh8);
           dsh9 = warp_reduce_sum(dsh9); dsh10 = warp_reduce_sum(dsh10); dsh11 = warp_reduce_sum(dsh11); dsh12 = warp_reduce_sum(dsh12);
@@ -1623,20 +1785,22 @@ void conv_tp_scatter_fwd_spline(IrrepTensor& msg, const IrrepTensor& node_up, Vi
 void conv_tp_scatter_bwd(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w,
                          const IrrepTensor& d_msg, const IrrepTensor& node_up, View2D sh,
                          View2D tp_w, IView1D edge_src, IView1D edge_dst, IView1D src_offsets,
+                         IView1D dst_offsets, IView1D dst_edges,
                          const ConvTP& tp, bool compute_d_node_up) {
   conv_tp_scatter_bwd_impl<false>(d_node_up, d_sh, d_tp_w, RView1D(), d_msg, node_up, sh, tp_w,
-                                  RView1D(), edge_src, edge_dst, src_offsets, tp, nullptr,
-                                  compute_d_node_up, IView1D());
+                                  RView1D(), edge_src, edge_dst, src_offsets, dst_offsets, dst_edges,
+                                  tp, nullptr, compute_d_node_up, IView1D());
 }
 
 void conv_tp_scatter_bwd_spline(IrrepTensor& d_node_up, View2D d_sh, RView1D d_edge_dr,
                                 const IrrepTensor& d_msg, const IrrepTensor& node_up, View2D sh,
                                 RView1D edge_dist, IView1D edge_src, IView1D edge_dst,
-                                IView1D src_offsets, const ConvTP& tp, const RadialSpline& spline,
+                                IView1D src_offsets, IView1D dst_offsets, IView1D dst_edges,
+                                const ConvTP& tp, const RadialSpline& spline,
                                 bool compute_d_node_up, IView1D edge_pair) {
   conv_tp_scatter_bwd_impl<true>(d_node_up, d_sh, View2D(), d_edge_dr, d_msg, node_up, sh, View2D(),
-                                 edge_dist, edge_src, edge_dst, src_offsets, tp, &spline,
-                                 compute_d_node_up, edge_pair);
+                                 edge_dist, edge_src, edge_dst, src_offsets, dst_offsets, dst_edges,
+                                 tp, &spline, compute_d_node_up, edge_pair);
 }
 
 }  // namespace mace_polar

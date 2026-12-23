@@ -1,4 +1,5 @@
 #include "mace_polar/ops.hpp"
+#include "sym_coupled_cg.hpp"
 #include "mace_polar/gemm.hpp"
 
 #include <cmath>
@@ -324,6 +325,297 @@ struct SymBwdShmemFunctor {
   }
 };
 #endif
+
+template <int Lmax>
+struct SymCoupledFwdFunctor {
+  static constexpr int kP = (Lmax == 0) ? 13 : ((Lmax == 1) ? 29 : 49);
+  int C;
+  bool agnostic;
+  View2D g0, g1, g2, g3, o0, o1, o2, w;
+  IView1D species;
+
+  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
+    const int n = idx / C;
+    const int c = idx % C;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+
+    const Net x0 = g0(n, c);
+    const Net x1[3] = {g1(n * 3 + 0, c), g1(n * 3 + 1, c), g1(n * 3 + 2, c)};
+    const Net x2[5] = {g2(n * 5 + 0, c), g2(n * 5 + 1, c), g2(n * 5 + 2, c),
+                       g2(n * 5 + 3, c), g2(n * 5 + 4, c)};
+    const Net x3[7] = {g3(n * 7 + 0, c), g3(n * 7 + 1, c), g3(n * 7 + 2, c),
+                       g3(n * 7 + 3, c), g3(n * 7 + 4, c), g3(n * 7 + 5, c), g3(n * 7 + 6, c)};
+
+    const Net p00 = x0 * x0;
+    const Net p11 = x1[0] * x1[0] + x1[1] * x1[1] + x1[2] * x1[2];
+    const Net p22 = x2[0] * x2[0] + x2[1] * x2[1] + x2[2] * x2[2] + x2[3] * x2[3] + x2[4] * x2[4];
+    const Net p33 = x3[0] * x3[0] + x3[1] * x3[1] + x3[2] * x3[2] + x3[3] * x3[3] +
+                    x3[4] * x3[4] + x3[5] * x3[5] + x3[6] * x3[6];
+
+    Net p11_2[5], p13_2[5], p22_2[5], p33_2[5];
+    detail::cg_11_2(x1, x1, p11_2);
+    detail::cg_13_2(x1, x3, p13_2);
+    detail::cg_22_2(x2, x2, p22_2);
+    detail::cg_33_2(x3, x3, p33_2);
+
+    // l_out = 0 (13 weights)
+    {
+      const Net w0_0 = w(off + 0, c), w0_1 = w(off + 1, c), w0_2 = w(off + 2, c),
+                w0_3 = w(off + 3, c), w0_4 = w(off + 4, c), w0_5 = w(off + 5, c),
+                w0_6 = w(off + 6, c), w0_7 = w(off + 7, c), w0_8 = w(off + 8, c),
+                w0_9 = w(off + 9, c), w0_10 = w(off + 10, c), w0_11 = w(off + 11, c),
+                w0_12 = w(off + 12, c);
+      Net acc = x0 * (w0_0 + w0_1 * x0 + w0_5 * p00 + w0_6 * p11 + w0_7 * p22 + w0_8 * p33) +
+                w0_2 * p11 + w0_3 * p22 + w0_4 * p33;
+      for (int m = 0; m < 5; ++m) {
+        acc += x2[m] * (w0_9 * p11_2[m] + w0_10 * p13_2[m] + w0_11 * p22_2[m] + w0_12 * p33_2[m]);
+      }
+      o0(n, c) = acc;
+    }
+
+    if constexpr (Lmax >= 1) {
+      Net p12_1[3], p23_1[3];
+      detail::cg_12_1(x1, x2, p12_1);
+      detail::cg_23_1(x2, x3, p23_1);
+
+      // l_out = 1 (16 weights at off + 13..28)
+      {
+        const Net w1_0 = w(off + 13, c), w1_1 = w(off + 14, c), w1_2 = w(off + 15, c),
+                  w1_3 = w(off + 16, c), w1_4 = w(off + 17, c), w1_5 = w(off + 18, c),
+                  w1_6 = w(off + 19, c), w1_7 = w(off + 20, c), w1_8 = w(off + 21, c),
+                  w1_9 = w(off + 22, c), w1_10 = w(off + 23, c), w1_11 = w(off + 24, c),
+                  w1_12 = w(off + 25, c), w1_13 = w(off + 26, c), w1_14 = w(off + 27, c),
+                  w1_15 = w(off + 28, c);
+        const Net s_x1 = w1_0 + w1_1 * x0 + w1_4 * p00 + w1_7 * p11 + w1_9 * p22 + w1_11 * p33;
+        const Net s_12 = w1_2 + w1_5 * x0;
+        const Net s_23 = w1_3 + w1_6 * x0;
+        Net u2[5], u1[3], t1a[3], t1b[3], t1c[3];
+        for (int m = 0; m < 5; ++m) u2[m] = w1_8 * p11_2[m] + w1_13 * p22_2[m] + w1_15 * p33_2[m];
+        for (int m = 0; m < 3; ++m) u1[m] = w1_10 * p12_1[m] + w1_14 * p23_1[m];
+        detail::cg_23_1(u2, x3, t1a);
+        detail::cg_12_1(u1, x2, t1b);
+        detail::cg_12_1(x1, p33_2, t1c);
+        for (int m = 0; m < 3; ++m) {
+          o1(n * 3 + m, c) = s_x1 * x1[m] + s_12 * p12_1[m] + s_23 * p23_1[m] +
+                             t1a[m] + t1b[m] + w1_12 * t1c[m];
+        }
+      }
+
+      if constexpr (Lmax >= 2) {
+        // l_out = 2 (20 weights at off + 29..48)
+        const Net w2_0 = w(off + 29, c), w2_1 = w(off + 30, c), w2_2 = w(off + 31, c),
+                  w2_3 = w(off + 32, c), w2_4 = w(off + 33, c), w2_5 = w(off + 34, c),
+                  w2_6 = w(off + 35, c), w2_7 = w(off + 36, c), w2_8 = w(off + 37, c),
+                  w2_9 = w(off + 38, c), w2_10 = w(off + 39, c), w2_11 = w(off + 40, c),
+                  w2_12 = w(off + 41, c), w2_13 = w(off + 42, c), w2_14 = w(off + 43, c),
+                  w2_15 = w(off + 44, c), w2_16 = w(off + 45, c), w2_17 = w(off + 46, c),
+                  w2_18 = w(off + 47, c), w2_19 = w(off + 48, c);
+        const Net s_x2 = w2_0 + w2_1 * x0 + w2_6 * p00 + w2_11 * p11 + w2_16 * p22 + w2_17 * p33;
+        const Net s_11 = w2_2 + w2_7 * x0;
+        const Net s_13 = w2_3 + w2_8 * x0;
+        const Net s_22 = w2_4 + w2_9 * x0;
+        const Net s_33 = w2_5 + w2_10 * x0;
+        Net v1a[3], v1b[3], v2c[5], t2a[5], t2b[5], t2c[5];
+        for (int m = 0; m < 3; ++m) {
+          v1a[m] = w2_12 * p12_1[m] + w2_14 * p23_1[m];
+          v1b[m] = w2_13 * p12_1[m] + w2_18 * p23_1[m];
+        }
+        for (int m = 0; m < 5; ++m) v2c[m] = w2_15 * p13_2[m] + w2_19 * p33_2[m];
+        detail::cg_11_2(v1a, x1, t2a);
+        detail::cg_13_2(v1b, x3, t2b);
+        detail::cg_22_2(v2c, x2, t2c);
+        for (int m = 0; m < 5; ++m) {
+          o2(n * 5 + m, c) = s_x2 * x2[m] + s_11 * p11_2[m] + s_13 * p13_2[m] +
+                             s_22 * p22_2[m] + s_33 * p33_2[m] + t2a[m] + t2b[m] + t2c[m];
+        }
+      }
+    }
+  }
+};
+
+template <int Lmax>
+struct SymCoupledBwdFunctor {
+  static constexpr int kP = (Lmax == 0) ? 13 : ((Lmax == 1) ? 29 : 49);
+  int C;
+  bool agnostic;
+  View2D g0, g1, g2, g3, dg0, dg1, dg2, dg3, do0, do1, do2, w;
+  IView1D species;
+
+  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
+    const int n = idx / C;
+    const int c = idx % C;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+
+    const Net x0 = g0(n, c);
+    const Net x1[3] = {g1(n * 3 + 0, c), g1(n * 3 + 1, c), g1(n * 3 + 2, c)};
+    const Net x2[5] = {g2(n * 5 + 0, c), g2(n * 5 + 1, c), g2(n * 5 + 2, c),
+                       g2(n * 5 + 3, c), g2(n * 5 + 4, c)};
+    const Net x3[7] = {g3(n * 7 + 0, c), g3(n * 7 + 1, c), g3(n * 7 + 2, c),
+                       g3(n * 7 + 3, c), g3(n * 7 + 4, c), g3(n * 7 + 5, c), g3(n * 7 + 6, c)};
+
+    const Net p00 = x0 * x0;
+    const Net p11 = x1[0] * x1[0] + x1[1] * x1[1] + x1[2] * x1[2];
+    const Net p22 = x2[0] * x2[0] + x2[1] * x2[1] + x2[2] * x2[2] + x2[3] * x2[3] + x2[4] * x2[4];
+    const Net p33 = x3[0] * x3[0] + x3[1] * x3[1] + x3[2] * x3[2] + x3[3] * x3[3] +
+                    x3[4] * x3[4] + x3[5] * x3[5] + x3[6] * x3[6];
+
+    Net p11_2[5], p13_2[5], p22_2[5], p33_2[5];
+    detail::cg_11_2(x1, x1, p11_2);
+    detail::cg_13_2(x1, x3, p13_2);
+    detail::cg_22_2(x2, x2, p22_2);
+    detail::cg_33_2(x3, x3, p33_2);
+
+    Net dx0 = Net(0);
+    Net dx1[3] = {}, dx2[5] = {}, dx3[7] = {};
+    Net dp00 = Net(0), dp11 = Net(0), dp22 = Net(0), dp33 = Net(0);
+    Net dp11_2[5] = {}, dp13_2[5] = {}, dp22_2[5] = {}, dp33_2[5] = {};
+
+    // Backprop from l_out = 0
+    {
+      const Net go0 = do0(n, c);
+      const Net w0_0 = w(off + 0, c), w0_1 = w(off + 1, c), w0_2 = w(off + 2, c),
+                w0_3 = w(off + 3, c), w0_4 = w(off + 4, c), w0_5 = w(off + 5, c),
+                w0_6 = w(off + 6, c), w0_7 = w(off + 7, c), w0_8 = w(off + 8, c),
+                w0_9 = w(off + 9, c), w0_10 = w(off + 10, c), w0_11 = w(off + 11, c),
+                w0_12 = w(off + 12, c);
+      dx0 += go0 * (w0_0 + w0_5 * p00 + w0_6 * p11 + w0_7 * p22 + w0_8 * p33);
+      dp00 += go0 * (w0_1 + w0_5 * x0);
+      dp11 += go0 * (w0_2 + w0_6 * x0);
+      dp22 += go0 * (w0_3 + w0_7 * x0);
+      dp33 += go0 * (w0_4 + w0_8 * x0);
+      for (int m = 0; m < 5; ++m) {
+        dx2[m] += go0 * (w0_9 * p11_2[m] + w0_10 * p13_2[m] + w0_11 * p22_2[m] + w0_12 * p33_2[m]);
+        const Net gx2 = go0 * x2[m];
+        dp11_2[m] += w0_9 * gx2;
+        dp13_2[m] += w0_10 * gx2;
+        dp22_2[m] += w0_11 * gx2;
+        dp33_2[m] += w0_12 * gx2;
+      }
+    }
+
+    if constexpr (Lmax >= 1) {
+      Net p12_1[3], p23_1[3];
+      detail::cg_12_1(x1, x2, p12_1);
+      detail::cg_23_1(x2, x3, p23_1);
+      Net dp12_1[3] = {}, dp23_1[3] = {};
+
+      // Backprop from l_out = 1
+      {
+        const Net go1[3] = {do1(n * 3 + 0, c), do1(n * 3 + 1, c), do1(n * 3 + 2, c)};
+        const Net w1_0 = w(off + 13, c), w1_1 = w(off + 14, c), w1_2 = w(off + 15, c),
+                  w1_3 = w(off + 16, c), w1_4 = w(off + 17, c), w1_5 = w(off + 18, c),
+                  w1_6 = w(off + 19, c), w1_7 = w(off + 20, c), w1_8 = w(off + 21, c),
+                  w1_9 = w(off + 22, c), w1_10 = w(off + 23, c), w1_11 = w(off + 24, c),
+                  w1_12 = w(off + 25, c), w1_13 = w(off + 26, c), w1_14 = w(off + 27, c),
+                  w1_15 = w(off + 28, c);
+        const Net s_x1 = w1_0 + w1_1 * x0 + w1_4 * p00 + w1_7 * p11 + w1_9 * p22 + w1_11 * p33;
+        const Net s_12 = w1_2 + w1_5 * x0;
+        const Net s_23 = w1_3 + w1_6 * x0;
+        const Net d_sx1 = go1[0] * x1[0] + go1[1] * x1[1] + go1[2] * x1[2];
+        const Net d_s12 = go1[0] * p12_1[0] + go1[1] * p12_1[1] + go1[2] * p12_1[2];
+        const Net d_s23 = go1[0] * p23_1[0] + go1[1] * p23_1[1] + go1[2] * p23_1[2];
+        dx0 += d_sx1 * w1_1 + d_s12 * w1_5 + d_s23 * w1_6;
+        dp00 += d_sx1 * w1_4;
+        dp11 += d_sx1 * w1_7;
+        dp22 += d_sx1 * w1_9;
+        dp33 += d_sx1 * w1_11;
+        for (int m = 0; m < 3; ++m) {
+          dx1[m] += s_x1 * go1[m];
+          dp12_1[m] += s_12 * go1[m];
+          dp23_1[m] += s_23 * go1[m];
+        }
+        Net u2[5], u1[3], du2[5] = {}, du1[3] = {};
+        for (int m = 0; m < 5; ++m) u2[m] = w1_8 * p11_2[m] + w1_13 * p22_2[m] + w1_15 * p33_2[m];
+        for (int m = 0; m < 3; ++m) u1[m] = w1_10 * p12_1[m] + w1_14 * p23_1[m];
+        detail::cg_23_1_bwd(u2, x3, go1, du2, dx3);
+        detail::cg_12_1_bwd(u1, x2, go1, du1, dx2);
+        const Net g1w12[3] = {w1_12 * go1[0], w1_12 * go1[1], w1_12 * go1[2]};
+        detail::cg_12_1_bwd(x1, p33_2, g1w12, dx1, dp33_2);
+        for (int m = 0; m < 5; ++m) {
+          dp11_2[m] += w1_8 * du2[m];
+          dp22_2[m] += w1_13 * du2[m];
+          dp33_2[m] += w1_15 * du2[m];
+        }
+        for (int m = 0; m < 3; ++m) {
+          dp12_1[m] += w1_10 * du1[m];
+          dp23_1[m] += w1_14 * du1[m];
+        }
+      }
+
+      if constexpr (Lmax >= 2) {
+        // Backprop from l_out = 2
+        const Net go2[5] = {do2(n * 5 + 0, c), do2(n * 5 + 1, c), do2(n * 5 + 2, c),
+                            do2(n * 5 + 3, c), do2(n * 5 + 4, c)};
+        const Net w2_0 = w(off + 29, c), w2_1 = w(off + 30, c), w2_2 = w(off + 31, c),
+                  w2_3 = w(off + 32, c), w2_4 = w(off + 33, c), w2_5 = w(off + 34, c),
+                  w2_6 = w(off + 35, c), w2_7 = w(off + 36, c), w2_8 = w(off + 37, c),
+                  w2_9 = w(off + 38, c), w2_10 = w(off + 39, c), w2_11 = w(off + 40, c),
+                  w2_12 = w(off + 41, c), w2_13 = w(off + 42, c), w2_14 = w(off + 43, c),
+                  w2_15 = w(off + 44, c), w2_16 = w(off + 45, c), w2_17 = w(off + 46, c),
+                  w2_18 = w(off + 47, c), w2_19 = w(off + 48, c);
+        const Net s_x2 = w2_0 + w2_1 * x0 + w2_6 * p00 + w2_11 * p11 + w2_16 * p22 + w2_17 * p33;
+        const Net s_11 = w2_2 + w2_7 * x0;
+        const Net s_13 = w2_3 + w2_8 * x0;
+        const Net s_22 = w2_4 + w2_9 * x0;
+        const Net s_33 = w2_5 + w2_10 * x0;
+        Net d_sx2 = Net(0), d_s11 = Net(0), d_s13 = Net(0), d_s22 = Net(0), d_s33 = Net(0);
+        for (int m = 0; m < 5; ++m) {
+          d_sx2 += go2[m] * x2[m];
+          d_s11 += go2[m] * p11_2[m];
+          d_s13 += go2[m] * p13_2[m];
+          d_s22 += go2[m] * p22_2[m];
+          d_s33 += go2[m] * p33_2[m];
+          dx2[m] += s_x2 * go2[m];
+          dp11_2[m] += s_11 * go2[m];
+          dp13_2[m] += s_13 * go2[m];
+          dp22_2[m] += s_22 * go2[m];
+          dp33_2[m] += s_33 * go2[m];
+        }
+        dx0 += d_sx2 * w2_1 + d_s11 * w2_7 + d_s13 * w2_8 + d_s22 * w2_9 + d_s33 * w2_10;
+        dp00 += d_sx2 * w2_6;
+        dp11 += d_sx2 * w2_11;
+        dp22 += d_sx2 * w2_16;
+        dp33 += d_sx2 * w2_17;
+
+        Net v1a[3], v1b[3], v2c[5], dv1a[3] = {}, dv1b[3] = {}, dv2c[5] = {};
+        for (int m = 0; m < 3; ++m) {
+          v1a[m] = w2_12 * p12_1[m] + w2_14 * p23_1[m];
+          v1b[m] = w2_13 * p12_1[m] + w2_18 * p23_1[m];
+        }
+        for (int m = 0; m < 5; ++m) v2c[m] = w2_15 * p13_2[m] + w2_19 * p33_2[m];
+        detail::cg_11_2_bwd(v1a, x1, go2, dv1a, dx1);
+        detail::cg_13_2_bwd(v1b, x3, go2, dv1b, dx3);
+        detail::cg_22_2_bwd(v2c, x2, go2, dv2c, dx2);
+        for (int m = 0; m < 3; ++m) {
+          dp12_1[m] += w2_12 * dv1a[m] + w2_13 * dv1b[m];
+          dp23_1[m] += w2_14 * dv1a[m] + w2_18 * dv1b[m];
+        }
+        for (int m = 0; m < 5; ++m) {
+          dp13_2[m] += w2_15 * dv2c[m];
+          dp33_2[m] += w2_19 * dv2c[m];
+        }
+      }
+
+      detail::cg_12_1_bwd(x1, x2, dp12_1, dx1, dx2);
+      detail::cg_23_1_bwd(x2, x3, dp23_1, dx2, dx3);
+    }
+
+    // Backprop through shared nu=2 intermediates
+    dx0 += Net(2) * x0 * dp00;
+    for (int m = 0; m < 3; ++m) dx1[m] += Net(2) * x1[m] * dp11;
+    for (int m = 0; m < 5; ++m) dx2[m] += Net(2) * x2[m] * dp22;
+    for (int m = 0; m < 7; ++m) dx3[m] += Net(2) * x3[m] * dp33;
+    detail::cg_11_2_sym_bwd(x1, dp11_2, dx1);
+    detail::cg_13_2_bwd(x1, x3, dp13_2, dx1, dx3);
+    detail::cg_22_2_sym_bwd(x2, dp22_2, dx2);
+    detail::cg_33_2_sym_bwd(x3, dp33_2, dx3);
+
+    dg0(n, c) = dx0;
+    for (int m = 0; m < 3; ++m) dg1(n * 3 + m, c) = dx1[m];
+    for (int m = 0; m < 5; ++m) dg2(n * 5 + m, c) = dx2[m];
+    for (int m = 0; m < 7; ++m) dg3(n * 7 + m, c) = dx3[m];
+  }
+};
 
 }  // namespace
 
@@ -869,6 +1161,25 @@ void sym_contraction_fwd(IrrepTensor& out, const IrrepTensor& msg, IView1D speci
   const int N = msg.n_nodes;
   if (N == 0) return;
 
+  if (pb.has_coupled_basis) {
+    const int C = pb.coupled_C;
+    auto g0 = msg.groups[0], g1 = msg.groups[1], g2 = msg.groups[2], g3 = msg.groups[3];
+    auto o0 = out.groups[0];
+    auto o1 = (pb.coupled_lmax_out >= 1) ? out.groups[1] : o0;
+    auto o2 = (pb.coupled_lmax_out >= 2) ? out.groups[2] : o0;
+    if (pb.coupled_lmax_out == 0) {
+      Kokkos::parallel_for("mp::sym_cb_fwd0", RangePolicy(0, N * C),
+                           SymCoupledFwdFunctor<0>{C, pb.coupled_agnostic, g0, g1, g2, g3, o0, o1, o2, pb.coupled_w, species});
+    } else if (pb.coupled_lmax_out == 1) {
+      Kokkos::parallel_for("mp::sym_cb_fwd1", RangePolicy(0, N * C),
+                           SymCoupledFwdFunctor<1>{C, pb.coupled_agnostic, g0, g1, g2, g3, o0, o1, o2, pb.coupled_w, species});
+    } else {
+      Kokkos::parallel_for("mp::sym_cb_fwd2", RangePolicy(0, N * C),
+                           SymCoupledFwdFunctor<2>{C, pb.coupled_agnostic, g0, g1, g2, g3, o0, o1, o2, pb.coupled_w, species});
+    }
+    return;
+  }
+
   const int n_groups = msg.spec.num_groups();
   if (n_groups < 1 || n_groups > 4)
     throw std::runtime_error("sym_contraction supports lmax in 0..3 (1..4 groups)");
@@ -953,8 +1264,29 @@ void sym_contraction_fwd(IrrepTensor& out, const IrrepTensor& msg, IView1D speci
 void sym_contraction_bwd(IrrepTensor& d_msg, const IrrepTensor& d_out, const IrrepTensor& msg,
                          IView1D species, const ProductBasisBlock& pb) {
   const int N = msg.n_nodes;
-  for (auto& g : d_msg.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
   if (N == 0) return;
+
+  if (pb.has_coupled_basis) {
+    const int C = pb.coupled_C;
+    auto g0 = msg.groups[0], g1 = msg.groups[1], g2 = msg.groups[2], g3 = msg.groups[3];
+    auto dg0 = d_msg.groups[0], dg1 = d_msg.groups[1], dg2 = d_msg.groups[2], dg3 = d_msg.groups[3];
+    auto do0 = d_out.groups[0];
+    auto do1 = (pb.coupled_lmax_out >= 1) ? d_out.groups[1] : do0;
+    auto do2 = (pb.coupled_lmax_out >= 2) ? d_out.groups[2] : do0;
+    if (pb.coupled_lmax_out == 0) {
+      Kokkos::parallel_for("mp::sym_cb_bwd0", RangePolicy(0, N * C),
+                           SymCoupledBwdFunctor<0>{C, pb.coupled_agnostic, g0, g1, g2, g3, dg0, dg1, dg2, dg3, do0, do1, do2, pb.coupled_w, species});
+    } else if (pb.coupled_lmax_out == 1) {
+      Kokkos::parallel_for("mp::sym_cb_bwd1", RangePolicy(0, N * C),
+                           SymCoupledBwdFunctor<1>{C, pb.coupled_agnostic, g0, g1, g2, g3, dg0, dg1, dg2, dg3, do0, do1, do2, pb.coupled_w, species});
+    } else {
+      Kokkos::parallel_for("mp::sym_cb_bwd2", RangePolicy(0, N * C),
+                           SymCoupledBwdFunctor<2>{C, pb.coupled_agnostic, g0, g1, g2, g3, dg0, dg1, dg2, dg3, do0, do1, do2, pb.coupled_w, species});
+    }
+    return;
+  }
+
+  for (auto& g : d_msg.groups) Kokkos::deep_copy(ExecSpace(), g, Net(0));
 
   const int n_groups = msg.spec.num_groups();
   auto g0 = msg.groups[0];
@@ -1078,5 +1410,296 @@ void add_irrep_tensors(IrrepTensor& dst, const IrrepTensor& src) {
         });
   }
 }
+
+template <int Lmax>
+struct SymCoupledFwdFunctor {
+  static constexpr int kP = (Lmax == 0) ? 13 : ((Lmax == 1) ? 29 : 49);
+  int C;
+  bool agnostic;
+  View2D g0, g1, g2, g3, o0, o1, o2, w;
+  IView1D species;
+
+  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
+    const int n = idx / C;
+    const int c = idx % C;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+
+    const Net x0 = g0(n, c);
+    const Net x1[3] = {g1(n * 3 + 0, c), g1(n * 3 + 1, c), g1(n * 3 + 2, c)};
+    const Net x2[5] = {g2(n * 5 + 0, c), g2(n * 5 + 1, c), g2(n * 5 + 2, c),
+                       g2(n * 5 + 3, c), g2(n * 5 + 4, c)};
+    const Net x3[7] = {g3(n * 7 + 0, c), g3(n * 7 + 1, c), g3(n * 7 + 2, c),
+                       g3(n * 7 + 3, c), g3(n * 7 + 4, c), g3(n * 7 + 5, c), g3(n * 7 + 6, c)};
+
+    const Net p00 = x0 * x0;
+    const Net p11 = x1[0] * x1[0] + x1[1] * x1[1] + x1[2] * x1[2];
+    const Net p22 = x2[0] * x2[0] + x2[1] * x2[1] + x2[2] * x2[2] + x2[3] * x2[3] + x2[4] * x2[4];
+    const Net p33 = x3[0] * x3[0] + x3[1] * x3[1] + x3[2] * x3[2] + x3[3] * x3[3] +
+                    x3[4] * x3[4] + x3[5] * x3[5] + x3[6] * x3[6];
+
+    Net p11_2[5], p13_2[5], p22_2[5], p33_2[5];
+    detail::cg_11_2(x1, x1, p11_2);
+    detail::cg_13_2(x1, x3, p13_2);
+    detail::cg_22_2(x2, x2, p22_2);
+    detail::cg_33_2(x3, x3, p33_2);
+
+    // l_out = 0 (13 weights)
+    {
+      const Net w0_0 = w(off + 0, c), w0_1 = w(off + 1, c), w0_2 = w(off + 2, c),
+                w0_3 = w(off + 3, c), w0_4 = w(off + 4, c), w0_5 = w(off + 5, c),
+                w0_6 = w(off + 6, c), w0_7 = w(off + 7, c), w0_8 = w(off + 8, c),
+                w0_9 = w(off + 9, c), w0_10 = w(off + 10, c), w0_11 = w(off + 11, c),
+                w0_12 = w(off + 12, c);
+      Net acc = x0 * (w0_0 + w0_1 * x0 + w0_5 * p00 + w0_6 * p11 + w0_7 * p22 + w0_8 * p33) +
+                w0_2 * p11 + w0_3 * p22 + w0_4 * p33;
+      for (int m = 0; m < 5; ++m) {
+        acc += x2[m] * (w0_9 * p11_2[m] + w0_10 * p13_2[m] + w0_11 * p22_2[m] + w0_12 * p33_2[m]);
+      }
+      o0(n, c) = acc;
+    }
+
+    if constexpr (Lmax >= 1) {
+      Net p12_1[3], p23_1[3];
+      detail::cg_12_1(x1, x2, p12_1);
+      detail::cg_23_1(x2, x3, p23_1);
+
+      // l_out = 1 (16 weights at off + 13..28)
+      {
+        const Net w1_0 = w(off + 13, c), w1_1 = w(off + 14, c), w1_2 = w(off + 15, c),
+                  w1_3 = w(off + 16, c), w1_4 = w(off + 17, c), w1_5 = w(off + 18, c),
+                  w1_6 = w(off + 19, c), w1_7 = w(off + 20, c), w1_8 = w(off + 21, c),
+                  w1_9 = w(off + 22, c), w1_10 = w(off + 23, c), w1_11 = w(off + 24, c),
+                  w1_12 = w(off + 25, c), w1_13 = w(off + 26, c), w1_14 = w(off + 27, c),
+                  w1_15 = w(off + 28, c);
+        const Net s_x1 = w1_0 + w1_1 * x0 + w1_4 * p00 + w1_7 * p11 + w1_9 * p22 + w1_11 * p33;
+        const Net s_12 = w1_2 + w1_5 * x0;
+        const Net s_23 = w1_3 + w1_6 * x0;
+        Net u2[5], u1[3], t1a[3], t1b[3], t1c[3];
+        for (int m = 0; m < 5; ++m) u2[m] = w1_8 * p11_2[m] + w1_13 * p22_2[m] + w1_15 * p33_2[m];
+        for (int m = 0; m < 3; ++m) u1[m] = w1_10 * p12_1[m] + w1_14 * p23_1[m];
+        detail::cg_23_1(u2, x3, t1a);
+        detail::cg_12_1(u1, x2, t1b);
+        detail::cg_12_1(x1, p33_2, t1c);
+        for (int m = 0; m < 3; ++m) {
+          o1(n * 3 + m, c) = s_x1 * x1[m] + s_12 * p12_1[m] + s_23 * p23_1[m] +
+                             t1a[m] + t1b[m] + w1_12 * t1c[m];
+        }
+      }
+
+      if constexpr (Lmax >= 2) {
+        // l_out = 2 (20 weights at off + 29..48)
+        const Net w2_0 = w(off + 29, c), w2_1 = w(off + 30, c), w2_2 = w(off + 31, c),
+                  w2_3 = w(off + 32, c), w2_4 = w(off + 33, c), w2_5 = w(off + 34, c),
+                  w2_6 = w(off + 35, c), w2_7 = w(off + 36, c), w2_8 = w(off + 37, c),
+                  w2_9 = w(off + 38, c), w2_10 = w(off + 39, c), w2_11 = w(off + 40, c),
+                  w2_12 = w(off + 41, c), w2_13 = w(off + 42, c), w2_14 = w(off + 43, c),
+                  w2_15 = w(off + 44, c), w2_16 = w(off + 45, c), w2_17 = w(off + 46, c),
+                  w2_18 = w(off + 47, c), w2_19 = w(off + 48, c);
+        const Net s_x2 = w2_0 + w2_1 * x0 + w2_6 * p00 + w2_11 * p11 + w2_16 * p22 + w2_17 * p33;
+        const Net s_11 = w2_2 + w2_7 * x0;
+        const Net s_13 = w2_3 + w2_8 * x0;
+        const Net s_22 = w2_4 + w2_9 * x0;
+        const Net s_33 = w2_5 + w2_10 * x0;
+        Net v1a[3], v1b[3], v2c[5], t2a[5], t2b[5], t2c[5];
+        for (int m = 0; m < 3; ++m) {
+          v1a[m] = w2_12 * p12_1[m] + w2_14 * p23_1[m];
+          v1b[m] = w2_13 * p12_1[m] + w2_18 * p23_1[m];
+        }
+        for (int m = 0; m < 5; ++m) v2c[m] = w2_15 * p13_2[m] + w2_19 * p33_2[m];
+        detail::cg_11_2(v1a, x1, t2a);
+        detail::cg_13_2(v1b, x3, t2b);
+        detail::cg_22_2(v2c, x2, t2c);
+        for (int m = 0; m < 5; ++m) {
+          o2(n * 5 + m, c) = s_x2 * x2[m] + s_11 * p11_2[m] + s_13 * p13_2[m] +
+                             s_22 * p22_2[m] + s_33 * p33_2[m] + t2a[m] + t2b[m] + t2c[m];
+        }
+      }
+    }
+  }
+};
+
+template <int Lmax>
+struct SymCoupledBwdFunctor {
+  static constexpr int kP = (Lmax == 0) ? 13 : ((Lmax == 1) ? 29 : 49);
+  int C;
+  bool agnostic;
+  View2D g0, g1, g2, g3, dg0, dg1, dg2, dg3, do0, do1, do2, w;
+  IView1D species;
+
+  KOKKOS_INLINE_FUNCTION void operator()(const int idx) const {
+    const int n = idx / C;
+    const int c = idx % C;
+    const int off = (agnostic ? 0 : species(n)) * kP;
+
+    const Net x0 = g0(n, c);
+    const Net x1[3] = {g1(n * 3 + 0, c), g1(n * 3 + 1, c), g1(n * 3 + 2, c)};
+    const Net x2[5] = {g2(n * 5 + 0, c), g2(n * 5 + 1, c), g2(n * 5 + 2, c),
+                       g2(n * 5 + 3, c), g2(n * 5 + 4, c)};
+    const Net x3[7] = {g3(n * 7 + 0, c), g3(n * 7 + 1, c), g3(n * 7 + 2, c),
+                       g3(n * 7 + 3, c), g3(n * 7 + 4, c), g3(n * 7 + 5, c), g3(n * 7 + 6, c)};
+
+    const Net p00 = x0 * x0;
+    const Net p11 = x1[0] * x1[0] + x1[1] * x1[1] + x1[2] * x1[2];
+    const Net p22 = x2[0] * x2[0] + x2[1] * x2[1] + x2[2] * x2[2] + x2[3] * x2[3] + x2[4] * x2[4];
+    const Net p33 = x3[0] * x3[0] + x3[1] * x3[1] + x3[2] * x3[2] + x3[3] * x3[3] +
+                    x3[4] * x3[4] + x3[5] * x3[5] + x3[6] * x3[6];
+
+    Net p11_2[5], p13_2[5], p22_2[5], p33_2[5];
+    detail::cg_11_2(x1, x1, p11_2);
+    detail::cg_13_2(x1, x3, p13_2);
+    detail::cg_22_2(x2, x2, p22_2);
+    detail::cg_33_2(x3, x3, p33_2);
+
+    Net dx0 = Net(0);
+    Net dx1[3] = {}, dx2[5] = {}, dx3[7] = {};
+    Net dp00 = Net(0), dp11 = Net(0), dp22 = Net(0), dp33 = Net(0);
+    Net dp11_2[5] = {}, dp13_2[5] = {}, dp22_2[5] = {}, dp33_2[5] = {};
+
+    // Backprop from l_out = 0
+    {
+      const Net go0 = do0(n, c);
+      const Net w0_0 = w(off + 0, c), w0_1 = w(off + 1, c), w0_2 = w(off + 2, c),
+                w0_3 = w(off + 3, c), w0_4 = w(off + 4, c), w0_5 = w(off + 5, c),
+                w0_6 = w(off + 6, c), w0_7 = w(off + 7, c), w0_8 = w(off + 8, c),
+                w0_9 = w(off + 9, c), w0_10 = w(off + 10, c), w0_11 = w(off + 11, c),
+                w0_12 = w(off + 12, c);
+      dx0 += go0 * (w0_0 + w0_5 * p00 + w0_6 * p11 + w0_7 * p22 + w0_8 * p33);
+      dp00 += go0 * (w0_1 + w0_5 * x0);
+      dp11 += go0 * (w0_2 + w0_6 * x0);
+      dp22 += go0 * (w0_3 + w0_7 * x0);
+      dp33 += go0 * (w0_4 + w0_8 * x0);
+      for (int m = 0; m < 5; ++m) {
+        dx2[m] += go0 * (w0_9 * p11_2[m] + w0_10 * p13_2[m] + w0_11 * p22_2[m] + w0_12 * p33_2[m]);
+        const Net gx2 = go0 * x2[m];
+        dp11_2[m] += w0_9 * gx2;
+        dp13_2[m] += w0_10 * gx2;
+        dp22_2[m] += w0_11 * gx2;
+        dp33_2[m] += w0_12 * gx2;
+      }
+    }
+
+    if constexpr (Lmax >= 1) {
+      Net p12_1[3], p23_1[3];
+      detail::cg_12_1(x1, x2, p12_1);
+      detail::cg_23_1(x2, x3, p23_1);
+      Net dp12_1[3] = {}, dp23_1[3] = {};
+
+      // Backprop from l_out = 1
+      {
+        const Net go1[3] = {do1(n * 3 + 0, c), do1(n * 3 + 1, c), do1(n * 3 + 2, c)};
+        const Net w1_0 = w(off + 13, c), w1_1 = w(off + 14, c), w1_2 = w(off + 15, c),
+                  w1_3 = w(off + 16, c), w1_4 = w(off + 17, c), w1_5 = w(off + 18, c),
+                  w1_6 = w(off + 19, c), w1_7 = w(off + 20, c), w1_8 = w(off + 21, c),
+                  w1_9 = w(off + 22, c), w1_10 = w(off + 23, c), w1_11 = w(off + 24, c),
+                  w1_12 = w(off + 25, c), w1_13 = w(off + 26, c), w1_14 = w(off + 27, c),
+                  w1_15 = w(off + 28, c);
+        const Net s_x1 = w1_0 + w1_1 * x0 + w1_4 * p00 + w1_7 * p11 + w1_9 * p22 + w1_11 * p33;
+        const Net s_12 = w1_2 + w1_5 * x0;
+        const Net s_23 = w1_3 + w1_6 * x0;
+        const Net d_sx1 = go1[0] * x1[0] + go1[1] * x1[1] + go1[2] * x1[2];
+        const Net d_s12 = go1[0] * p12_1[0] + go1[1] * p12_1[1] + go1[2] * p12_1[2];
+        const Net d_s23 = go1[0] * p23_1[0] + go1[1] * p23_1[1] + go1[2] * p23_1[2];
+        dx0 += d_sx1 * w1_1 + d_s12 * w1_5 + d_s23 * w1_6;
+        dp00 += d_sx1 * w1_4;
+        dp11 += d_sx1 * w1_7;
+        dp22 += d_sx1 * w1_9;
+        dp33 += d_sx1 * w1_11;
+        for (int m = 0; m < 3; ++m) {
+          dx1[m] += s_x1 * go1[m];
+          dp12_1[m] += s_12 * go1[m];
+          dp23_1[m] += s_23 * go1[m];
+        }
+        Net u2[5], u1[3], du2[5] = {}, du1[3] = {};
+        for (int m = 0; m < 5; ++m) u2[m] = w1_8 * p11_2[m] + w1_13 * p22_2[m] + w1_15 * p33_2[m];
+        for (int m = 0; m < 3; ++m) u1[m] = w1_10 * p12_1[m] + w1_14 * p23_1[m];
+        detail::cg_23_1_bwd(u2, x3, go1, du2, dx3);
+        detail::cg_12_1_bwd(u1, x2, go1, du1, dx2);
+        const Net g1w12[3] = {w1_12 * go1[0], w1_12 * go1[1], w1_12 * go1[2]};
+        detail::cg_12_1_bwd(x1, p33_2, g1w12, dx1, dp33_2);
+        for (int m = 0; m < 5; ++m) {
+          dp11_2[m] += w1_8 * du2[m];
+          dp22_2[m] += w1_13 * du2[m];
+          dp33_2[m] += w1_15 * du2[m];
+        }
+        for (int m = 0; m < 3; ++m) {
+          dp12_1[m] += w1_10 * du1[m];
+          dp23_1[m] += w1_14 * du1[m];
+        }
+      }
+
+      if constexpr (Lmax >= 2) {
+        // Backprop from l_out = 2
+        const Net go2[5] = {do2(n * 5 + 0, c), do2(n * 5 + 1, c), do2(n * 5 + 2, c),
+                            do2(n * 5 + 3, c), do2(n * 5 + 4, c)};
+        const Net w2_0 = w(off + 29, c), w2_1 = w(off + 30, c), w2_2 = w(off + 31, c),
+                  w2_3 = w(off + 32, c), w2_4 = w(off + 33, c), w2_5 = w(off + 34, c),
+                  w2_6 = w(off + 35, c), w2_7 = w(off + 36, c), w2_8 = w(off + 37, c),
+                  w2_9 = w(off + 38, c), w2_10 = w(off + 39, c), w2_11 = w(off + 40, c),
+                  w2_12 = w(off + 41, c), w2_13 = w(off + 42, c), w2_14 = w(off + 43, c),
+                  w2_15 = w(off + 44, c), w2_16 = w(off + 45, c), w2_17 = w(off + 46, c),
+                  w2_18 = w(off + 47, c), w2_19 = w(off + 48, c);
+        const Net s_x2 = w2_0 + w2_1 * x0 + w2_6 * p00 + w2_11 * p11 + w2_16 * p22 + w2_17 * p33;
+        const Net s_11 = w2_2 + w2_7 * x0;
+        const Net s_13 = w2_3 + w2_8 * x0;
+        const Net s_22 = w2_4 + w2_9 * x0;
+        const Net s_33 = w2_5 + w2_10 * x0;
+        Net d_sx2 = Net(0), d_s11 = Net(0), d_s13 = Net(0), d_s22 = Net(0), d_s33 = Net(0);
+        for (int m = 0; m < 5; ++m) {
+          d_sx2 += go2[m] * x2[m];
+          d_s11 += go2[m] * p11_2[m];
+          d_s13 += go2[m] * p13_2[m];
+          d_s22 += go2[m] * p22_2[m];
+          d_s33 += go2[m] * p33_2[m];
+          dx2[m] += s_x2 * go2[m];
+          dp11_2[m] += s_11 * go2[m];
+          dp13_2[m] += s_13 * go2[m];
+          dp22_2[m] += s_22 * go2[m];
+          dp33_2[m] += s_33 * go2[m];
+        }
+        dx0 += d_sx2 * w2_1 + d_s11 * w2_7 + d_s13 * w2_8 + d_s22 * w2_9 + d_s33 * w2_10;
+        dp00 += d_sx2 * w2_6;
+        dp11 += d_sx2 * w2_11;
+        dp22 += d_sx2 * w2_16;
+        dp33 += d_sx2 * w2_17;
+
+        Net v1a[3], v1b[3], v2c[5], dv1a[3] = {}, dv1b[3] = {}, dv2c[5] = {};
+        for (int m = 0; m < 3; ++m) {
+          v1a[m] = w2_12 * p12_1[m] + w2_14 * p23_1[m];
+          v1b[m] = w2_13 * p12_1[m] + w2_18 * p23_1[m];
+        }
+        for (int m = 0; m < 5; ++m) v2c[m] = w2_15 * p13_2[m] + w2_19 * p33_2[m];
+        detail::cg_11_2_bwd(v1a, x1, go2, dv1a, dx1);
+        detail::cg_13_2_bwd(v1b, x3, go2, dv1b, dx3);
+        detail::cg_22_2_bwd(v2c, x2, go2, dv2c, dx2);
+        for (int m = 0; m < 3; ++m) {
+          dp12_1[m] += w2_12 * dv1a[m] + w2_13 * dv1b[m];
+          dp23_1[m] += w2_14 * dv1a[m] + w2_18 * dv1b[m];
+        }
+        for (int m = 0; m < 5; ++m) {
+          dp13_2[m] += w2_15 * dv2c[m];
+          dp33_2[m] += w2_19 * dv2c[m];
+        }
+      }
+
+      detail::cg_12_1_bwd(x1, x2, dp12_1, dx1, dx2);
+      detail::cg_23_1_bwd(x2, x3, dp23_1, dx2, dx3);
+    }
+
+    // Backprop through shared nu=2 intermediates
+    dx0 += Net(2) * x0 * dp00;
+    for (int m = 0; m < 3; ++m) dx1[m] += Net(2) * x1[m] * dp11;
+    for (int m = 0; m < 5; ++m) dx2[m] += Net(2) * x2[m] * dp22;
+    for (int m = 0; m < 7; ++m) dx3[m] += Net(2) * x3[m] * dp33;
+    detail::cg_11_2_sym_bwd(x1, dp11_2, dx1);
+    detail::cg_13_2_bwd(x1, x3, dp13_2, dx1, dx3);
+    detail::cg_22_2_sym_bwd(x2, dp22_2, dx2);
+    detail::cg_33_2_sym_bwd(x3, dp33_2, dx3);
+
+    dg0(n, c) = dx0;
+    for (int m = 0; m < 3; ++m) dg1(n * 3 + m, c) = dx1[m];
+    for (int m = 0; m < 5; ++m) dg2(n * 5 + m, c) = dx2[m];
+    for (int m = 0; m < 7; ++m) dg3(n * 7 + m, c) = dx3[m];
+  }
+};
 
 }  // namespace mace_polar

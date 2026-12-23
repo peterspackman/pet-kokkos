@@ -101,10 +101,11 @@ void conv_tp_scatter_fwd_spline(IrrepTensor& msg, const IrrepTensor& node_up, Vi
                                 IView1D dst_edges, const ConvTP& tp, const RadialSpline& spline,
                                 IView1D edge_pair = IView1D());
 
-// VJP of conv_tp_scatter_fwd (Zero-Atomic CSR for d_node_up via src_offsets!):
+// VJP of conv_tp_scatter_fwd (DST-centric tiled GPU + zero-atomic CSR CPU):
 void conv_tp_scatter_bwd(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w,
                          const IrrepTensor& d_msg, const IrrepTensor& node_up, View2D sh,
                          View2D tp_w, IView1D edge_src, IView1D edge_dst, IView1D src_offsets,
+                         IView1D dst_offsets, IView1D dst_edges,
                          const ConvTP& tp, bool compute_d_node_up = true);
 
 // Fused spline VJP: computes d_node_up (if requested), accumulates d_sh and d_edge_dr (dE/dr)
@@ -112,7 +113,8 @@ void conv_tp_scatter_bwd(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w,
 void conv_tp_scatter_bwd_spline(IrrepTensor& d_node_up, View2D d_sh, RView1D d_edge_dr,
                                 const IrrepTensor& d_msg, const IrrepTensor& node_up, View2D sh,
                                 RView1D edge_dist, IView1D edge_src, IView1D edge_dst,
-                                IView1D src_offsets, const ConvTP& tp, const RadialSpline& spline,
+                                IView1D src_offsets, IView1D dst_offsets, IView1D dst_edges,
+                                const ConvTP& tp, const RadialSpline& spline,
                                 bool compute_d_node_up = true, IView1D edge_pair = IView1D());
 
 // --- Symmetric Contraction (Agnostic or Species-Indexed, nu = 1..3) ----------

@@ -149,6 +149,9 @@ if(NOT MSVC)
     target_compile_options(mace_polar_warnings INTERFACE
         -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare)
 endif()
+if(MACE_POLAR_BACKEND STREQUAL "hip")
+    target_compile_options(mace_polar_warnings INTERFACE -munsafe-fp-atomics)
+endif()
 
 add_subdirectory(src)
 
