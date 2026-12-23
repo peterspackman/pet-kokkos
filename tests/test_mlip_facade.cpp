@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,7 @@
 
 #if defined(MLIP_HAVE_MACE)
 #include "mace_polar/calculator.hpp"
+#include "mace_polar/gemm.hpp"
 #endif
 
 namespace {
@@ -97,6 +99,23 @@ int main(int argc, char** argv) {
   }
 
   const std::vector<mlip::System> batch = {make_water_molecule(), make_periodic_water_box()};
+
+  // 1b. Verify shared mlip::write_extxyz / mlip::read_extxyz round-trip
+  {
+    std::ostringstream oss;
+    mlip::write_extxyz(oss, batch[1]);
+    std::istringstream iss(oss.str());
+    const auto frames = mlip::read_extxyz(iss);
+    check_true(frames.size() == 1, "extxyz round-trip frame count");
+    if (frames.size() == 1) {
+      check_true(frames[0].n_atoms == batch[1].n_atoms, "extxyz round-trip n_atoms");
+      check_true(frames[0].atomic_numbers == batch[1].atomic_numbers, "extxyz round-trip Z");
+      check_true(frames[0].pbc == batch[1].pbc, "extxyz round-trip pbc");
+      for (int i = 0; i < 9; ++i) check_near(frames[0].cell[i], batch[1].cell[i], 1e-10, "extxyz cell");
+      for (std::size_t i = 0; i < batch[1].positions.size(); ++i)
+        check_near(frames[0].positions[i], batch[1].positions[i], 1e-10, "extxyz pos");
+    }
+  }
 
 #if defined(MLIP_HAVE_PET)
   {
@@ -259,9 +278,98 @@ int main(int argc, char** argv) {
           check_near(h_f(i, d), res.forces[i * 3 + d], tol, "MACE device force");
         }
       }
+      check_true(!calc.workspace_breakdown().empty(), "MACE workspace_breakdown non-empty");
+#if defined(MLIP_HAVE_PET)
+      if (expected_arch == mlip::Architecture::MACE) {
+        mlip::Options d3_opts;
+        mlip::D3Options d3;
+        d3.functional = "pbe";
+        d3.damping = "bj";
+        d3.atm = true;
+        d3_opts.d3 = d3;
+        mlip::Calculator calc_d3(prefix, d3_opts);
+        const auto res_d3 = calc_d3.compute(batch, true);
+        auto dg_d3 = calc_d3.stage(batch);
+        const auto dr_d3 = calc_d3.compute_device(dg_d3, true);
+        auto h_ed3 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dr_d3.energy);
+        auto h_fd3 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dr_d3.forces);
+        auto h_dsd3 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dr_d3.dEdstrain);
+        for (int b = 0; b < 2; ++b) {
+          check_true(res_d3.energy[b] < res.energy[b], "MACE+D3 lowers energy");
+          check_near(h_ed3(b), res_d3.energy[b], tol, "MACE+D3 device E parity");
+          for (int k = 0; k < 6; ++k)
+            check_near(h_dsd3(b, k), res_d3.dEdstrain[b * 6 + k], tol, "MACE+D3 device dEdstrain");
+        }
+        for (int i = 0; i < dg_d3.Ntot; ++i)
+          for (int d = 0; d < 3; ++d)
+            check_near(h_fd3(i, d), res_d3.forces[i * 3 + d], tol, "MACE+D3 device force");
+      }
+#endif
       calc.release_workspace();
       check_true(calc.workspace_bytes() == 0, "MACE release_workspace frees memory");
     }
+  }
+#endif
+
+#if defined(MLIP_HAVE_MACE)
+  // 2b. Verify mace_polar::gemm Native vs BF16 vs FP16 on NT/NN and beta=0/1
+  {
+    auto test_gemm_case = [&](int M, int N, int K, bool transB, double beta) {
+      mace_polar::View2D A("g:A", M, K);
+      mace_polar::View2D B("g:B", transB ? N : K, transB ? K : N);
+      mace_polar::View2D C0("g:C0", M, N), Cref("g:Cref", M, N), Cbf("g:Cbf", M, N), Cfp("g:Cfp", M, N);
+      auto hA = Kokkos::create_mirror_view(A);
+      auto hB = Kokkos::create_mirror_view(B);
+      auto hC0 = Kokkos::create_mirror_view(C0);
+      for (int i = 0; i < M; ++i)
+        for (int k = 0; k < K; ++k) hA(i, k) = static_cast<mace_polar::Net>(0.01 * std::sin(i * 1.7 + k * 0.3));
+      for (int i = 0; i < static_cast<int>(B.extent(0)); ++i)
+        for (int j = 0; j < static_cast<int>(B.extent(1)); ++j)
+          hB(i, j) = static_cast<mace_polar::Net>(0.01 * std::cos(i * 0.9 - j * 1.1));
+      for (int i = 0; i < M; ++i)
+        for (int j = 0; j < N; ++j) hC0(i, j) = static_cast<mace_polar::Net>(0.02 * std::sin(i * 0.5 + j * 0.7));
+      Kokkos::deep_copy(A, hA);
+      Kokkos::deep_copy(B, hB);
+      Kokkos::deep_copy(C0, hC0);
+      Kokkos::deep_copy(Cref, C0);
+      Kokkos::deep_copy(Cbf, C0);
+      Kokkos::deep_copy(Cfp, C0);
+      {
+        mace_polar::ScopedGemmMode g(mace_polar::GemmMode::Native);
+        mace_polar::gemm(Cref, A, B, mace_polar::Net(1), mace_polar::Net(beta), false, transB);
+      }
+      {
+        mace_polar::ScopedGemmMode g(mace_polar::GemmMode::BF16);
+        mace_polar::gemm(Cbf, A, B, mace_polar::Net(1), mace_polar::Net(beta), false, transB);
+      }
+      {
+        mace_polar::ScopedGemmMode g(mace_polar::GemmMode::FP16);
+        mace_polar::gemm(Cfp, A, B, mace_polar::Net(1), mace_polar::Net(beta), false, transB);
+      }
+      auto hRef = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Cref);
+      auto hBf = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Cbf);
+      auto hFp = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Cfp);
+      double max_bf = 0.0, max_fp = 0.0, max_ref = 0.0;
+      for (int i = 0; i < M; ++i) {
+        for (int j = 0; j < N; ++j) {
+          max_ref = std::max(max_ref, std::fabs(double(hRef(i, j))));
+          max_bf = std::max(max_bf, std::fabs(double(hBf(i, j)) - double(hRef(i, j))));
+          max_fp = std::max(max_fp, std::fabs(double(hFp(i, j)) - double(hRef(i, j))));
+        }
+      }
+      const std::string tag = "MACE gemm(" + std::to_string(M) + "," + std::to_string(N) + "," +
+                              std::to_string(K) + ",tB=" + std::to_string(int(transB)) +
+                              ",b=" + std::to_string(int(beta)) + ")";
+      check_true(max_bf <= 1e-2 * std::max(1.0, max_ref),
+                 tag + " BF16 err=" + std::to_string(max_bf) + " ref=" + std::to_string(max_ref));
+      check_true(max_fp <= 2e-3 * std::max(1.0, max_ref),
+                 tag + " FP16 err=" + std::to_string(max_fp) + " ref=" + std::to_string(max_ref));
+    };
+    test_gemm_case(137, 96, 68, true, 0.0);
+    test_gemm_case(137, 96, 68, false, 0.0);
+    test_gemm_case(137, 96, 68, false, 1.0);
+    test_gemm_case(260, 192, 128, true, 0.0);
+    test_gemm_case(260, 192, 128, false, 1.0);
   }
 #endif
 

@@ -7,6 +7,7 @@
 // C^T = op(B)^T op(A)^T: B and A swap places, and so do m and n.
 #pragma once
 
+#include "mlip/blas.hpp"
 #include "pet/kokkos.hpp"
 
 #include <algorithm>
@@ -153,17 +154,7 @@ inline std::uintptr_t numerics_key() {
 }
 
 #if defined(KOKKOS_ENABLE_CUDA)
-inline cublasHandle_t blas_handle() {
-  // On Kokkos's stream, so GEMMs are ordered with the kernels around them. Never
-  // destroyed: static destruction would run after Kokkos::finalize.
-  static cublasHandle_t h = [] {
-    cublasHandle_t hh;
-    cublasCreate(&hh);
-    cublasSetStream(hh, Kokkos::DefaultExecutionSpace().cuda_stream());
-    return hh;
-  }();
-  return h;
-}
+inline cublasHandle_t blas_handle() { return mlip::blas::cublas_handle(); }
 // The compute type for an fp32 GEMM: TF32 tensor cores in that mode. (cuBLAS's
 // "fast" bf16 and fp16 compute types only permit down-conversion, and in
 // practice choose the same TF32 kernels; those modes convert explicitly, in
@@ -189,15 +180,7 @@ inline void vendor_gemm(cublasOperation_t oa, cublasOperation_t ob, int m, int n
   cublasDgemm(blas_handle(), oa, ob, m, n, k, &al, A, lda, B, ldb, &be, C, ldc);
 }
 #elif defined(KOKKOS_ENABLE_HIP)
-inline rocblas_handle blas_handle() {
-  static rocblas_handle h = [] {
-    rocblas_handle hh;
-    rocblas_create_handle(&hh);
-    rocblas_set_stream(hh, Kokkos::DefaultExecutionSpace().hip_stream());
-    return hh;
-  }();
-  return h;
-}
+inline rocblas_handle blas_handle() { return mlip::blas::rocblas_handle_get(); }
 inline void vendor_gemm(rocblas_operation oa, rocblas_operation ob, int m, int n, int k, float al,
                         const float* A, int lda, const float* B, int ldb, float be, float* C,
                         int ldc) {
@@ -244,9 +227,9 @@ inline bool lt_gemm_bias(bool ta, bool tb, int m, int n, int k, float alpha, con
     cublasLtMatrixLayout_t a, b, c;
     cublasLtMatmulAlgo_t algo;
   };
-  constexpr std::size_t kWs = 32u << 20;
-  static cublasLtHandle_t lt = [] { cublasLtHandle_t h; cublasLtCreate(&h); return h; }();
-  static void* ws = [] { void* p = nullptr; cudaMalloc(&p, kWs); return p; }();
+  std::size_t kWs = 0;
+  cublasLtHandle_t lt = mlip::blas::cublaslt_handle();
+  void* ws = mlip::blas::cublaslt_workspace(&kWs);
   static std::map<std::tuple<int, bool, bool, int, int, int, int, int, int>, Plan> plans;
   const cublasComputeType_t compute = fp32_compute_type();
   auto [it, fresh] = plans.try_emplace({int(compute), ta, tb, m, n, k, lda, ldb, ldc});
@@ -293,9 +276,9 @@ inline bool lt_gemm_bias(bool ta, bool tb, int m, int n, int k, float alpha, con
     hipblasLtMatmulAlgo_t algo{};
     bool ok = false;
   };
-  constexpr std::size_t kWs = 32u << 20;
-  static hipblasLtHandle_t lt = [] { hipblasLtHandle_t h; hipblasLtCreate(&h); return h; }();
-  static void* ws = [] { void* p = nullptr; (void) hipMalloc(&p, kWs); return p; }();
+  std::size_t kWs = 0;
+  hipblasLtHandle_t lt = mlip::blas::hipblaslt_handle();
+  void* ws = mlip::blas::hipblaslt_workspace(&kWs);
   static auto* plans = new std::map<std::tuple<bool, bool, int, int, int, int, int, int>, Plan>;
   auto [it, fresh] = plans->try_emplace({ta, tb, m, n, k, lda, ldb, ldc});
   Plan& p = it->second;

@@ -1523,6 +1523,11 @@ std::size_t Calculator::workspace_bytes() const {
   return impl_->ws.allocated_bytes();
 }
 
+std::vector<std::pair<std::string, std::size_t>> Calculator::workspace_breakdown() const {
+  std::lock_guard<std::mutex> lk(impl_->mtx);
+  return impl_->ws.capacity_breakdown();
+}
+
 void Calculator::release_workspace() const {
   std::lock_guard<std::mutex> lk(impl_->mtx);
   impl_->ws.release();

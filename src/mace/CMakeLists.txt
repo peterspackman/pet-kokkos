@@ -1,5 +1,5 @@
+# The MACE / MACE-POLAR static library. Shared Kokkos/SafeTensors/BLAS live in mlip::core.
 add_library(mace_polar STATIC
-    safetensors.cpp
     gemm.cpp
     neighbors.cpp
     checkpoint.cpp
@@ -19,9 +19,8 @@ target_include_directories(mace_polar
 
 target_link_libraries(mace_polar
     PUBLIC
-        Kokkos::kokkos
+        mlip::core
     PRIVATE
-        nlohmann_json::nlohmann_json
         mace_polar_warnings
 )
 
@@ -36,24 +35,8 @@ elseif(NOT MACE_POLAR_PRECISION STREQUAL "mixed")
     message(FATAL_ERROR "MACE_POLAR_PRECISION must be fp64, mixed, or fp32")
 endif()
 
-if(MACE_POLAR_BACKEND STREQUAL "cuda")
-    find_package(CUDAToolkit REQUIRED)
-    target_link_libraries(mace_polar PRIVATE CUDA::cublas)
-elseif(MACE_POLAR_BACKEND STREQUAL "hip")
-    find_package(rocblas REQUIRED)
-    target_link_libraries(mace_polar PRIVATE roc::rocblas)
+if(MACE_POLAR_BACKEND STREQUAL "hip")
     target_compile_options(mace_polar PRIVATE -munsafe-fp-atomics)
-elseif(MACE_POLAR_USE_BLAS)
-    find_package(BLAS QUIET)
-    if(BLAS_FOUND)
-        find_path(CBLAS_INCLUDE_DIR cblas.h PATHS /usr/include /usr/include/x86_64-linux-gnu /usr/local/include)
-        if(CBLAS_INCLUDE_DIR)
-            message(STATUS "mace_polar: GEMM via CBLAS (${BLAS_LIBRARIES})")
-            target_compile_definitions(mace_polar PRIVATE MACE_POLAR_HAVE_CBLAS)
-            target_include_directories(mace_polar PRIVATE ${CBLAS_INCLUDE_DIR})
-            target_link_libraries(mace_polar PRIVATE ${BLAS_LIBRARIES})
-        endif()
-    endif()
 endif()
 
 if(MACE_POLAR_HAVE_FFT)

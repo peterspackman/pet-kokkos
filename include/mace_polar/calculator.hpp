@@ -110,6 +110,7 @@ class Calculator {
 
   // Query or release internal grow-only Workspace & caches (e.g. after evaluating a huge structure).
   std::size_t workspace_bytes() const;
+  std::vector<std::pair<std::string, std::size_t>> workspace_breakdown() const;
   void release_workspace() const;
 
   const Model& model() const;

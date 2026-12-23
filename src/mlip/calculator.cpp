@@ -11,6 +11,7 @@
 
 #if defined(MLIP_HAVE_PET)
 #include "pet/calculator.hpp"
+#include "pet/d3.hpp"
 #endif
 
 #if defined(MLIP_HAVE_MACE)
@@ -54,6 +55,21 @@ void resolve_model_paths(const std::string& spec, std::string& json_out, std::st
 #endif
 }
 
+#if defined(MLIP_HAVE_PET)
+pet::D3Settings make_d3_settings(const D3Options& d) {
+  auto s = pet::D3Settings::functional(d.functional, pet::d3_damping(d.damping), d.atm);
+  s.cutoffs.pair = d.pair_cutoff;
+  s.cutoffs.cn = d.cn_cutoff;
+  s.cutoffs.atm = d.atm_cutoff;
+  s.cutoffs.pair_taper = d.taper;
+  s.cutoffs.cn_taper = d.taper;
+  s.cutoffs.atm_taper = d.taper;
+  s.cutoffs.tail = d.tail;
+  if (!d.precision.empty()) s.precision = pet::d3_precision(d.precision);
+  return s;
+}
+#endif
+
 }  // namespace
 
 Architecture detect_architecture(const std::string& json_path) {
@@ -89,6 +105,8 @@ struct Calculator::Impl {
 #if defined(MLIP_HAVE_PET)
   std::unique_ptr<pet::Calculator> pet_calc;
   mutable RView2D pet_neg_virial;
+  std::unique_ptr<pet::D3> mace_d3;
+  IView1D mace_ztab;
 #endif
 #if defined(MLIP_HAVE_MACE)
   std::unique_ptr<mace_polar::Calculator> mace_calc;
@@ -122,6 +140,17 @@ Calculator::Calculator(const std::string& json_path, const std::string& safetens
         case GemmMode::Ozaki:  po.gemm = pet::GemmMode::Ozaki; break;
       }
     }
+    if (opts.attention.has_value()) {
+      switch (*opts.attention) {
+        case AttentionMode::Native: po.attention = pet::AttentionMode::Native; break;
+        case AttentionMode::TF32:   po.attention = pet::AttentionMode::TF32; break;
+        case AttentionMode::TF32x3: po.attention = pet::AttentionMode::TF32x3; break;
+        case AttentionMode::FP16:   po.attention = pet::AttentionMode::FP16; break;
+      }
+    }
+    if (opts.d3.has_value()) {
+      po.d3 = make_d3_settings(*opts.d3);
+    }
     impl_->pet_calc = std::make_unique<pet::Calculator>(json_path, safetensors_path, po);
 #else
     throw std::runtime_error(
@@ -136,14 +165,23 @@ Calculator::Calculator(const std::string& json_path, const std::string& safetens
       switch (*opts.gemm) {
         case GemmMode::Native: mo.gemm = mace_polar::GemmMode::Native; break;
         case GemmMode::TF32:   mo.gemm = mace_polar::GemmMode::TF32; break;
-        case GemmMode::BF16:
-        case GemmMode::FP16:   mo.gemm = mace_polar::GemmMode::BF16; break;
+        case GemmMode::BF16:   mo.gemm = mace_polar::GemmMode::BF16; break;
+        case GemmMode::FP16:   mo.gemm = mace_polar::GemmMode::FP16; break;
         default:               mo.gemm = mace_polar::GemmMode::Native; break;
       }
     }
     impl_->mace_calc = std::make_unique<mace_polar::Calculator>(json_path, safetensors_path, mo);
     // Keep exact PolarMACE vs MACE distinction from loaded model config
     impl_->arch = impl_->mace_calc->model().has_polar ? Architecture::PolarMACE : Architecture::MACE;
+    if (opts.d3.has_value()) {
+#if defined(MLIP_HAVE_PET)
+      impl_->mace_d3 = std::make_unique<pet::D3>(make_d3_settings(*opts.d3));
+      impl_->mace_ztab = upload_int1("mlip:mace_ztab", impl_->mace_calc->model().atomic_numbers);
+#else
+      throw std::runtime_error(
+          "mlip: Options::d3 requires MLIP_ENABLE_PET=ON in this build");
+#endif
+    }
 #else
     throw std::runtime_error(
         "mlip: model '" + json_path + "' requires MACE support, but mlip-kokkos was built with MLIP_ENABLE_MACE=OFF");
@@ -256,6 +294,52 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
     out.spins = std::move(mr.spins);
     out.dipole = std::move(mr.dipole);
     out.n_atoms = std::move(mr.n_atoms);
+#if defined(MLIP_HAVE_PET)
+    if (impl_->mace_d3) {
+      std::vector<pet::System> psys;
+      psys.reserve(B);
+      for (const auto& s : systems) {
+        pet::System p;
+        p.n_atoms = s.n_atoms > 0 ? s.n_atoms : static_cast<int>(s.atomic_numbers.size());
+        p.atomic_numbers = s.atomic_numbers;
+        p.positions = s.positions;
+        p.cell = s.cell;
+        p.pbc = s.pbc;
+        psys.push_back(std::move(p));
+      }
+      const pet::Results d3r = impl_->mace_d3->compute(psys, compute_forces);
+      for (int b = 0; b < B; ++b) {
+        out.energy[b] += d3r.energy[b];
+        if (b < static_cast<int>(out.interaction_energy.size())) out.interaction_energy[b] += d3r.energy[b];
+      }
+      if (out.per_atom_energy.size() == d3r.per_atom_energy.size()) {
+        for (std::size_t i = 0; i < d3r.per_atom_energy.size(); ++i)
+          out.per_atom_energy[i] += d3r.per_atom_energy[i];
+      }
+      if (compute_forces) {
+        for (std::size_t i = 0; i < d3r.forces.size(); ++i) out.forces[i] += d3r.forces[i];
+        for (int b = 0; b < B; ++b) {
+          for (int k = 0; k < 6; ++k) {
+            out.dEdstrain[std::size_t(b) * 6 + k] += d3r.virial[std::size_t(b) * 6 + k];
+            out.virial[std::size_t(b) * 6 + k] = -out.dEdstrain[std::size_t(b) * 6 + k];
+          }
+          const bool any_pbc = systems[b].pbc[0] || systems[b].pbc[1] || systems[b].pbc[2];
+          const double vol = any_pbc ? cell_volume(systems[b].cell) : 0.0;
+          if (vol > 1e-12) {
+            const double inv_v = 1.0 / vol;
+            const double* d = &out.dEdstrain[std::size_t(b) * 6];
+            double* st = &out.stress_ase_voigt[std::size_t(b) * 6];
+            st[0] = d[0] * inv_v;
+            st[1] = d[1] * inv_v;
+            st[2] = d[2] * inv_v;
+            st[3] = d[5] * inv_v;
+            st[4] = d[4] * inv_v;
+            st[5] = d[3] * inv_v;
+          }
+        }
+      }
+    }
+#endif
     return out;
   }
 #endif
@@ -417,6 +501,53 @@ DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_fo
     out.virial = mr.virial;
     out.charges = mr.charges;
     out.dipole = mr.dipole;
+#if defined(MLIP_HAVE_PET)
+    if (impl_->mace_d3) {
+      pet::D3::Atoms at;
+      at.pos = geom.pos;
+      at.type = geom.spec;
+      at.ztab = impl_->mace_ztab;
+      at.sid = geom.sid;
+      at.soff = geom.soff;
+      at.scnt = geom.scnt;
+      at.sper = geom.sper;
+      at.scell = geom.scell;
+      at.N = geom.Ntot;
+      at.B = geom.B;
+      const pet::D3::Out d3o = impl_->mace_d3->evaluate(at, compute_forces, false);
+      auto e = out.energy;
+      auto d3e = d3o.energy;
+      Kokkos::parallel_for(
+          "mlip:add_d3_e", RangePolicy(0, geom.B),
+          KOKKOS_LAMBDA(int b) { e(b) += static_cast<Real>(d3e(b)); });
+      if (out.per_atom_energy.extent(0) >= static_cast<std::size_t>(geom.Ntot)) {
+        auto ea = out.per_atom_energy;
+        auto d3ea = d3o.per_atom;
+        Kokkos::parallel_for(
+            "mlip:add_d3_ea", RangePolicy(0, geom.Ntot),
+            KOKKOS_LAMBDA(int i) { ea(i) += static_cast<Real>(d3ea(i)); });
+      }
+      if (compute_forces) {
+        auto f = out.forces;
+        auto d3f = d3o.forces;
+        Kokkos::parallel_for(
+            "mlip:add_d3_f", RangePolicy(0, geom.Ntot * 3), KOKKOS_LAMBDA(int idx) {
+              const int i = idx / 3, d = idx % 3;
+              f(i, d) += static_cast<Real>(d3f(i, d));
+            });
+        auto ds = out.dEdstrain;
+        auto v = out.virial;
+        auto d3v = d3o.virial;
+        Kokkos::parallel_for(
+            "mlip:add_d3_v", RangePolicy(0, geom.B * 6), KOKKOS_LAMBDA(int idx) {
+              const int b = idx / 6, k = idx % 6;
+              const Real dv = static_cast<Real>(d3v(b, k));
+              ds(b, k) += dv;
+              v(b, k) = -ds(b, k);
+            });
+      }
+    }
+#endif
     return out;
   }
 #endif
@@ -469,6 +600,16 @@ std::size_t Calculator::workspace_bytes() const {
   return 0;
 }
 
+std::vector<std::pair<std::string, std::size_t>> Calculator::workspace_breakdown() const {
+#if defined(MLIP_HAVE_PET)
+  if (impl_->pet_calc) return impl_->pet_calc->workspace_breakdown();
+#endif
+#if defined(MLIP_HAVE_MACE)
+  if (impl_->mace_calc) return impl_->mace_calc->workspace_breakdown();
+#endif
+  return {};
+}
+
 void Calculator::release_workspace() const {
 #if defined(MLIP_HAVE_PET)
   if (impl_->pet_calc) impl_->pet_neg_virial = RView2D();
@@ -484,6 +625,21 @@ pet::Calculator* Calculator::as_pet() const { return impl_->pet_calc.get(); }
 
 #if defined(MLIP_HAVE_MACE)
 mace_polar::Calculator* Calculator::as_mace() const { return impl_->mace_calc.get(); }
+#endif
+
+#if defined(MLIP_HAVE_PET)
+pet::D3Settings make_d3_settings(const D3Options& d) {
+  auto s = pet::D3Settings::functional(d.functional, pet::d3_damping(d.damping), d.atm);
+  s.cutoffs.pair = d.pair_cutoff;
+  s.cutoffs.cn = d.cn_cutoff;
+  s.cutoffs.atm = d.atm_cutoff;
+  s.cutoffs.pair_taper = d.taper;
+  s.cutoffs.cn_taper = d.taper;
+  s.cutoffs.atm_taper = d.taper;
+  s.cutoffs.tail = d.tail;
+  if (!d.precision.empty()) s.precision = pet::d3_precision(d.precision);
+  return s;
+}
 #endif
 
 }  // namespace mlip

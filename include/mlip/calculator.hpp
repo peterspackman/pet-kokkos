@@ -34,6 +34,13 @@ enum class GemmMode {
   Ozaki,
 };
 
+enum class AttentionMode {
+  Native,
+  TF32,
+  TF32x3,
+  FP16,
+};
+
 struct Options {
   // Architecture to load; Auto inspects the model JSON.
   Architecture architecture = Architecture::Auto;
@@ -41,12 +48,18 @@ struct Options {
   // Optional GEMM precision override (unset keeps backend/env default).
   std::optional<GemmMode> gemm;
 
+  // Optional attention precision override (PET only; unset keeps backend/env default).
+  std::optional<AttentionMode> attention;
+
   // Enable Verlet-skin neighbor caching across repeated calls (unset uses each backend's safe default:
   // true for MACE/PolarMACE, false for PET). Set true for stepping loops (MD, relaxation).
   std::optional<bool> cache_neighbors;
 
   // Verlet skin thickness in Angstrom (MACE/PolarMACE; <= 0 disables skin caching).
   double neighbor_skin = 0.5;
+
+  // Optional Grimme DFT-D3 dispersion correction added to energy, forces, virial, and stress.
+  std::optional<D3Options> d3;
 
   // PET-specific options (ignored for MACE/PolarMACE):
   bool device_neighbors = true;
@@ -152,6 +165,7 @@ class Calculator {
   bool supports(int atomic_number) const;
 
   std::size_t workspace_bytes() const;
+  std::vector<std::pair<std::string, std::size_t>> workspace_breakdown() const;
   void release_workspace() const;
 
 #if defined(MLIP_HAVE_PET)

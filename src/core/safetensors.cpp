@@ -1,4 +1,4 @@
-#include "mace_polar/safetensors.hpp"
+#include "mlip/safetensors.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -6,30 +6,34 @@
 #include <fstream>
 #include <stdexcept>
 
-namespace mace_polar {
+namespace mlip {
 
 SafeTensors::SafeTensors(const std::string& path) {
   std::ifstream in(path, std::ios::binary);
-  if (!in) throw std::runtime_error("SafeTensors: cannot open " + path);
+  if (!in) throw std::runtime_error("safetensors: cannot open '" + path + "'");
 
   uint64_t header_len = 0;
   in.read(reinterpret_cast<char*>(&header_len), 8);
-  if (!in) throw std::runtime_error("SafeTensors: truncated header length in " + path);
+  if (!in) throw std::runtime_error("safetensors: truncated header length in '" + path + "'");
 
   std::string header_str(header_len, '\0');
   in.read(header_str.data(), static_cast<std::streamsize>(header_len));
-  if (!in) throw std::runtime_error("SafeTensors: truncated header in " + path);
+  if (!in) throw std::runtime_error("safetensors: truncated header in '" + path + "'");
 
   const auto header = nlohmann::json::parse(header_str);
   const std::streamoff data_base = static_cast<std::streamoff>(8 + header_len);
 
   in.seekg(0, std::ios::end);
   const std::streamoff file_size = in.tellg();
+  if (file_size < data_base)
+    throw std::runtime_error("safetensors: invalid file size in '" + path + "'");
   const std::size_t payload_size = static_cast<std::size_t>(file_size - data_base);
   std::vector<char> payload(payload_size);
   in.seekg(data_base, std::ios::beg);
-  in.read(payload.data(), static_cast<std::streamsize>(payload_size));
-  if (!in) throw std::runtime_error("SafeTensors: failed reading payload in " + path);
+  if (payload_size > 0) {
+    in.read(payload.data(), static_cast<std::streamsize>(payload_size));
+    if (!in) throw std::runtime_error("safetensors: failed reading payload in '" + path + "'");
+  }
 
   for (auto it = header.begin(); it != header.end(); ++it) {
     if (it.key() == "__metadata__") continue;
@@ -38,16 +42,18 @@ SafeTensors::SafeTensors(const std::string& path) {
     Tensor t;
     t.shape = info.at("shape").get<std::vector<int64_t>>();
     const auto offsets = info.at("data_offsets").get<std::vector<std::size_t>>();
-    const std::size_t begin = offsets.at(0);
-    const std::size_t end = offsets.at(1);
+    if (offsets.size() != 2)
+      throw std::runtime_error("safetensors: invalid data_offsets for '" + it.key() + "'");
+    const std::size_t begin = offsets[0];
+    const std::size_t end = offsets[1];
     if (begin > end || end > payload_size)
-      throw std::runtime_error("SafeTensors: out-of-bounds data_offsets for tensor " + it.key());
+      throw std::runtime_error("safetensors: out-of-bounds data_offsets for '" + it.key() + "'");
     const int64_t n = t.numel();
     t.data.resize(static_cast<std::size_t>(n));
 
     if (dtype == "F32") {
       if (end - begin != static_cast<std::size_t>(n) * 4)
-        throw std::runtime_error("SafeTensors: size mismatch for F32 tensor " + it.key());
+        throw std::runtime_error("safetensors: size mismatch for F32 tensor '" + it.key() + "'");
       const char* p = payload.data() + begin;
       for (int64_t i = 0; i < n; ++i) {
         float v = 0.0f;
@@ -56,10 +62,10 @@ SafeTensors::SafeTensors(const std::string& path) {
       }
     } else if (dtype == "F64") {
       if (end - begin != static_cast<std::size_t>(n) * 8)
-        throw std::runtime_error("SafeTensors: size mismatch for F64 tensor " + it.key());
-      std::memcpy(t.data.data(), payload.data() + begin, static_cast<std::size_t>(n) * 8);
+        throw std::runtime_error("safetensors: size mismatch for F64 tensor '" + it.key() + "'");
+      if (n > 0) std::memcpy(t.data.data(), payload.data() + begin, static_cast<std::size_t>(n) * 8);
     } else {
-      throw std::runtime_error("SafeTensors: unsupported dtype '" + dtype + "' for " + it.key());
+      throw std::runtime_error("safetensors: unsupported dtype '" + dtype + "' for '" + it.key() + "'");
     }
     tensors_.emplace(it.key(), std::move(t));
   }
@@ -67,8 +73,8 @@ SafeTensors::SafeTensors(const std::string& path) {
 
 const Tensor& SafeTensors::at(const std::string& name) const {
   auto it = tensors_.find(name);
-  if (it == tensors_.end()) throw std::runtime_error("SafeTensors: missing tensor '" + name + "'");
+  if (it == tensors_.end()) throw std::runtime_error("safetensors: missing tensor '" + name + "'");
   return it->second;
 }
 
-}  // namespace mace_polar
+}  // namespace mlip

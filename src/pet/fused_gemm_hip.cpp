@@ -27,13 +27,13 @@
 #include <vector>
 
 #if defined(PET_FUSED_HIP)
-#include "mfma_gemm.hpp"
+#include "mlip/mfma_gemm.hpp"
 
 namespace pet {
 
 namespace {
 
-namespace mg = mfma_gemm;
+namespace mg = mlip::mfma_gemm;
 struct RM {};  // B = W, a [K, N] weight
 struct CM {};  // B = W^T, a [N, K] weight
 

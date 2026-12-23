@@ -97,10 +97,18 @@ KOKKOS_INLINE_FUNCTION void taper(T r, T rc, T w, T& t, T& dt) {
   dt = T(-140) * x3 * (T(1) - T(3) * x + T(3) * x2 - x3) / w;  // -140 x^3 (1 - x)^3 / w
 }
 
+template <class T>
+KOKKOS_INLINE_FUNCTION T d3_rsqrt(T x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  if constexpr (std::is_same_v<T, float>) return rsqrtf(x);
+#endif
+  return T(1) / Kokkos::sqrt(x);
+}
+
 // The CN's counting function 1 / (1 + exp(-k (rco / r - 1))) and its r-derivative.
 template <class T>
 KOKKOS_INLINE_FUNCTION void count(T r, T rco, T& f, T& df) {
-  const T ex = Kokkos::exp(T(-kKcn) * (rco / r - T(1)));
+  const T ex = fast_exp(T(-kKcn) * (rco / r - T(1)));
   f = T(1) / (T(1) + ex);
   df = T(-kKcn) * rco / (r * r) * ex * f * f;
 }
@@ -255,7 +263,7 @@ struct TagCN {};
 struct TagWeights {};
 template <bool F>
 struct TagPair {};
-template <bool F>
+template <bool F, int ScratchLevel>
 struct TagATM {};
 struct TagChain {};
 template <bool F>
@@ -601,7 +609,7 @@ struct Kernels {
       const A wt = A(0.5) * (oi + owned(k));
       if (wt == A(0)) return;
       const int zj = zs(k);
-      const P r = Kokkos::sqrt(P(d2)), ir = P(1) / r;
+      const P ir = d3_rsqrt(P(d2)), r = P(d2) * ir;
       P C, dC, u, du, tp, dtp;
       c6_pair(zi, ni, wi, dwi, k, zj, C, dC);
       damped(r, ir, P(d2), zi, zj, u, du);
@@ -643,13 +651,15 @@ struct Kernels {
     Nb n;
     n.k = k;
     for (int x = 0; x < 3; ++x) n.v[x] = P(v[x]);
-    n.d2 = P(d2), n.r = Kokkos::sqrt(P(d2)), n.ir = P(1) / n.r;
+    n.d2 = P(d2);
+    n.ir = d3_rsqrt(n.d2);
+    n.r = n.d2 * n.ir;
     const int zj = zs(k);
     P C, dC;
     c6_pair(zi, ni, wi, dwi, k, zj, C, dC);
     n.sC = Kokkos::sqrt(C), n.dCr = C > P(0) ? dC / C : P(0);
     taper<P>(n.r, rap, wap, n.t, n.dt);
-    n.lr = Kokkos::log(n.r), n.lr0 = lr0(zi * kZ + zj);
+    n.lr = fast_log(n.r), n.lr0 = lr0(zi * kZ + zj);
     return n;
   }
   // One triangle i, j, k into atom i's sums: e, f[3], w[6], dE/dCN_i.
@@ -661,12 +671,13 @@ struct Kernels {
     const A wt = (oi + owned(J.k) + owned(K.k)) / A(3);
     if (wt == A(0)) return;
     const int zj = zs(J.k), zk = zs(K.k);
-    const P a = J.d2, b = K.d2, rij = J.r, rik = K.r, rjk = Kokkos::sqrt(c), irjk = P(1) / rjk;
+    const P a = J.d2, b = K.d2, rij = J.r, rik = K.r;
+    const P irjk = d3_rsqrt(c), rjk = c * irjk;
     const P ex = exp9;
     const P Cjk = c6_plain(J.k, zj, K.k, zk);
     const P C9 = s9p * J.sC * K.sC * Kokkos::sqrt(Kokkos::fabs(Cjk)) * isEhp;
     // (R0 / P)^ex from logs: R0 the product of the sides' (4/3) R0, P of the sides.
-    const P u = Kokkos::exp(ex * (J.lr0 + K.lr0 + lr0(zj * kZ + zk) - J.lr - K.lr - Kokkos::log(rjk)));
+    const P u = fast_exp(ex * (J.lr0 + K.lr0 + lr0(zj * kZ + zk) - J.lr - K.lr - fast_log(rjk)));
     const P fd = P(1) / (P(1) + P(6) * u);
     const P iP = J.ir * K.ir * irjk, iP3 = iP * iP * iP, iP5 = iP3 * iP * iP;
     const P X = a - b + c, Y = a + b - c, Zt = -a + b + c, sgeo = X * Y * Zt;
@@ -706,46 +717,50 @@ struct Kernels {
   // with more neighbours than the list holds walks the grid again for each j
   // instead (slow, but a fixed capacity holds for a recorded step).
   static std::size_t atm_scratch(int cap) {
-    return Scratch2<P>::shmem_size(cap, kNb) + ScratchI1::shmem_size(cap);
+    return Scratch2<P>::shmem_size(cap, kNb) + ScratchI1::shmem_size(cap + 1);
   }
-  template <bool F>
-  KOKKOS_INLINE_FUNCTION void operator()(TagATM<F>, const Member<TagATM<F>>& t) const {
+  template <bool F, int ScratchLevel>
+  KOKKOS_INLINE_FUNCTION void operator()(TagATM<F, ScratchLevel>, const Member<TagATM<F, ScratchLevel>>& t) const {
     const int ks = t.league_rank(), i = batom(ks), zi = zs(ks), ni = nref(zi);
     const A oi = owned_atom(i);
     P wi[kR], dwi[kR];
     for (int a = 0; a < kR; ++a) wi[a] = gwp(ks, a), dwi[a] = dgwp(ks, a);
-    Scratch2<P> L(t.team_scratch(1), atm_cap, kNb);
-    ScratchI1 Lk(t.team_scratch(1), atm_cap);
+    Scratch2<P> L(t.team_scratch(ScratchLevel), atm_cap, kNb);
+    ScratchI1 Lk(t.team_scratch(ScratchLevel), atm_cap + 1);
     const A R = raa, R2 = R * R;
     const float Rf2 = float(R2) * 1.0001f + 1e-3f;
-    // The list: ordered compaction, as team_walk's.
-    int n = 0;
-    runs(ks, R, [&](int k0, int k1, const A* sh, int) {
-      const Origin g = origin(ks, sh);
-      for (int base = k0; base < k1; base += kLanes) {
-        int added = 0;
-        Kokkos::parallel_scan(
-            Kokkos::ThreadVectorRange(t, kLanes),
-            [&](int l, int& pos, bool final) {
-              const int k = base + l;
-              A v[3] = {A(0), A(0), A(0)}, d2 = A(0);
-              const bool hit = k < k1 && candidate(k, g.o, g.of, R2, Rf2, v, d2);
-              if (final && hit && n + pos < atm_cap) {
-                const int w = n + pos;
-                Lk(w) = k;
-                for (int c = 0; c < 3; ++c) L(w, c) = P(v[c]);
-                L(w, 3) = P(d2);
-              }
-              pos += hit;
-            },
-            added);
-        n += added;
-      }
-    });
+    // First wave builds the ordered neighbour list; remaining waves wait and share it.
+    if (t.team_rank() == 0) {
+      int n = 0;
+      runs(ks, R, [&](int k0, int k1, const A* sh, int) {
+        const Origin g = origin(ks, sh);
+        for (int base = k0; base < k1; base += kLanes) {
+          int added = 0;
+          Kokkos::parallel_scan(
+              Kokkos::ThreadVectorRange(t, kLanes),
+              [&](int l, int& pos, bool final) {
+                const int k = base + l;
+                A v[3] = {A(0), A(0), A(0)}, d2 = A(0);
+                const bool hit = k < k1 && candidate(k, g.o, g.of, R2, Rf2, v, d2);
+                if (final && hit && n + pos < atm_cap) {
+                  const int w = n + pos;
+                  Lk(w) = k;
+                  for (int c = 0; c < 3; ++c) L(w, c) = P(v[c]);
+                  L(w, 3) = P(d2);
+                }
+                pos += hit;
+              },
+              added);
+          n += added;
+        }
+      });
+      Kokkos::single(Kokkos::PerThread(t), [&] { Lk(atm_cap) = n; });
+    }
+    t.team_barrier();
+    const int n = Lk(atm_cap);
     Sums<11, A> s;
     if (n <= atm_cap) {
-      t.team_barrier();
-      Kokkos::parallel_for(Kokkos::ThreadVectorRange(t, n), [&](int m) {
+      Kokkos::parallel_for(Kokkos::TeamVectorRange(t, n), [&](int m) {
         const A v[3] = {A(L(m, 0)), A(L(m, 1)), A(L(m, 2))};
         const Nb b = neighbour(Lk(m), v, A(L(m, 3)), zi, ni, wi, dwi);
         L(m, 4) = b.r, L(m, 5) = b.ir, L(m, 6) = b.t, L(m, 7) = b.dt, L(m, 8) = b.sC, L(m, 9) = b.dCr;
@@ -760,37 +775,55 @@ struct Kernels {
         b.lr = L(m, 10), b.lr0 = L(m, 11);
         return b;
       };
+      // Exact bijection over all n*(n-1)/2 unordered pairs {r, (r+d)%n}, giving
+      // 100% load balance across all team threads with zero integer division in-loop.
+      const int nthr = t.team_size() * kLanes;
+      const int ntri = (n * (n - 1)) / 2;
       Kokkos::parallel_reduce(
-          Kokkos::ThreadVectorRange(t, kLanes),
-          [&](int lane, Sums<11, A>& sum) {
-            for (int p = lane; p < n; p += kLanes) {
-              const Nb J = get(p);
-              for (int q = p + 1; q < n; ++q) triangle<F>(oi, J, get(q), sum.v);
+          Kokkos::TeamVectorRange(t, nthr),
+          [&](int tid, Sums<11, A>& sum) {
+            if (n <= 1 || tid >= ntri) return;
+            int d = tid / n + 1;
+            int r = tid % n;
+            const int dd = nthr / n;
+            const int dr = nthr % n;
+            for (int idx = tid; idx < ntri; idx += nthr) {
+              const int q = (r + d < n) ? (r + d) : (r + d - n);
+              triangle<F>(oi, get(r), get(q), sum.v);
+              d += dd;
+              r += dr;
+              if (r >= n) {
+                r -= n;
+                ++d;
+              }
             }
           },
           Kokkos::Sum<Sums<11, A>>(s));
     } else {
-      // Past the list's capacity: j from this lane's share of the walk, k from a
+      // Past the list's capacity: j from this thread's share of the walk, k from a
       // walk of its own from j on.
+      const int nthr = t.team_size() * kLanes;
       Kokkos::parallel_reduce(
-          Kokkos::ThreadVectorRange(t, kLanes),
-          [&](int lane, Sums<11, A>& sum) {
-            lane_walk(ks, R, lane, [&](int kj, const A* vij, A a, int qj) {
-              const Nb J = neighbour(kj, vij, a, zi, ni, wi, dwi);
-              runs(ks, R, [&](int k0, int k1, const A* sh, int qk) {
-                if (qk < qj) return;
-                const Origin g = origin(ks, sh);
-                for (int kk = (qk == qj ? kj + 1 : k0); kk < k1; ++kk) {
-                  A vik[3], b;
-                  if (candidate(kk, g.o, g.of, R2, Rf2, vik, b))
-                    triangle<F>(oi, J, neighbour(kk, vik, b, zi, ni, wi, dwi), sum.v);
-                }
+          Kokkos::TeamVectorRange(t, nthr),
+          [&](int tid, Sums<11, A>& sum) {
+            if (tid < kLanes) {
+              lane_walk(ks, R, tid, [&](int kj, const A* vij, A a, int qj) {
+                const Nb J = neighbour(kj, vij, a, zi, ni, wi, dwi);
+                runs(ks, R, [&](int k0, int k1, const A* sh, int qk) {
+                  if (qk < qj) return;
+                  const Origin g = origin(ks, sh);
+                  for (int kk = (qk == qj ? kj + 1 : k0); kk < k1; ++kk) {
+                    A vik[3], b;
+                    if (candidate(kk, g.o, g.of, R2, Rf2, vik, b))
+                      triangle<F>(oi, J, neighbour(kk, vik, b, zi, ni, wi, dwi), sum.v);
+                  }
+                });
               });
-            });
+            }
           },
           Kokkos::Sum<Sums<11, A>>(s));
     }
-    Kokkos::single(Kokkos::PerThread(t), [&] {
+    Kokkos::single(Kokkos::PerTeam(t), [&] {
       eat(i) += s.v[0];
       if (F) {
         for (int x = 0; x < 3; ++x) fat(i, x) += s.v[1 + x];
@@ -1200,9 +1233,21 @@ struct Core {
         if (std::atoi(e) > 0) atm_cap = std::atoi(e);
     }
     k.atm_cap = atm_cap;
+    const std::size_t shmem = Kn::atm_scratch(atm_cap);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    constexpr int kAtmWaves = 4;
+    constexpr std::size_t kMaxLdsScratch = 32u << 10;
+    if (shmem <= kMaxLdsScratch) {
+      Kokkos::parallel_for(F ? "d3_atm" : "d3_atm_energy",
+                           Teams<TagATM<F, 0>>(N, kAtmWaves, kLanes).set_scratch_size(0, Kokkos::PerTeam(shmem)), k);
+    } else {
+      Kokkos::parallel_for(F ? "d3_atm" : "d3_atm_energy",
+                           Teams<TagATM<F, 1>>(N, kAtmWaves, kLanes).set_scratch_size(1, Kokkos::PerTeam(shmem)), k);
+    }
+#else
     Kokkos::parallel_for(F ? "d3_atm" : "d3_atm_energy",
-                         Teams<TagATM<F>>(N, 1, kLanes).set_scratch_size(1, Kokkos::PerTeam(Kn::atm_scratch(atm_cap))),
-                         k);
+                         Teams<TagATM<F, 1>>(N, 1, kLanes).set_scratch_size(1, Kokkos::PerTeam(shmem)), k);
+#endif
   }
 
   // Each periodic structure's elements and their summed reference weights, for

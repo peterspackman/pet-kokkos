@@ -6,7 +6,7 @@
 
 namespace mace_polar {
 
-enum class GemmMode { Native, TF32, BF16 };
+enum class GemmMode { Native, TF32, BF16, FP16 };
 
 void set_gemm_mode(GemmMode mode);
 GemmMode get_gemm_mode();

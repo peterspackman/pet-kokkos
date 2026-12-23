@@ -9,53 +9,6 @@
 
 namespace pet {
 
-SafeTensors::SafeTensors(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("safetensors: cannot open '" + path + "'");
-  uint64_t header_len = 0;
-  f.read(reinterpret_cast<char*>(&header_len), 8);
-  std::string header(header_len, '\0');
-  f.read(header.data(), static_cast<std::streamsize>(header_len));
-  if (!f) throw std::runtime_error("safetensors: truncated header");
-  const std::streampos data_start = f.tellg();
-
-  const auto j = nlohmann::json::parse(header);
-  for (auto it = j.begin(); it != j.end(); ++it) {
-    const std::string& name = it.key();
-    if (name == "__metadata__") continue;
-    const auto& e = it.value();
-    const std::string dtype = e.at("dtype").get<std::string>();
-    const int64_t begin = e.at("data_offsets")[0].get<int64_t>();
-    const int64_t end = e.at("data_offsets")[1].get<int64_t>();
-    Tensor t;
-    for (const auto& s : e.at("shape")) t.shape.push_back(s.get<int64_t>());
-    const int64_t n = t.numel();
-    const int64_t item = dtype == "F32" ? 4 : dtype == "F64" ? 8 : 0;
-    if (!item) throw std::runtime_error("safetensors: unsupported dtype '" + dtype + "' for '" + name + "'");
-    // The byte range and the shape come separately; a mismatch would overrun.
-    if (begin < 0 || end - begin != n * item)
-      throw std::runtime_error("safetensors: '" + name + "' byte range does not match its shape");
-
-    f.seekg(data_start + static_cast<std::streamoff>(begin));
-    t.data.resize(static_cast<std::size_t>(n));
-    if (item == 8) {
-      f.read(reinterpret_cast<char*>(t.data.data()), end - begin);
-    } else {
-      std::vector<float> raw(static_cast<std::size_t>(n));
-      f.read(reinterpret_cast<char*>(raw.data()), end - begin);
-      for (int64_t i = 0; i < n; ++i) t.data[i] = raw[i];
-    }
-    if (!f) throw std::runtime_error("safetensors: truncated data for '" + name + "'");
-    tensors_.emplace(name, std::move(t));
-  }
-}
-
-const Tensor& SafeTensors::at(const std::string& name) const {
-  auto it = tensors_.find(name);
-  if (it == tensors_.end()) throw std::runtime_error("safetensors: missing tensor '" + name + "'");
-  return it->second;
-}
-
 namespace {
 
 template <class E>

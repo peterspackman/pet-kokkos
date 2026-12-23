@@ -12,8 +12,10 @@ Pure C++/Kokkos inference and analytic gradient engine for machine-learning inte
 ```cpp
 #include "mlip/mlip.hpp"
 
-// Auto-detects PET, MACE, or PolarMACE from the model JSON
-mlip::Calculator calc("models/mace-polar-1-s.json", "models/mace-polar-1-s.safetensors");
+// Optional Grimme DFT-D3 dispersion works across PET, MACE, and PolarMACE
+mlip::Options opts;
+opts.d3 = mlip::D3Options{.functional = "pbe", .damping = "bj", .atm = false};
+mlip::Calculator calc("models/mace-omat-0-medium.json", "models/mace-omat-0-medium.safetensors", opts);
 
 // Host evaluation (energy, forces, virial, dE/dstrain, ASE stress, charges/dipole)
 mlip::Results res = calc.compute(systems, /*compute_forces=*/true);
@@ -62,7 +64,8 @@ cmake -B build-hip -DMLIP_BACKEND=hip -DMLIP_PRECISION=mixed \
 
 ### CMake Targets
 
-- `mlip::kokkos` — unified `mlip::Calculator` facade (links enabled backends)
+- `mlip::core` — shared Kokkos types, `Workspace`, `SafeTensors`, vendor BLAS handles, `extxyz` I/O, and HIP MFMA kernels
+- `mlip::kokkos` — unified `mlip::Calculator` facade (links `mlip::core` + enabled backends)
 - `pet::kokkos` — direct PET library (when `MLIP_ENABLE_PET=ON`)
 - `mace::kokkos` / `mace_polar::mace_polar` — direct MACE / MACE-POLAR library (when `MLIP_ENABLE_MACE=ON`)
 
@@ -70,12 +73,13 @@ cmake -B build-hip -DMLIP_BACKEND=hip -DMLIP_PRECISION=mixed \
 
 ```
 include/
-  mlip/         # Unified facade headers (mlip::Calculator, System, DeviceGeom, Results)
+  mlip/         # Unified facade & shared core headers (Calculator, Workspace, SafeTensors, BLAS, IO, MFMA)
   pet/          # PET headers
   mace_polar/   # MACE & MACE-POLAR headers
 src/
-  mlip/         # Unified facade implementation
-  pet/          # PET kernels & runtime
+  core/         # Shared mlip_core library (SafeTensors, vendor BLAS handles, extxyz I/O)
+  mlip/         # Unified mlip::Calculator facade
+  pet/          # PET kernels, DFT-D3 & runtime
   mace/         # MACE & MACE-POLAR kernels & runtime
 apps/           # mlip-eval, pet-eval, mace-eval, pet-batch-probe
 tests/

@@ -1,3 +1,5 @@
+add_subdirectory(core)
+
 if(MLIP_ENABLE_PET)
     add_subdirectory(pet)
 endif()
@@ -18,20 +20,13 @@ target_include_directories(mlip_kokkos PUBLIC
 
 target_link_libraries(mlip_kokkos
     PUBLIC
-        Kokkos::kokkos
-        nlohmann_json::nlohmann_json
+        mlip::core
     PRIVATE
         mlip_warnings
 )
 
 set_target_properties(mlip_kokkos PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(mlip_kokkos PUBLIC cxx_std_20)
-
-if(MLIP_PRECISION STREQUAL "fp64")
-    target_compile_definitions(mlip_kokkos PUBLIC MLIP_FP64)
-elseif(MLIP_PRECISION STREQUAL "fp32")
-    target_compile_definitions(mlip_kokkos PUBLIC MLIP_FP32)
-endif()
 
 if(MLIP_ENABLE_PET)
     target_link_libraries(mlip_kokkos PUBLIC pet_kokkos)

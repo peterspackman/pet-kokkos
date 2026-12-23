@@ -45,7 +45,7 @@
 
 #include <cstdint>
 
-namespace pet::mfma_gemm {
+namespace mlip::mfma_gemm {
 
 typedef float f4 __attribute__((ext_vector_type(4)));
 typedef _Float16 h4 __attribute__((ext_vector_type(4)));
@@ -399,4 +399,144 @@ void launch_lowp(hipStream_t st, int M, int N, int K, Pro A, const typename Low:
                      epi);
 }
 
-}  // namespace pet::mfma_gemm
+// 16-bit (FP16 / BF16) matrix-core GEMM reading BOTH A and B directly from fp32
+// row-major global memory and converting to Low::Vec4 in registers on load
+// (zero intermediate global-memory conversion buffers or extra kernels).
+//   NN == false : C[M, N] = A[M, K] * B[N, K]^T   (K % 4 == 0)
+//   NN == true  : C[M, N] = A[M, K] * B[K, N]     (K % 4 == 0, N % 4 == 0)
+template <class T, class Low, bool NN, class Epi>
+__global__ void __launch_bounds__(T::kThreads, (min_waves<T, Epi>()))
+    gemm_lowp_f32(int M, int N, int K, const float* __restrict__ A, const float* __restrict__ B, Epi epi) {
+  using Elem = typename Low::Elem;
+  using Vec4 = typename Low::Vec4;
+  constexpr int BM = T::BM, BN = T::BN, FM = T::FM, FN = T::FN, NT = T::kThreads;
+  constexpr int AQ = (BM * 8) / NT;
+  constexpr int BQ = (BN * 8) / NT;
+  constexpr int PB = BN + 8;  // padded stride for NN [32][PB] in 16-bit elements
+  constexpr int AS = BM * 32;
+  constexpr int BS = NN ? 32 * PB : BN * 32;
+  constexpr int WS = 16 * (T::WN + 4);
+  constexpr int kHalfFloats = (AS + BS + 1) / 2;
+  __shared__ float smem[kHalfFloats > T::kWaves * WS ? kHalfFloats : T::kWaves * WS];
+  Elem* const As = reinterpret_cast<Elem*>(smem);
+  Elem* const Bs = As + AS;
+  const int tid = threadIdx.x, lane = tid % 64, wave = tid / 64, c = lane % 16, g = lane / 16;
+  const int ntiles = (N + BN - 1) / BN;
+  const int m0 = (blockIdx.x / ntiles) * BM, n0 = (blockIdx.x % ntiles) * BN;
+  const int wm = (wave / (BN / T::WN)) * T::WM, wn = (wave % (BN / T::WN)) * T::WN;
+
+  f4 acc[FM][FN];
+#pragma unroll
+  for (int i = 0; i < FM; ++i)
+#pragma unroll
+    for (int j = 0; j < FN; ++j) acc[i][j] = f4{0, 0, 0, 0};
+
+  float4 ra[AQ], rb[BQ];
+  auto load = [&](int k0) {
+#pragma unroll
+    for (int q = 0; q < AQ; ++q) {
+      const int e = tid + q * NT, r = e / 8, k = k0 + (e % 8) * 4;
+      ra[q] = (m0 + r < M && k < K) ? *reinterpret_cast<const float4*>(A + size_t(m0 + r) * K + k)
+                                    : float4{0, 0, 0, 0};
+    }
+#pragma unroll
+    for (int q = 0; q < BQ; ++q) {
+      const int e = tid + q * NT;
+      if constexpr (NN) {
+        const int r = e / (BN / 4), n = n0 + (e % (BN / 4)) * 4;
+        rb[q] = (k0 + r < K && n < N) ? *reinterpret_cast<const float4*>(B + size_t(k0 + r) * N + n)
+                                      : float4{0, 0, 0, 0};
+      } else {
+        const int r = e / 8, k = k0 + (e % 8) * 4;
+        rb[q] = (n0 + r < N && k < K) ? *reinterpret_cast<const float4*>(B + size_t(n0 + r) * K + k)
+                                      : float4{0, 0, 0, 0};
+      }
+    }
+  };
+  auto store = [&] {
+#pragma unroll
+    for (int q = 0; q < AQ; ++q) {
+      const int e = tid + q * NT;
+      *reinterpret_cast<Vec4*>(As + swz16(e / 8, e % 8)) = Low::from_f4(ra[q]);
+    }
+#pragma unroll
+    for (int q = 0; q < BQ; ++q) {
+      const int e = tid + q * NT;
+      if constexpr (NN) {
+        *reinterpret_cast<Vec4*>(Bs + (e / (BN / 4)) * PB + (e % (BN / 4)) * 4) = Low::from_f4(rb[q]);
+      } else {
+        *reinterpret_cast<Vec4*>(Bs + swz16(e / 8, e % 8)) = Low::from_f4(rb[q]);
+      }
+    }
+  };
+  auto compute = [&] {
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      Vec4 af[FM], bf[FN];
+#pragma unroll
+      for (int i = 0; i < FM; ++i) af[i] = *reinterpret_cast<const Vec4*>(As + swz16(wm + 16 * i + c, s * 4 + g));
+#pragma unroll
+      for (int j = 0; j < FN; ++j) {
+        if constexpr (NN) {
+          const Elem* p = Bs + (s * 16 + 4 * g) * PB + wn + 16 * j + c;
+          bf[j] = Vec4{p[0], p[PB], p[2 * PB], p[3 * PB]};
+        } else {
+          bf[j] = *reinterpret_cast<const Vec4*>(Bs + swz16(wn + 16 * j + c, s * 4 + g));
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < FM; ++i)
+#pragma unroll
+        for (int j = 0; j < FN; ++j) acc[i][j] = Low::mma(bf[j], af[i], acc[i][j]);
+    }
+  };
+
+  const int nk = (K + 31) / 32;
+  load(0);
+  for (int t = 0; t < nk; ++t) {
+    store();
+    __syncthreads();
+    if (t + 1 < nk) load((t + 1) * 32);
+    compute();
+    __syncthreads();
+  }
+
+  constexpr int WN = T::WN, LPR = WN / 4, RPI = 64 / LPR, NP = 16 / RPI;
+  float* const ws = smem + wave * WS;
+  const int lc = (lane % LPR) * 4, lr = lane / LPR, col = n0 + wn + lc;
+  typename Epi::Col cl;
+  if (col < N) epi.col(col, cl);
+#pragma unroll
+  for (int i = 0; i < FM; ++i) {
+#pragma unroll
+    for (int j = 0; j < FN; ++j)
+      *reinterpret_cast<float4*>(ws + c * (WN + 4) + 16 * j + 4 * g) =
+          float4{acc[i][j][0], acc[i][j][1], acc[i][j][2], acc[i][j][3]};
+    __builtin_amdgcn_wave_barrier();
+    float4 v4[NP];
+    typename Epi::Row in[NP];
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+      const int r = m0 + wm + 16 * i + lr + p * RPI;
+      v4[p] = *reinterpret_cast<const float4*>(ws + (lr + p * RPI) * (WN + 4) + lc);
+      if (r < M && col < N) epi.row(r, col, in[p]);
+    }
+    __builtin_amdgcn_wave_barrier();
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+      const int r = m0 + wm + 16 * i + lr + p * RPI;
+      if (r < M && col < N) {
+        const float v[4] = {v4[p].x, v4[p].y, v4[p].z, v4[p].w};
+        epi.run(r, col, v, cl, in[p]);
+      }
+    }
+  }
+}
+
+template <class T, class Low, bool NN, class Epi>
+void launch_lowp_f32(hipStream_t st, int M, int N, int K, const float* A, const float* B, Epi epi) {
+  const int blocks = ((M + T::BM - 1) / T::BM) * ((N + T::BN - 1) / T::BN);
+  hipLaunchKernelGGL((gemm_lowp_f32<T, Low, NN, Epi>), dim3(blocks), dim3(T::kThreads), 0, st, M, N, K, A, B, epi);
+}
+
+}  // namespace mlip::mfma_gemm

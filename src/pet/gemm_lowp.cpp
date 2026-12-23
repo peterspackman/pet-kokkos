@@ -210,9 +210,9 @@ bool run(Net alpha, const View2D& A, const View2D& W, bool tw, Net beta, const V
   if (m == 0 || k % 16 || n % 16 || reinterpret_cast<std::uintptr_t>(C.data()) % 16) return false;
   if (int(tw ? W.extent(1) : W.extent(0)) != k) return false;
 
-  constexpr std::size_t kWs = 32u << 20;
-  static cublasLtHandle_t lt = [] { cublasLtHandle_t h; cublasLtCreate(&h); return h; }();
-  static void* ws = [] { void* p = nullptr; cudaMalloc(&p, kWs); return p; }();
+  std::size_t kWs = 0;
+  cublasLtHandle_t lt = mlip::blas::cublaslt_handle();
+  void* ws = mlip::blas::cublaslt_workspace(&kWs);
   const bool has_bias = bias.extent(0) > 0;
   const Plan& p = plan(lt, F::type, m, n, k, ldc, has_bias, kWs);
   if (!p.ok) return false;

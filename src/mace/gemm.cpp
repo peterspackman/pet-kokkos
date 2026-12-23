@@ -1,14 +1,22 @@
 #include "mace_polar/gemm.hpp"
 
+#include "mlip/blas.hpp"
+
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
-#include <mutex>
 #include <stdexcept>
+#include <type_traits>
 
 #if defined(KOKKOS_ENABLE_CUDA)
 #include <cublas_v2.h>
 #elif defined(KOKKOS_ENABLE_HIP)
 #include <rocblas/rocblas.h>
+#if defined(KOKKOS_ARCH_AMD_GFX90A) || defined(KOKKOS_ARCH_AMD_GFX940) || \
+    defined(KOKKOS_ARCH_AMD_GFX942) || defined(KOKKOS_ARCH_AMD_GFX942_APU)
+#define MACE_POLAR_HAVE_MFMA_LOWP 1
+#include "mlip/mfma_gemm.hpp"
+#endif
 #elif defined(MACE_POLAR_HAVE_CBLAS)
 #include <cblas.h>
 #endif
@@ -19,6 +27,8 @@ namespace {
 
 std::atomic<GemmMode>& global_gemm_mode() {
   static std::atomic<GemmMode> m = [] {
+    if (const char* e = std::getenv("MACE_POLAR_FP16"); e && e[0] == '1')
+      return GemmMode::FP16;
     if (const char* e = std::getenv("MACE_POLAR_BF16"); e && e[0] == '1')
       return GemmMode::BF16;
     if (const char* e = std::getenv("MACE_POLAR_TF32"); e && e[0] == '1')
@@ -34,98 +44,78 @@ GemmMode active_gemm_mode() {
   return tls_gemm_mode.has_value() ? *tls_gemm_mode : global_gemm_mode().load(std::memory_order_relaxed);
 }
 
-#if defined(KOKKOS_ENABLE_CUDA)
-struct CublasState {
-  std::mutex mtx;
-  cublasHandle_t handle = nullptr;
-  cudaStream_t last_stream = nullptr;
-  cublasMath_t last_math = CUBLAS_DEFAULT_MATH;
-  bool hook_registered = false;
-};
-
-CublasState& cublas_state() {
-  static CublasState st;
-  return st;
-}
-
-cublasHandle_t get_cublas_handle() {
-  auto& st = cublas_state();
-  std::lock_guard<std::mutex> lk(st.mtx);
-  if (!st.handle) {
-    if (cublasCreate(&st.handle) != CUBLAS_STATUS_SUCCESS)
-      throw std::runtime_error("cublasCreate failed");
-    st.last_stream = nullptr;
-    st.last_math = CUBLAS_DEFAULT_MATH;
-    if (!st.hook_registered) {
-      st.hook_registered = true;
-      Kokkos::push_finalize_hook([]() {
-        auto& s = cublas_state();
-        std::lock_guard<std::mutex> g(s.mtx);
-        if (s.handle) {
-          cublasDestroy(s.handle);
-          s.handle = nullptr;
-          s.last_stream = nullptr;
-        }
-      });
+#if defined(KOKKOS_ENABLE_HIP) && defined(MACE_POLAR_HAVE_MFMA_LOWP)
+struct ScaleAccumEpi {
+  struct Col {};
+  struct Row {
+    float4 c;
+  };
+  float* C;
+  int N;
+  float alpha;
+  float beta;
+  __device__ void col(int, Col&) const {}
+  __device__ void row(int r, int c, Row& in) const {
+    if (beta != 0.0f) {
+      in.c = *reinterpret_cast<const float4*>(C + size_t(r) * N + c);
+    } else {
+      in.c = float4{0.0f, 0.0f, 0.0f, 0.0f};
     }
   }
-  const cudaStream_t stream = ExecSpace().cuda_stream();
-  if (stream != st.last_stream) {
-    cublasSetStream(st.handle, stream);
-    st.last_stream = stream;
+  __device__ void run(int r, int c, const float v[4], const Col&, const Row& in) const {
+    float4 out{alpha * v[0], alpha * v[1], alpha * v[2], alpha * v[3]};
+    if (beta != 0.0f) {
+      out.x += beta * in.c.x;
+      out.y += beta * in.c.y;
+      out.z += beta * in.c.z;
+      out.w += beta * in.c.w;
+    }
+    *reinterpret_cast<float4*>(C + size_t(r) * N + c) = out;
   }
+};
+
+template <class Low, bool NN>
+void launch_mace_mfma(hipStream_t st, int M, int N, int K, const float* A, const float* B,
+                      float* C, float alpha, float beta) {
+  namespace mg = mlip::mfma_gemm;
+  using Large = mg::Tile<128, 128, 64, 64>;
+  using Mid = mg::Tile<128, 64, 64, 32>;
+  using Small = mg::Tile<64, 64, 32, 32>;
+  ScaleAccumEpi epi{C, N, alpha, beta};
+  if (M >= 128 && N >= 128) {
+    mg::launch_lowp_f32<Large, Low, NN>(st, M, N, K, A, B, epi);
+  } else if (M >= 128 && N >= 64) {
+    mg::launch_lowp_f32<Mid, Low, NN>(st, M, N, K, A, B, epi);
+  } else {
+    mg::launch_lowp_f32<Small, Low, NN>(st, M, N, K, A, B, epi);
+  }
+}
+
+bool try_mfma_lowp_gemm(int M, int N, int K, const float* A, int lda, const float* B, int ldb,
+                        float* C, int ldc, float alpha, float beta, bool transA, bool transB) {
   const GemmMode gm = active_gemm_mode();
-  const cublasMath_t math =
-      (gm == GemmMode::TF32 || gm == GemmMode::BF16) ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
-  if (math != st.last_math) {
-    cublasSetMathMode(st.handle, math);
-    st.last_math = math;
-  }
-  return st.handle;
-}
-#elif defined(KOKKOS_ENABLE_HIP)
-struct RocblasState {
-  std::mutex mtx;
-  rocblas_handle handle = nullptr;
-  hipStream_t last_stream = nullptr;
-  bool hook_registered = false;
-  Kokkos::View<rocblas_bfloat16*, MemSpace> bf16_a;
-  Kokkos::View<rocblas_bfloat16*, MemSpace> bf16_b;
-};
+  if (gm != GemmMode::BF16 && gm != GemmMode::FP16) return false;
+  if (transA) return false;
+  if (M < 32 || N < 32 || K < 16) return false;
+  if ((K & 3) != 0 || (N & 3) != 0) return false;
+  // Tight row-major layouts only (matches Kokkos::LayoutRight contiguous views).
+  if (lda != K || ldc != N) return false;
+  if (transB ? (ldb != K) : (ldb != N)) return false;
+  const auto aligned16 = [](const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
+  if (!aligned16(A) || !aligned16(B) || !aligned16(C)) return false;
+  // Require enough work to amortize matrix-core tile granularity.
+  const std::size_t flops = std::size_t(M) * std::size_t(N) * std::size_t(K);
+  if (flops < (1ULL << 19)) return false;
 
-RocblasState& rocblas_state() {
-  static RocblasState st;
-  return st;
-}
-
-rocblas_handle get_rocblas_handle() {
-  auto& st = rocblas_state();
-  std::lock_guard<std::mutex> lk(st.mtx);
-  if (!st.handle) {
-    if (rocblas_create_handle(&st.handle) != rocblas_status_success)
-      throw std::runtime_error("rocblas_create_handle failed");
-    st.last_stream = nullptr;
-    if (!st.hook_registered) {
-      st.hook_registered = true;
-      Kokkos::push_finalize_hook([]() {
-        auto& s = rocblas_state();
-        std::lock_guard<std::mutex> g(s.mtx);
-        s.bf16_a = Kokkos::View<rocblas_bfloat16*, MemSpace>();
-        s.bf16_b = Kokkos::View<rocblas_bfloat16*, MemSpace>();
-        if (s.handle) {
-          rocblas_destroy_handle(s.handle);
-          s.handle = nullptr;
-          s.last_stream = nullptr;
-        }
-      });
-    }
+  const hipStream_t st = ExecSpace().hip_stream();
+  if (gm == GemmMode::FP16) {
+    if (transB) launch_mace_mfma<mlip::mfma_gemm::Fp16, false>(st, M, N, K, A, B, C, alpha, beta);
+    else launch_mace_mfma<mlip::mfma_gemm::Fp16, true>(st, M, N, K, A, B, C, alpha, beta);
+  } else {
+    if (transB) launch_mace_mfma<mlip::mfma_gemm::Bf16, false>(st, M, N, K, A, B, C, alpha, beta);
+    else launch_mace_mfma<mlip::mfma_gemm::Bf16, true>(st, M, N, K, A, B, C, alpha, beta);
   }
-  const hipStream_t stream = ExecSpace().hip_stream();
-  if (stream != st.last_stream) {
-    rocblas_set_stream(st.handle, stream);
-    st.last_stream = stream;
-  }
-  return st.handle;
+  return true;
 }
 #endif
 
@@ -146,7 +136,7 @@ void gemm_dispatch(Kokkos::View<T**, LR, MemSpace> C, Kokkos::View<T**, LR, MemS
   const int ldc = static_cast<int>(C.extent(1));
 
 #if defined(KOKKOS_ENABLE_CUDA)
-  cublasHandle_t handle = get_cublas_handle();
+  cublasHandle_t handle = mlip::blas::cublas_handle();
   const cublasOperation_t op_b = transB ? CUBLAS_OP_T : CUBLAS_OP_N;
   const cublasOperation_t op_a = transA ? CUBLAS_OP_T : CUBLAS_OP_N;
   cublasStatus_t st;
@@ -154,13 +144,28 @@ void gemm_dispatch(Kokkos::View<T**, LR, MemSpace> C, Kokkos::View<T**, LR, MemS
     st = cublasDgemm(handle, op_b, op_a, N, M, K, &alpha, B.data(), ldb, A.data(), lda, &beta,
                      C.data(), ldc);
   } else {
-    st = cublasSgemm(handle, op_b, op_a, N, M, K, &alpha, B.data(), ldb, A.data(), lda, &beta,
-                     C.data(), ldc);
+    const GemmMode gm = active_gemm_mode();
+    if (gm == GemmMode::TF32 || gm == GemmMode::BF16 || gm == GemmMode::FP16) {
+      st = cublasGemmEx(handle, op_b, op_a, N, M, K, &alpha, B.data(), CUDA_R_32F, ldb, A.data(),
+                        CUDA_R_32F, lda, &beta, C.data(), CUDA_R_32F, ldc,
+                        CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT);
+    } else {
+      st = cublasSgemm(handle, op_b, op_a, N, M, K, &alpha, B.data(), ldb, A.data(), lda, &beta,
+                       C.data(), ldc);
+    }
   }
   if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS gemm failed");
 
 #elif defined(KOKKOS_ENABLE_HIP)
-  rocblas_handle handle = get_rocblas_handle();
+  if constexpr (std::is_same_v<T, float>) {
+#if defined(MACE_POLAR_HAVE_MFMA_LOWP)
+    if (try_mfma_lowp_gemm(M, N, K, A.data(), lda, B.data(), ldb, C.data(), ldc, alpha, beta,
+                           transA, transB)) {
+      return;
+    }
+#endif
+  }
+  rocblas_handle handle = mlip::blas::rocblas_handle_get();
   const rocblas_operation op_b = transB ? rocblas_operation_transpose : rocblas_operation_none;
   const rocblas_operation op_a = transA ? rocblas_operation_transpose : rocblas_operation_none;
   rocblas_status st;
@@ -168,44 +173,8 @@ void gemm_dispatch(Kokkos::View<T**, LR, MemSpace> C, Kokkos::View<T**, LR, MemS
     st = rocblas_dgemm(handle, op_b, op_a, N, M, K, &alpha, B.data(), ldb, A.data(), lda, &beta,
                        C.data(), ldc);
   } else {
-    const std::size_t flops = std::size_t(M) * std::size_t(N) * std::size_t(K);
-    if (active_gemm_mode() == GemmMode::BF16 && flops >= (1ULL << 23)) {
-      const std::size_t na = std::size_t(A.extent(0)) * std::size_t(A.extent(1));
-      const std::size_t nb = std::size_t(B.extent(0)) * std::size_t(B.extent(1));
-      auto& rst = rocblas_state();
-      Kokkos::View<rocblas_bfloat16*, MemSpace> ba, bb;
-      {
-        std::lock_guard<std::mutex> lk(rst.mtx);
-        if (rst.bf16_a.extent(0) < na) {
-          Kokkos::fence();
-          rst.bf16_a = Kokkos::View<rocblas_bfloat16*, MemSpace>(
-              Kokkos::view_alloc(Kokkos::WithoutInitializing, "mp:bf16_a"), na);
-        }
-        if (rst.bf16_b.extent(0) < nb) {
-          Kokkos::fence();
-          rst.bf16_b = Kokkos::View<rocblas_bfloat16*, MemSpace>(
-              Kokkos::view_alloc(Kokkos::WithoutInitializing, "mp:bf16_b"), nb);
-        }
-        ba = rst.bf16_a;
-        bb = rst.bf16_b;
-      }
-      const float* pa = A.data();
-      const float* pb = B.data();
-      Kokkos::parallel_for(
-          "mp::f32_to_bf16_a", RangePolicy(0, na),
-          KOKKOS_LAMBDA(const std::size_t i) { ba(i) = rocblas_bfloat16(pa[i]); });
-      Kokkos::parallel_for(
-          "mp::f32_to_bf16_b", RangePolicy(0, nb),
-          KOKKOS_LAMBDA(const std::size_t i) { bb(i) = rocblas_bfloat16(pb[i]); });
-      st = rocblas_gemm_ex(handle, op_b, op_a, N, M, K, &alpha, bb.data(),
-                           rocblas_datatype_bf16_r, ldb, ba.data(), rocblas_datatype_bf16_r, lda,
-                           &beta, C.data(), rocblas_datatype_f32_r, ldc, C.data(),
-                           rocblas_datatype_f32_r, ldc, rocblas_datatype_f32_r,
-                           rocblas_gemm_algo_standard, 0, 0);
-    } else {
-      st = rocblas_sgemm(handle, op_b, op_a, N, M, K, &alpha, B.data(), ldb, A.data(), lda, &beta,
-                         C.data(), ldc);
-    }
+    st = rocblas_sgemm(handle, op_b, op_a, N, M, K, &alpha, B.data(), ldb, A.data(), lda, &beta,
+                       C.data(), ldc);
   }
   if (st != rocblas_status_success) throw std::runtime_error("rocBLAS gemm failed");
 

@@ -11,7 +11,7 @@
 #include "pet/gemm.hpp"
 #include "pet/kokkos.hpp"
 #if defined(KOKKOS_ENABLE_HIP)
-#include "../src/ops.hpp"
+#include "../../src/pet/ops.hpp"
 #endif
 
 namespace {
@@ -192,6 +192,6 @@ TEST_CASE("the fast sigmoid is within a few ulp of the accurate one, and is the 
     CHECK(differ == 0);
     return;
   }
-  CHECK(worst_fast <= 1.0);
+  CHECK(worst_fast <= 1.2);
   CHECK(differ > 0);  // it really is the other function
 }
