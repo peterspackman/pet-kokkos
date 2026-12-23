@@ -144,8 +144,9 @@ class PairPET : public Pair {
   void alltoall_rows(const char *out, int width, char *in);
   void forward_atoms();
 
- private:
   void allocate();
+
+ private:
   void set(int n, bool half);
 };
 

@@ -31,6 +31,25 @@ Sign conventions are uniform across all architectures:
 - `virial = -V * stress = -dEdstrain` in symmetric Voigt `[xx, yy, zz, xy, xz, yz]` (eV)
 - `stress_ase_voigt = dEdstrain / V` in ASE Voigt `[xx, yy, zz, yz, xz, xy]` (eV/Å³)
 
+## Python & ASE (`mlip_kokkos`)
+
+```python
+import mlip_kokkos
+from mlip_kokkos.ase import MLIPCalculator
+
+# Auto-detects PET, MACE, and MACE-POLAR; supports optional DFT-D3
+calc = mlip_kokkos.Calculator("models/mace-polar-1-s")
+res = calc.compute(numbers, positions, cell, pbc=(True, True, True), charge=0.0, spin_multiplicity=1.0)
+
+atoms.calc = MLIPCalculator("models/mace-omat-0-medium", d3="pbe")
+```
+
+A backward-compatible `pet_kokkos` shim (`PETCalculator`) is also included. Install with `pip install .` (or `uv pip install .`).
+
+## LAMMPS (`ML-MLIP`)
+
+Patch a LAMMPS tree with `lammps/patch_lammps.sh /path/to/lammps` and configure with `-D PKG_ML-MLIP=ON` (and `-D PKG_KOKKOS=ON` for GPU-resident `pair_style mlip/kk` and `pet/kk`). See [lammps/README.md](lammps/README.md).
+
 ## Building
 
 ```bash

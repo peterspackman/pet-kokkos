@@ -19,7 +19,7 @@ target_link_libraries(mlip_core
 )
 
 set_target_properties(mlip_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_features(mlip_core PUBLIC cxx_std_20)
+target_compile_features(mlip_core PUBLIC cxx_std_17)
 
 if(MLIP_PRECISION STREQUAL "fp64")
     target_compile_definitions(mlip_core PUBLIC MLIP_FP64)

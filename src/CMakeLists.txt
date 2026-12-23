@@ -26,7 +26,7 @@ target_link_libraries(mlip_kokkos
 )
 
 set_target_properties(mlip_kokkos PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_features(mlip_kokkos PUBLIC cxx_std_20)
+target_compile_features(mlip_kokkos PUBLIC cxx_std_17)
 
 if(MLIP_ENABLE_PET)
     target_link_libraries(mlip_kokkos PUBLIC pet_kokkos)

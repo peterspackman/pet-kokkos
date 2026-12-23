@@ -25,7 +25,7 @@ target_link_libraries(mace_polar
 )
 
 set_target_properties(mace_polar PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_features(mace_polar PUBLIC cxx_std_20)
+target_compile_features(mace_polar PUBLIC cxx_std_17)
 
 if(MACE_POLAR_PRECISION STREQUAL "fp64")
     target_compile_definitions(mace_polar PUBLIC MACE_POLAR_FP64)

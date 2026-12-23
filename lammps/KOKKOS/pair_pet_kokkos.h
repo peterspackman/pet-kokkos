@@ -56,9 +56,11 @@ template <class DeviceType> class PairPETKokkos : public PairPET, public KokkosB
   void atoms_map(const pet::RView1D &owner);
   const double *positions();
 
- private:
+ protected:
   typename AT::tdual_efloat_1d k_eatom;
   typename AT::tdual_virial_array k_vatom;
+
+ private:
   Kokkos::View<double *[3], Kokkos::LayoutRight, DeviceType> x_rows;  // x, if LAMMPS's is not row-major
   Kokkos::View<int *, DeviceType> d_type_z, d_z, d_owned_by_tag, d_image_of;  // for a rebuild on the device
   bool mpi_gpu_aware() const override;
