@@ -1,4 +1,4 @@
-"""Unified mlip_kokkos Python tests: PET, MACE, MACE-POLAR, D3, and ASE MLIPCalculator."""
+"""Unified mlip_kk Python tests: PET, MACE, MACE-POLAR, D3, and ASE MLIPCalculator."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import mlip_kokkos
+import mlip_kk
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = ROOT / "models"
@@ -24,11 +24,11 @@ def _require_model(name: str) -> str:
 
 def test_detect_architecture():
     if (MODELS / "pet-mad-xs.json").exists():
-        assert mlip_kokkos.detect_architecture(str(MODELS / "pet-mad-xs")) == "pet"
+        assert mlip_kk.detect_architecture(str(MODELS / "pet-mad-xs")) == "pet"
     if (MODELS / "mace-off23-small.json").exists():
-        assert mlip_kokkos.detect_architecture(str(MODELS / "mace-off23-small")) == "mace"
+        assert mlip_kk.detect_architecture(str(MODELS / "mace-off23-small")) == "mace"
     if (MODELS / "mace-polar-1-s.json").exists():
-        assert mlip_kokkos.detect_architecture(str(MODELS / "mace-polar-1-s")) == "mace-polar"
+        assert mlip_kk.detect_architecture(str(MODELS / "mace-polar-1-s")) == "mace-polar"
 
 
 @pytest.mark.parametrize(
@@ -45,7 +45,7 @@ def test_mace_and_polar_goldens(model_name, golden_name, expected_arch):
         pytest.skip(f"missing {golden_path}")
 
     cases = json.loads(golden_path.read_text())["cases"]
-    calc = mlip_kokkos.Calculator(prefix)
+    calc = mlip_kk.Calculator(prefix)
     assert calc.architecture == expected_arch
     assert calc.cutoff > 0.0
 
@@ -102,9 +102,9 @@ def test_mace_with_d3():
     cell = np.diag([6.5, 6.5, 6.5])
     pbc = (True, True, True)
 
-    plain = mlip_kokkos.Calculator(prefix)
-    with_d3 = mlip_kokkos.Calculator(prefix, d3="pbe", d3_atm=True)
-    d3 = mlip_kokkos.D3("pbe", atm=True)
+    plain = mlip_kk.Calculator(prefix)
+    with_d3 = mlip_kk.Calculator(prefix, d3="pbe", d3_atm=True)
+    d3 = mlip_kk.D3("pbe", atm=True)
 
     a = with_d3.compute(z, pos, cell, pbc)
     b = plain.compute(z, pos, cell, pbc)
@@ -123,7 +123,7 @@ def test_mace_with_d3():
 def test_ase_mlip_calculator_fd(model_name):
     pytest.importorskip("ase")
     from ase import Atoms
-    from mlip_kokkos.ase import MLIPCalculator
+    from mlip_kk.ase import MLIPCalculator
 
     prefix = _require_model(model_name)
     atoms = Atoms(

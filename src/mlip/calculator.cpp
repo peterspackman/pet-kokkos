@@ -896,7 +896,7 @@ Calculator::Calculator(const std::string& json_path, const std::string& safetens
 #else
     throw std::runtime_error(
         "mlip: model '" + json_path +
-        "' requires PET support, but mlip-kokkos was built with MLIP_ENABLE_PET=OFF");
+        "' requires PET support, but mlip-kk was built with MLIP_ENABLE_PET=OFF");
 #endif
   } else if (target == Architecture::MACE || target == Architecture::PolarMACE) {
 #if defined(MLIP_HAVE_MACE)
@@ -927,7 +927,7 @@ Calculator::Calculator(const std::string& json_path, const std::string& safetens
 #else
     throw std::runtime_error(
         "mlip: model '" + json_path +
-        "' requires MACE support, but mlip-kokkos was built with MLIP_ENABLE_MACE=OFF");
+        "' requires MACE support, but mlip-kk was built with MLIP_ENABLE_MACE=OFF");
 #endif
   } else {
     throw std::runtime_error("mlip: unsupported architecture");

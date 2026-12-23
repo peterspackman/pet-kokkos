@@ -1,11 +1,11 @@
-# mlip-kokkos
+# mlip-kk
 
 Pure C++/Kokkos inference and analytic gradient engine for machine-learning interatomic potentials (**PET**, **MACE**, and **MACE-POLAR**), with zero `libtorch` dependency at runtime and first-class support for CPU (OpenMP/Serial/Threads), NVIDIA CUDA, and AMD HIP (MI250X/CDNA).
 
 ## Supported Architectures
 
 - **PET** (Point Edge Transformer — `pet-mad`, `pet-mols`, `pet-omol`, `pet-oam`, `pet-omad`): custom CUTLASS & AMD MFMA fused GEMMs, flash/MFMA attention, adaptive cutoffs, exact HVP, DFT-D3, metatomic & Python bindings. See [docs/PET_README.md](docs/PET_README.md).
-- **MACE & MACE-POLAR** (`mace-off23`, `mace-omat-0`, `mace-mp`, `mace-polar-1`): exact spherical harmonics, Chebyshev/cubic spline radials, coupled-basis symmetric contractions, Gaussian-type orbital multipole electrostatics + Fukui equilibration + external fields, and zero-copy device neighbor injection. See [docs/MACE_README.md](docs/MACE_README.md).
+- **MACE & MACE-POLAR** (`mace-off23`, `mace-omat-0`, `mace-mp`, `mace-polar-1`): exact spherical harmonics, Chebyshev/cubic spline radials, coupled-basis symmetric contractions, Gaussian-type orbital multipole electrostatics (direct Ewald + `KokkosFFT` $O(N \log N)$ smooth-PME), Fukui equilibration, external electric fields, and zero-copy device neighbor injection. See [docs/MACE_README.md](docs/MACE_README.md).
 
 ## Unified C++ API (`mlip::`)
 
@@ -31,14 +31,14 @@ Sign conventions are uniform across all architectures:
 - `virial = -V * stress = -dEdstrain` in symmetric Voigt `[xx, yy, zz, xy, xz, yz]` (eV)
 - `stress_ase_voigt = dEdstrain / V` in ASE Voigt `[xx, yy, zz, yz, xz, xy]` (eV/Å³)
 
-## Python & ASE (`mlip_kokkos`)
+## Python & ASE (`mlip_kk`)
 
 ```python
-import mlip_kokkos
-from mlip_kokkos.ase import MLIPCalculator
+import mlip_kk
+from mlip_kk.ase import MLIPCalculator
 
 # Auto-detects PET, MACE, and MACE-POLAR; supports optional DFT-D3
-calc = mlip_kokkos.Calculator("models/mace-polar-1-s")
+calc = mlip_kk.Calculator("models/mace-polar-1-s")
 res = calc.compute(numbers, positions, cell, pbc=(True, True, True), charge=0.0, spin_multiplicity=1.0)
 
 atoms.calc = MLIPCalculator("models/mace-omat-0-medium", d3="pbe")
@@ -55,15 +55,14 @@ Patch a LAMMPS tree with `lammps/patch_lammps.sh /path/to/lammps` and configure 
 ```bash
 # OpenMP CPU (mixed precision: FP32 network, FP64 geometry/accumulators)
 cmake -B build-omp -DMLIP_BACKEND=openmp -DMLIP_PRECISION=mixed
-cmake --build build-omp -j
+cmake --build build-omp -j 4
 ctest --test-dir build-omp --output-on-failure
 
-# NVIDIA CUDA
+# NVIDIA CUDA (with CUTLASS fused GEMMs & KokkosFFT cuFFT smooth-PME)
 cmake -B build-cuda -DMLIP_BACKEND=cuda -DMLIP_PRECISION=mixed \
       -DCMAKE_CXX_COMPILER=$(pwd)/build-cuda/_deps/kokkos-src/bin/nvcc_wrapper
-# (or with nvcc_wrapper from your CPM cache)
 
-# AMD HIP (e.g. Setonix MI250X)
+# AMD HIP (e.g. Setonix MI250X, with MFMA GEMMs & KokkosFFT hipFFT smooth-PME)
 cmake -B build-hip -DMLIP_BACKEND=hip -DMLIP_PRECISION=mixed \
       -DCMAKE_CXX_COMPILER=hipcc -DKokkos_ARCH_AMD_GFX90A=ON
 ```
@@ -76,7 +75,8 @@ cmake -B build-hip -DMLIP_BACKEND=hip -DMLIP_PRECISION=mixed \
 | `MLIP_PRECISION` | `mixed` | `mixed` (FP32 net / FP64 geom), `fp64`, `fp32` |
 | `MLIP_ENABLE_PET` | `ON` | Build the PET backend (`pet::kokkos`) |
 | `MLIP_ENABLE_MACE` | `ON` | Build the MACE / MACE-POLAR backend (`mace::kokkos`) |
-| `MLIP_BUILD_APPS` | `ON` (top-level) | Build `mlip-eval`, `pet-eval`, `mace-eval` |
+| `MLIP_WITH_FFT` | `AUTO` | `AUTO \| ON \| OFF` (`KokkosFFT` smooth-PME for MACE-POLAR; override at runtime via `MLIP_PME=0\|1`) |
+| `MLIP_BUILD_APPS` | `ON` (top-level) | Build `mlip-kk`, `pet-eval`, `mace-eval` |
 | `MLIP_BUILD_TESTS` | `ON` (top-level) | Build PET, MACE, and facade test suites |
 | `MLIP_BUILD_PYTHON` | `OFF` | Build Python bindings (`nanobind`) |
 | `MLIP_BUILD_METATOMIC` | `OFF` | Build metatomic plugin |
@@ -84,7 +84,7 @@ cmake -B build-hip -DMLIP_BACKEND=hip -DMLIP_PRECISION=mixed \
 ### CMake Targets
 
 - `mlip::core` — shared Kokkos types, `Workspace`, `SafeTensors`, vendor BLAS handles, `extxyz` I/O, and HIP MFMA kernels
-- `mlip::kokkos` — unified `mlip::Calculator` facade (links `mlip::core` + enabled backends)
+- `mlip::kk` (alias `mlip::kokkos`) — unified `mlip::Calculator` facade (links `mlip::core` + enabled backends)
 - `pet::kokkos` — direct PET library (when `MLIP_ENABLE_PET=ON`)
 - `mace::kokkos` / `mace_polar::mace_polar` — direct MACE / MACE-POLAR library (when `MLIP_ENABLE_MACE=ON`)
 
@@ -92,15 +92,15 @@ cmake -B build-hip -DMLIP_BACKEND=hip -DMLIP_PRECISION=mixed \
 
 ```
 include/
-  mlip/         # Unified facade & shared core headers (Calculator, Workspace, SafeTensors, BLAS, IO, MFMA)
+  mlip/         # Unified facade, engine contract & shared core headers
   pet/          # PET headers
   mace_polar/   # MACE & MACE-POLAR headers
 src/
   core/         # Shared mlip_core library (SafeTensors, vendor BLAS handles, extxyz I/O)
-  mlip/         # Unified mlip::Calculator facade
+  mlip/         # Unified mlip::Calculator facade & MACE MD edge session
   pet/          # PET kernels, DFT-D3 & runtime
-  mace/         # MACE & MACE-POLAR kernels & runtime
-apps/           # mlip-eval, pet-eval, mace-eval, pet-batch-probe
+  mace/         # MACE & MACE-POLAR kernels, smooth-PME & runtime
+apps/           # mlip-kk, pet-eval, mace-eval, pet-batch-probe
 tests/
   test_mlip_facade.cpp
   pet/          # PET Catch2 test suite & goldens
@@ -108,7 +108,7 @@ tests/
 tools/
   pet/          # PET converters & profiling tools
   mace/         # MACE / MACE-POLAR converters & golden generators
-lammps/         # LAMMPS pair styles
+lammps/         # Unified LAMMPS MLIP-KK package (mlip, mlip/kk, pet, pet/kk)
 metatomic/      # Metatomic plugin
-python/         # Python package
+python/         # Python package (mlip_kk + pet_kokkos shim)
 ```

@@ -1,14 +1,14 @@
-"""mlip-kokkos: unified PET, MACE, and MACE-POLAR interatomic potentials on Kokkos.
+"""mlip-kk: unified PET, MACE, and MACE-POLAR interatomic potentials on Kokkos.
 
->>> import mlip_kokkos
->>> calc = mlip_kokkos.Calculator("models/mace-polar-1-s")
+>>> import mlip_kk
+>>> calc = mlip_kk.Calculator("models/mace-polar-1-s")
 >>> result = calc.compute(numbers, positions, cell, pbc=(True, True, True))
 >>> result["energy"], result["forces"], result["virial"]
 
 Auto-detects PET, MACE, and PolarMACE checkpoints from their JSON metadata.
 Units are Angstrom, eV, eV/A. ``virial`` is W = +V * stress in symmetric Voigt
 order [xx, yy, zz, xy, xz, yz] (matching pet_kokkos). For ASE, see
-``mlip_kokkos.ase.MLIPCalculator``.
+``mlip_kk.ase.MLIPCalculator``.
 """
 
 from __future__ import annotations

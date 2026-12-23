@@ -3,7 +3,7 @@ requires = ["scikit-build-core>=0.10", "nanobind>=2.4"]
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "mlip-kokkos"
+name = "mlip-kk"
 dynamic = ["version", "dependencies"]
 description = "Unified Kokkos inference for PET, MACE, and MACE-POLAR interatomic potentials on CPU and GPU"
 readme = "README.md"
@@ -19,7 +19,7 @@ test = ["pytest>=8", "ase>=3.23", "phonopy>=2.20", "scipy>=1.10"]
 minimum-version = "build-system.requires"
 experimental = true
 build-dir = "build-py/{wheel_tag}"
-wheel.packages = ["python/mlip_kokkos", "python/pet_kokkos"]
+wheel.packages = ["python/mlip_kk", "python/pet_kokkos"]
 install.components = ["python"]
 wheel.py-api = "cp312"
 sdist.exclude = ["build*", "models", ".venv", "lammps/examples/*.data"]
@@ -47,25 +47,25 @@ inherit.cmake.define = "append"
 cmake.define.MLIP_BACKEND = { env = "MLIP_BACKEND", default = "threads" }
 
 [[tool.scikit-build.overrides]]
-if.env.MLIP_KOKKOS_VARIANT = "cu12"
+if.env.MLIP_KK_VARIANT = "cu12"
 inherit.cmake.define = "append"
 build-dir = "build-py/cu12-{wheel_tag}"
 cmake.define = { MLIP_BACKEND = "cuda", Kokkos_ARCH_AMPERE80 = "ON", MLIP_PYTHON_NVIDIA_WHEELS = "ON", CMAKE_CXX_COMPILER = { env = "MLIP_NVCC_WRAPPER", default = "nvcc_wrapper" } }
 
 [[tool.scikit-build.overrides]]
-if.env.MLIP_KOKKOS_VARIANT = "cu13"
+if.env.MLIP_KK_VARIANT = "cu13"
 inherit.cmake.define = "append"
 build-dir = "build-py/cu13-{wheel_tag}"
 cmake.define = { MLIP_BACKEND = "cuda", Kokkos_ARCH_AMPERE80 = "ON", MLIP_PYTHON_NVIDIA_WHEELS = "ON", CMAKE_CXX_COMPILER = { env = "MLIP_NVCC_WRAPPER", default = "nvcc_wrapper" } }
 
 [[tool.scikit-build.overrides]]
-if.env.MLIP_KOKKOS_VARIANT = "rocm6"
+if.env.MLIP_KK_VARIANT = "rocm6"
 inherit.cmake.define = "append"
 build-dir = "build-py/rocm6-{wheel_tag}"
 cmake.define = { MLIP_BACKEND = "hip", Kokkos_ARCH_AMD_GFX90A = "ON", GPU_TARGETS = "gfx90a", MLIP_HOST_OPENMP = "OFF", CMAKE_CXX_FLAGS = { env = "MLIP_ROCM_CXXFLAGS", default = "--offload-arch=gfx942" }, CMAKE_CXX_COMPILER = { env = "MLIP_HIPCC", default = "hipcc" } }
 
 [[tool.scikit-build.overrides]]
-if.env.MLIP_KOKKOS_VARIANT = "rocm7"
+if.env.MLIP_KK_VARIANT = "rocm7"
 inherit.cmake.define = "append"
 build-dir = "build-py/rocm7-{wheel_tag}"
 cmake.define = { MLIP_BACKEND = "hip", Kokkos_ARCH_AMD_GFX90A = "ON", GPU_TARGETS = "gfx90a", MLIP_HOST_OPENMP = "OFF", CMAKE_CXX_FLAGS = { env = "MLIP_ROCM_CXXFLAGS", default = "--offload-arch=gfx942" }, CMAKE_CXX_COMPILER = { env = "MLIP_HIPCC", default = "hipcc" } }

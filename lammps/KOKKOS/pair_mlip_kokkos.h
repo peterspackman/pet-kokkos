@@ -30,7 +30,7 @@ struct DeviceEdgeListView;
 namespace LAMMPS_NS {
 
 // Unified Kokkos device pair style for PET, MACE, and MACE-POLAR through
-// mlip-kokkos. Shares LAMMPS's Kokkos runtime, consumes LAMMPS's device
+// mlip-kk. Shares LAMMPS's Kokkos runtime, consumes LAMMPS's device
 // NeighListKokkos directly on rebuild, and reads/accumulates positions, forces,
 // per-atom energy, and per-atom virial in place on device with a single scalar
 // totals readback per step.

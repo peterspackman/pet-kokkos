@@ -1,4 +1,4 @@
-// mlip_kokkos._core: unified PET, MACE, MACE-POLAR, and D3 bindings (nanobind).
+// mlip_kk._core: unified PET, MACE, MACE-POLAR, and D3 bindings (nanobind).
 //
 // Inputs are host NumPy arrays; outputs are NumPy arrays owning their memory.
 // Virial follows the pet_kokkos Python convention: W = +V * stress = +dE/d(strain)
@@ -46,7 +46,7 @@ namespace {
 
 void start_kokkos() {
   if (Kokkos::is_finalized())
-    throw std::runtime_error("mlip_kokkos: Kokkos was finalized already (is the interpreter shutting down?)");
+    throw std::runtime_error("mlip_kk: Kokkos was finalized already (is the interpreter shutting down?)");
   if (!Kokkos::is_initialized()) {
     Kokkos::InitializationSettings s;
     s.set_disable_warnings(true);
@@ -75,7 +75,7 @@ mlip::System make_mlip_system(Numbers numbers, Positions positions, std::optiona
                               Field3 external_field) {
   const std::size_t n = numbers.shape(0);
   if (positions.shape(0) != n)
-    throw std::invalid_argument("mlip_kokkos: numbers and positions differ in length");
+    throw std::invalid_argument("mlip_kk: numbers and positions differ in length");
   mlip::System s;
   s.n_atoms = static_cast<int>(n);
   s.atomic_numbers.assign(numbers.data(), numbers.data() + n);
@@ -83,7 +83,7 @@ mlip::System make_mlip_system(Numbers numbers, Positions positions, std::optiona
   if (cell)
     for (int i = 0; i < 9; ++i) s.cell[i] = cell->data()[i];
   else if (pbc[0] || pbc[1] || pbc[2])
-    throw std::invalid_argument("mlip_kokkos: a periodic system needs a cell");
+    throw std::invalid_argument("mlip_kk: a periodic system needs a cell");
   s.pbc = pbc;
   s.total_charge = charge;
   s.total_spin = spin_multiplicity;
@@ -160,7 +160,7 @@ mlip::GemmMode parse_mlip_gemm(const std::string& s) {
   if (s == "3xtf32") return mlip::GemmMode::TF32x3;
   if (s == "fp8") return mlip::GemmMode::FP8;
   if (s == "ozaki") return mlip::GemmMode::Ozaki;
-  throw std::invalid_argument("mlip_kokkos: unknown gemm mode '" + s + "'");
+  throw std::invalid_argument("mlip_kk: unknown gemm mode '" + s + "'");
 }
 
 #if defined(MLIP_HAVE_PET)
@@ -230,7 +230,7 @@ class D3 {
     c.tail = tail && !reference;
     if (precision) s_.precision = pet::d3_precision(*precision);
     if (!functional && !(a1 || rs6))
-      throw std::invalid_argument("mlip_kokkos.D3: give a functional, or its parameters (s8 and a1, a2 or rs6)");
+      throw std::invalid_argument("mlip_kk.D3: give a functional, or its parameters (s8 and a1, a2 or rs6)");
   }
   const pet::D3Settings& settings() const { return s_; }
 
@@ -356,7 +356,7 @@ class Calculator {
     start_kokkos();
     std::string json_path, st_path;
     if (!resolve_spec(model, json_path, st_path)) {
-      throw std::runtime_error("mlip_kokkos: model '" + model + "' not found");
+      throw std::runtime_error("mlip_kk: model '" + model + "' not found");
     }
     arch_ = mlip::detect_architecture(json_path);
 
@@ -375,20 +375,20 @@ class Calculator {
         bool found = false;
         for (auto r : {pet::Recompute::Auto, pet::Recompute::Never, pet::Recompute::Wide, pet::Recompute::Layers})
           if (*recompute == pet::recompute_name(r)) o.recompute = r, found = true;
-        if (!found) throw std::invalid_argument("mlip_kokkos: recompute must be auto, never, wide or layers");
+        if (!found) throw std::invalid_argument("mlip_kk: recompute must be auto, never, wide or layers");
       }
       if (gemm) pet::gemm_mode() = pet::parse_gemm_mode(gemm->c_str());
       if (attention) pet::attention_mode() = pet::parse_attention_mode(attention->c_str());
       pet_calc_ = std::make_unique<pet::Calculator>(json_path, st_path, o);
 #else
-      throw std::runtime_error("mlip_kokkos: PET support is disabled in this build");
+      throw std::runtime_error("mlip_kk: PET support is disabled in this build");
 #endif
     } else {
 #if defined(MLIP_HAVE_MACE)
       if (non_conservative)
-        throw std::invalid_argument("mlip_kokkos: non_conservative is only supported for PET models");
+        throw std::invalid_argument("mlip_kk: non_conservative is only supported for PET models");
       if (uncertainty)
-        throw std::invalid_argument("mlip_kokkos: uncertainty is only supported for PET models");
+        throw std::invalid_argument("mlip_kk: uncertainty is only supported for PET models");
       mlip::Options o;
       o.architecture = arch_;
       if (gemm) o.gemm = parse_mlip_gemm(*gemm);
@@ -399,10 +399,10 @@ class Calculator {
 #if defined(MLIP_HAVE_PET)
       if (d3) mace_d3_ = std::make_unique<pet::D3>(d3->settings());
 #else
-      if (d3) throw std::runtime_error("mlip_kokkos: D3 requires PET support in this build");
+      if (d3) throw std::runtime_error("mlip_kk: D3 requires PET support in this build");
 #endif
 #else
-      throw std::runtime_error("mlip_kokkos: MACE support is disabled in this build");
+      throw std::runtime_error("mlip_kk: MACE support is disabled in this build");
 #endif
     }
   }
@@ -429,14 +429,14 @@ class Calculator {
                     nb::ndarray<const double, nb::ndim<3>, nb::c_contig, nb::device::cpu> strains, int charge,
                     int spin_multiplicity) const {
 #if defined(MLIP_HAVE_PET)
-    if (!pet_calc_) throw std::runtime_error("mlip_kokkos: analytic response() is only implemented for PET models");
+    if (!pet_calc_) throw std::runtime_error("mlip_kk: analytic response() is only implemented for PET models");
     const pet::System s = to_pet_system(
         make_mlip_system(numbers, positions, cell, pbc, double(charge), double(spin_multiplicity), {0, 0, 0}));
     const std::size_t n = s.n_atoms, K = std::max(displacements.shape(0), strains.shape(0));
     if ((displacements.size() &&
          (displacements.shape(0) != K || displacements.shape(1) != n || displacements.shape(2) != 3)) ||
         (strains.size() && (strains.shape(0) != K || strains.shape(1) != 3 || strains.shape(2) != 3)))
-      throw std::invalid_argument("mlip_kokkos: displacements must be [K, N, 3] and strains [K, 3, 3]");
+      throw std::invalid_argument("mlip_kk: displacements must be [K, N, 3] and strains [K, 3, 3]");
     std::vector<double> u(displacements.data(), displacements.data() + displacements.size());
     std::vector<double> e(strains.data(), strains.data() + strains.size());
     pet::Calculator::Response r;
@@ -452,7 +452,7 @@ class Calculator {
 #else
     (void) numbers, (void) positions, (void) cell, (void) pbc, (void) displacements, (void) strains, (void) charge,
         (void) spin_multiplicity;
-    throw std::runtime_error("mlip_kokkos: PET support is disabled in this build");
+    throw std::runtime_error("mlip_kk: PET support is disabled in this build");
 #endif
   }
 
@@ -559,7 +559,7 @@ class Calculator {
 
  private:
   void check_open() const {
-    if (closed()) throw std::runtime_error("mlip_kokkos: this Calculator was closed");
+    if (closed()) throw std::runtime_error("mlip_kk: this Calculator was closed");
   }
 
   nb::list compute_impl(const std::vector<mlip::System>& systems, bool forces) const {
@@ -654,7 +654,7 @@ class Calculator {
 }  // namespace
 
 NB_MODULE(_core, m) {
-  m.doc() = "mlip-kokkos: unified PET, MACE, and MACE-POLAR machine-learned potentials on Kokkos";
+  m.doc() = "mlip-kk: unified PET, MACE, and MACE-POLAR machine-learned potentials on Kokkos";
 
   m.def("backend", [] { return std::string(Kokkos::DefaultExecutionSpace::name()); },
         "The Kokkos execution space this build computes on (Serial, OpenMP, Threads, Cuda, HIP).");
@@ -665,7 +665,7 @@ NB_MODULE(_core, m) {
         std::string j, w;
         if (!resolve_spec(spec, j, w)) {
           if (std::filesystem::exists(spec)) j = spec;
-          else throw std::runtime_error("mlip_kokkos: cannot find model '" + spec + "'");
+          else throw std::runtime_error("mlip_kk: cannot find model '" + spec + "'");
         }
         return std::string(mlip::architecture_name(mlip::detect_architecture(j)));
       },

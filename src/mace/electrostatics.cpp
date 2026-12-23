@@ -85,6 +85,7 @@ struct Sum7 {
   KOKKOS_INLINE_FUNCTION void operator+=(const Sum7& o) { for (int i = 0; i < 7; ++i) v[i] += o.v[i]; }
 };
 
+#if defined(MACE_POLAR_HAVE_FFT)
 int query_pme_env() {
   const char* e = std::getenv("MLIP_PME");
   if (!e || !e[0]) e = std::getenv("MACE_POLAR_PME");
@@ -93,6 +94,7 @@ int query_pme_env() {
   if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0) return 0;
   return -1;
 }
+#endif
 
 }  // namespace
 

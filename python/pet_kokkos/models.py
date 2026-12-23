@@ -1,3 +1,3 @@
-"""Backward-compatible shim re-exporting mlip_kokkos.models."""
+"""Backward-compatible shim re-exporting mlip_kk.models."""
 
-from mlip_kokkos.models import *  # noqa: F401, F403
+from mlip_kk.models import *  # noqa: F401, F403

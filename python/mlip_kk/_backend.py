@@ -6,7 +6,7 @@ from importlib import metadata
 
 
 def _variant() -> str:
-    for pkg in ("mlip-kokkos", "pet-kokkos"):
+    for pkg in ("mlip-kk", "mlip-kokkos", "pet-kokkos"):
         try:
             return metadata.version(pkg).partition("+")[2]
         except metadata.PackageNotFoundError:
@@ -25,5 +25,5 @@ except ImportError as e:
         "rocm": "ROCm installed, its libraries (libamdhip64, rocBLAS, hipBLASLt) on the library path",
     }["cu" if v.startswith("cu") else "rocm"]
     raise ImportError(
-        f"mlip_kokkos GPU build ({v}) needs {need}: {e}."
+        f"mlip_kk GPU build ({v}) needs {need}: {e}."
     ) from e

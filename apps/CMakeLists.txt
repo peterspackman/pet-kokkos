@@ -1,8 +1,8 @@
-# Command-line tools. Off when mlip-kokkos is consumed as a subproject.
+# Command-line tools. Off when mlip-kk is consumed as a subproject.
 
 add_executable(mlip_eval mlip_eval.cpp)
-set_target_properties(mlip_eval PROPERTIES OUTPUT_NAME mlip-eval)
-target_link_libraries(mlip_eval PRIVATE mlip::kokkos nlohmann_json::nlohmann_json mlip_warnings)
+set_target_properties(mlip_eval PROPERTIES OUTPUT_NAME mlip-kk)
+target_link_libraries(mlip_eval PRIVATE mlip::kk nlohmann_json::nlohmann_json mlip_warnings)
 
 if(MLIP_INSTALL)
     include(GNUInstallDirs)

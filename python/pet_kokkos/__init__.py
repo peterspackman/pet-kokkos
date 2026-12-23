@@ -1,8 +1,8 @@
-"""Backward-compatible shim re-exporting mlip_kokkos under the legacy pet_kokkos name."""
+"""Backward-compatible shim re-exporting mlip_kk under the legacy pet_kokkos name."""
 
 from __future__ import annotations
 
-from mlip_kokkos import (  # noqa: F401
+from mlip_kk import (  # noqa: F401
     Calculator,
     D3,
     _core,

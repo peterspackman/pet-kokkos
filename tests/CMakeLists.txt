@@ -8,7 +8,7 @@ endif()
 
 add_executable(test_mlip_facade test_mlip_facade.cpp)
 target_link_libraries(test_mlip_facade PRIVATE
-    mlip::kokkos
+    mlip::kk
     nlohmann_json::nlohmann_json
     mlip_warnings
 )

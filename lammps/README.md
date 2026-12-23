@@ -1,4 +1,4 @@
-# LAMMPS `MLIP-KK` Package (`mlip-kokkos`)
+# LAMMPS `MLIP-KK` Package (`mlip-kk`)
 
 Unified LAMMPS package providing `pair_style mlip` and `pair_style mlip/kk` (plus backward-compatible aliases `pet` and `pet/kk`) for **PET**, **MACE**, and **MACE-POLAR** models without `libtorch`.
 

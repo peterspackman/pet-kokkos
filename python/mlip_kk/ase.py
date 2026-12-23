@@ -1,6 +1,6 @@
-"""An ASE calculator over mlip_kokkos.Calculator (PET, MACE, and MACE-POLAR).
+"""An ASE calculator over mlip_kk.Calculator (PET, MACE, and MACE-POLAR).
 
->>> from mlip_kokkos.ase import MLIPCalculator
+>>> from mlip_kk.ase import MLIPCalculator
 >>> atoms.calc = MLIPCalculator("models/mace-polar-1-s")
 >>> atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress()
 
@@ -16,7 +16,7 @@ from ase.calculators.calculator import Calculator, all_changes
 
 from . import Calculator as _MLIP
 
-# mlip_kokkos Python virial order is xx yy zz xy xz yz; ASE stress is xx yy zz yz xz xy.
+# mlip_kk Python virial order is xx yy zz xy xz yz; ASE stress is xx yy zz yz xz xy.
 _TO_ASE_VOIGT = [0, 1, 2, 5, 4, 3]
 
 

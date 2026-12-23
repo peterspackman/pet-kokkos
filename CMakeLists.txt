@@ -1,10 +1,10 @@
-# mlip-kokkos — pure C++/Kokkos inference & analytic gradients for machine-learning
+# mlip-kk — pure C++/Kokkos inference & analytic gradients for machine-learning
 # interatomic potentials (PET, MACE, and MACE-POLAR), with no libtorch at runtime.
 #
 # Kokkos and nlohmann/json are fetched via CPM unless the consumer already provides them.
 cmake_minimum_required(VERSION 3.18)
 
-project(mlip_kokkos
+project(mlip_kk
     VERSION 0.1.0
     DESCRIPTION "Unified Kokkos inference library for PET, MACE, and MACE-POLAR MLIPs"
     LANGUAGES CXX)
@@ -141,7 +141,7 @@ if(NOT TARGET Kokkos::kokkos)
         GIT_TAG 5.2.2
     )
 else()
-    message(STATUS "mlip-kokkos: using consumer's Kokkos::kokkos (${MLIP_BACKEND})")
+    message(STATUS "mlip-kk: using consumer's Kokkos::kokkos (${MLIP_BACKEND})")
 endif()
 
 # --- nlohmann/json -----------------------------------------------------------
@@ -167,9 +167,9 @@ if(MLIP_ENABLE_PET AND MLIP_BACKEND STREQUAL "cuda" AND NOT MLIP_WITH_CUTLASS ST
     )
     if(cutlass_ADDED)
         set(PET_HAVE_CUTLASS ON)
-        message(STATUS "mlip-kokkos: fused PET GEMMs on CUTLASS from ${cutlass_SOURCE_DIR}")
+        message(STATUS "mlip-kk: fused PET GEMMs on CUTLASS from ${cutlass_SOURCE_DIR}")
     elseif(MLIP_WITH_CUTLASS STREQUAL "ON")
-        message(FATAL_ERROR "mlip-kokkos: MLIP_WITH_CUTLASS=ON but CUTLASS could not be fetched")
+        message(FATAL_ERROR "mlip-kk: MLIP_WITH_CUTLASS=ON but CUTLASS could not be fetched")
     endif()
 endif()
 
@@ -185,9 +185,9 @@ if(MLIP_ENABLE_PET AND NOT MLIP_WITH_VESIN STREQUAL "OFF")
     endif()
     if(Vesin_FOUND)
         set(PET_HAVE_VESIN ON)
-        message(STATUS "mlip-kokkos: vesin neighbour lists from ${Vesin_LIBRARY}")
+        message(STATUS "mlip-kk: vesin neighbour lists from ${Vesin_LIBRARY}")
     elseif(MLIP_WITH_VESIN STREQUAL "AUTO")
-        message(STATUS "mlip-kokkos: vesin not found; using built-in host neighbour search")
+        message(STATUS "mlip-kk: vesin not found; using built-in host neighbour search")
     endif()
 endif()
 
@@ -197,7 +197,7 @@ set(MACE_POLAR_HAVE_FFT OFF)
 if(MLIP_ENABLE_MACE AND NOT MLIP_WITH_FFT STREQUAL "OFF")
     if(TARGET KokkosFFT::fft)
         set(MACE_POLAR_HAVE_FFT ON)
-        message(STATUS "mlip-kokkos: using consumer's KokkosFFT::fft for MACE-POLAR PME")
+        message(STATUS "mlip-kk: using consumer's KokkosFFT::fft for MACE-POLAR PME")
     else()
         # KokkosFFT v2.0 requires Kokkos >= 5.0 and C++20 (e.g. skipped under LAMMPS's bundled Kokkos 4.6)
         set(_mlip_fft_kokkos_ok ON)
@@ -241,16 +241,16 @@ if(MLIP_ENABLE_MACE AND NOT MLIP_WITH_FFT STREQUAL "OFF")
                 )
                 if(TARGET KokkosFFT::fft)
                     set(MACE_POLAR_HAVE_FFT ON)
-                    message(STATUS "mlip-kokkos: KokkosFFT v2.0.0 enabled for MACE-POLAR smooth-PME (${MLIP_BACKEND})")
+                    message(STATUS "mlip-kk: KokkosFFT v2.0.0 enabled for MACE-POLAR smooth-PME (${MLIP_BACKEND})")
                 endif()
             endif()
         endif()
 
         if(NOT MACE_POLAR_HAVE_FFT)
             if(MLIP_WITH_FFT STREQUAL "ON")
-                message(FATAL_ERROR "mlip-kokkos: MLIP_WITH_FFT=ON but KokkosFFT could not be enabled (requires Kokkos >= 5, C++20, and cuFFT/hipFFT/FFTW3)")
+                message(FATAL_ERROR "mlip-kk: MLIP_WITH_FFT=ON but KokkosFFT could not be enabled (requires Kokkos >= 5, C++20, and cuFFT/hipFFT/FFTW3)")
             else()
-                message(STATUS "mlip-kokkos: KokkosFFT not enabled; MACE-POLAR will use direct Ewald")
+                message(STATUS "mlip-kk: KokkosFFT not enabled; MACE-POLAR will use direct Ewald")
             endif()
         endif()
     endif()
@@ -297,7 +297,7 @@ endif()
 
 # --- summary -----------------------------------------------------------------
 
-message(STATUS "mlip-kokkos ${PROJECT_VERSION}")
+message(STATUS "mlip-kk ${PROJECT_VERSION}")
 message(STATUS "  backend    : ${MLIP_BACKEND}")
 message(STATUS "  precision  : ${MLIP_PRECISION}")
 message(STATUS "  build type : ${CMAKE_BUILD_TYPE}")

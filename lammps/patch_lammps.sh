@@ -26,13 +26,13 @@ done
 
 put "$here/KOKKOS/pair_mlip_kokkos.h" "$lammps/src/KOKKOS/pair_mlip_kokkos.h"
 put "$here/KOKKOS/pair_mlip_kokkos.cpp" "$lammps/src/KOKKOS/pair_mlip_kokkos.cpp"
-sed "s|@MLIP_KOKKOS_DIR@|$mlip|" "$here/cmake/MLIP-KK.cmake" > "$lammps/cmake/Modules/Packages/MLIP-KK.cmake"
+sed "s|@MLIP_KK_DIR@|$mlip|" "$here/cmake/MLIP-KK.cmake" > "$lammps/cmake/Modules/Packages/MLIP-KK.cmake"
 
-# Register MLIP-KK right after KOKKOS so mlip-kokkos finds LAMMPS's Kokkos.
+# Register MLIP-KK right after KOKKOS so mlip-kk finds LAMMPS's Kokkos.
 cmake="$lammps/cmake/CMakeLists.txt"
 if ! grep -q "MLIP-KK" "$cmake"; then
   sed -i -e 's/^\(\s*\)ML-PACE$/&\n\1MLIP-KK/' \
          -e 's/\(foreach(PKG_WITH_INCL CORESHELL .*KOKKOS\) /\1 MLIP-KK /' "$cmake"
 fi
 grep -q "^\s*MLIP-KK$" "$cmake" && grep -q "KOKKOS MLIP-KK" "$cmake" || { echo "could not register MLIP-KK in $cmake" >&2; exit 1; }
-echo "MLIP-KK added to $lammps (mlip-kokkos: $mlip). Configure LAMMPS with -D PKG_MLIP-KK=ON."
+echo "MLIP-KK added to $lammps (mlip-kk: $mlip). Configure LAMMPS with -D PKG_MLIP-KK=ON."

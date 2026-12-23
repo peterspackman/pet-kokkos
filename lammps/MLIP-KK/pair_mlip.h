@@ -34,7 +34,7 @@ class Calculator;
 namespace LAMMPS_NS {
 
 // Unified machine-learning interatomic potentials (PET, MACE, and MACE-POLAR)
-// through mlip-kokkos, driven directly by LAMMPS's own neighbour list:
+// through mlip-kk, driven directly by LAMMPS's own neighbour list:
 //   - pair_style mlip / pet       (host interface, Kokkos device execution)
 //   - pair_style mlip/kk / pet/kk (KOKKOS package, zero-copy device stepping)
 //

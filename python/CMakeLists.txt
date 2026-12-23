@@ -1,5 +1,5 @@
-# The Python package's compiled module, mlip_kokkos._core (nanobind).
-# Carries mlip-kokkos (PET, MACE, MACE-POLAR, D3) and Kokkos inside, symbols hidden.
+# The Python package's compiled module, mlip_kk._core (nanobind).
+# Carries mlip-kk (PET, MACE, MACE-POLAR, D3) and Kokkos inside, symbols hidden.
 
 option(MLIP_PYTHON_NVIDIA_WHEELS "Find the CUDA libraries in NVIDIA's pip wheels" OFF)
 if(PET_PYTHON_NVIDIA_WHEELS)
@@ -14,7 +14,7 @@ find_package(nanobind CONFIG REQUIRED)
 
 # NOMINSIZE: avoid -Os, which nvcc_wrapper rejects on CUDA builds.
 nanobind_add_module(_core NB_STATIC STABLE_ABI NOMINSIZE core.cpp)
-target_link_libraries(_core PRIVATE mlip::kokkos mlip_warnings)
+target_link_libraries(_core PRIVATE mlip::kk mlip_warnings)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(_core PRIVATE "LINKER:--exclude-libs,ALL")
 endif()
@@ -24,7 +24,7 @@ if(MLIP_PYTHON_NVIDIA_WHEELS)
         "${_nv}/cublas/lib;${_nv}/cuda_runtime/lib;${_nv}/cu13/lib")
 endif()
 
-install(TARGETS _core LIBRARY DESTINATION mlip_kokkos COMPONENT python)
+install(TARGETS _core LIBRARY DESTINATION mlip_kk COMPONENT python)
 if(MLIP_BUILD_METATOMIC)
-    install(TARGETS pet_metatomic LIBRARY DESTINATION mlip_kokkos COMPONENT python)
+    install(TARGETS pet_metatomic LIBRARY DESTINATION mlip_kk COMPONENT python)
 endif()

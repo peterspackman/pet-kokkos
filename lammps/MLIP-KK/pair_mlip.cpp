@@ -10,7 +10,7 @@
    Contributing author: Peter Spackman
 ------------------------------------------------------------------------- */
 
-// Unified pair_style mlip (and alias pair_style pet) for mlip-kokkos:
+// Unified pair_style mlip (and alias pair_style pet) for mlip-kk:
 //   pair_style mlip MODEL [mode auto|images|exchange|ghosts]
 //                         [gpu_aware auto|yes|no]
 //                         [charge Q] [spin S] [efield Ex Ey Ez]
@@ -220,7 +220,7 @@ int PairMLIP::periodic_axes() const
   return domain->xperiodic | (domain->yperiodic << 1) | (domain->zperiodic << 2);
 }
 
-// LAMMPS's h is xx yy zz yz xz xy; mlip-kokkos wants the lattice vectors as rows.
+// LAMMPS's h is xx yy zz yz xz xy; mlip-kk wants the lattice vectors as rows.
 void PairMLIP::cell_rows(double cell[9]) const
 {
   const double *h = domain->h;
