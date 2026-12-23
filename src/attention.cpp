@@ -285,7 +285,13 @@ struct Forward {
 namespace mfma {
 
 typedef float f4 __attribute__((ext_vector_type(4)));
+typedef _Float16 h4 __attribute__((ext_vector_type(4)));
 __device__ inline f4 mma(float a, float b, f4 c) { return __builtin_amdgcn_mfma_f32_16x16x4f32(a, b, c, 0, 0, 0); }
+__device__ inline h4 to_h4(const float* p) {
+  return h4{static_cast<_Float16>(p[0]), static_cast<_Float16>(p[1]), static_cast<_Float16>(p[2]),
+            static_cast<_Float16>(p[3])};
+}
+__device__ inline f4 mma16(h4 a, h4 b, f4 c) { return __builtin_amdgcn_mfma_f32_16x16x16f16(a, b, c, 0, 0, 0); }
 __device__ inline float max16(float x) {  // over the lanes with this c (g = 0..3)
   x = fmaxf(x, __shfl_xor(x, 16));
   return fmaxf(x, __shfl_xor(x, 32));
@@ -378,7 +384,7 @@ struct Stage {
 // block is worked on. (Staging the values in LDS, as the backward does its
 // transposed operands, was slower here: 3.1 against 2.9 ms a pet-mad-s
 // evaluation at 5184 water.)
-template <int HD>
+template <int HD, bool FP16 = false>
 __global__ void __launch_bounds__(64) forward(const float* qkv, int ldq, const int* off, int N, int n0, int eb,
                                               const float* cf_seq, int ldc, float* merged, int ldm, float* ml, int S,
                                               int H, float sc, int save) {
@@ -416,7 +422,11 @@ __global__ void __launch_bounds__(64) forward(const float* qkv, int ldq, const i
     if (J + 1 < nb) fetch(J + 1);
     for (int r = 0; r < 4; ++r) lc[r] = __shfl(lcc, 4 * g + r);
     f4 s = {0, 0, 0, 0};
-    for (int t = 0; t < W; ++t) s = mma(k[t], q[t], s);  // s[r]: query i, key 16J + 4g + r
+    if constexpr (FP16) {
+      for (int t = 0; t < W; t += 4) s = mma16(to_h4(k + t), to_h4(q + t), s);
+    } else {
+      for (int t = 0; t < W; ++t) s = mma(k[t], q[t], s);  // s[r]: query i, key 16J + 4g + r
+    }
     float x[4], bm = -1e30f;
     for (int r = 0; r < 4; ++r) {
       x[r] = lc[r] > -1e29f ? s[r] * sc + lc[r] : -1e30f;
@@ -428,9 +438,17 @@ __global__ void __launch_bounds__(64) forward(const float* qkv, int ldq, const i
     for (int r = 0; r < 4; ++r) p[r] = lc[r] > -1e29f ? __expf(x[r] - nm) : 0.0f;
     sum = sum * alpha + p[0] + p[1] + p[2] + p[3];
     mx = nm;
-    for (int t = 0; t < DT; ++t) {
-      acc[t] *= alpha;
-      for (int r = 0; r < 4; ++r) acc[t] = mma(v[t][r], p[r], acc[t]);
+    if constexpr (FP16) {
+      const h4 ph = to_h4(p);
+      for (int t = 0; t < DT; ++t) {
+        acc[t] *= alpha;
+        acc[t] = mma16(to_h4(v[t]), ph, acc[t]);
+      }
+    } else {
+      for (int t = 0; t < DT; ++t) {
+        acc[t] *= alpha;
+        for (int r = 0; r < 4; ++r) acc[t] = mma(v[t][r], p[r], acc[t]);
+      }
     }
   }
   const float tot = sum16(sum);
@@ -464,7 +482,7 @@ __device__ inline float dq_of(const float* go, const float* oo) {
 //   side 1, keys (lane c key 16B + c, query blocks streamed): S and dP,
 //     dK^T += Q^T dS, dV^T += dO^T A, and the key's dS summed over queries.
 // qkv, dmerged and qkv_adj are a chunk's rows (Atom::row), merged the whole's.
-template <int HD>
+template <int HD, bool FP16 = false>
 __global__ void __launch_bounds__(64) backward(const float* qkv, int ldq, const int* off, int N, int n0, int eb,
                                                const float* dmerged, const float* merged, int ldm, const float* ml,
                                                const float* cf_seq, int ldc, float* qkv_adj, int lda, float* cfh,
@@ -510,14 +528,29 @@ __global__ void __launch_bounds__(64) backward(const float* qkv, int ldq, const 
       Ks.put(k, c, g);
       __syncthreads();
       f4 s = {0, 0, 0, 0}, dp = {0, 0, 0, 0};
-      for (int t = 0; t < W; ++t) s = mma(k[t], q[t], s), dp = mma(v[t], go[t], dp);
+      if constexpr (FP16) {
+        for (int t = 0; t < W; t += 4)
+          s = mma16(to_h4(k + t), to_h4(q + t), s), dp = mma16(to_h4(v + t), to_h4(go + t), dp);
+      } else {
+        for (int t = 0; t < W; ++t) s = mma(k[t], q[t], s), dp = mma(v[t], go[t], dp);
+      }
       float ds[4];
       for (int r = 0; r < 4; ++r) {  // query i, key 16J + 4g + r
         const float a = li > 0.0f && lc[r] > -1e29f ? __expf(s[r] * sc + lc[r] - mi) * li : 0.0f;
         ds[r] = a * (dp[r] - dqi);
       }
-      for (int t = 0; t < DT; ++t)
-        for (int r = 0; r < 4; ++r) acc[t] = mma(Ks.at(4 * g + r, 16 * t + c), ds[r], acc[t]);
+      if constexpr (FP16) {
+        const h4 dsh = to_h4(ds);
+        for (int t = 0; t < DT; ++t) {
+          const int col = 16 * t + c;
+          const h4 kh = h4{static_cast<_Float16>(Ks.at(4 * g + 0, col)), static_cast<_Float16>(Ks.at(4 * g + 1, col)),
+                           static_cast<_Float16>(Ks.at(4 * g + 2, col)), static_cast<_Float16>(Ks.at(4 * g + 3, col))};
+          acc[t] = mma16(kh, dsh, acc[t]);
+        }
+      } else {
+        for (int t = 0; t < DT; ++t)
+          for (int r = 0; r < 4; ++r) acc[t] = mma(Ks.at(4 * g + r, 16 * t + c), ds[r], acc[t]);
+      }
     }
     if (i >= at.cnt) return;
     float* o = qkv_adj + at.row(i) * lda + h * HD;
@@ -564,18 +597,36 @@ __global__ void __launch_bounds__(64) backward(const float* qkv, int ldq, const 
     Gs.put(go, c, g);
     __syncthreads();
     f4 s = {0, 0, 0, 0}, dp = {0, 0, 0, 0};
-    for (int t = 0; t < W; ++t) s = mma(q[t], k[t], s), dp = mma(go[t], v[t], dp);
+    if constexpr (FP16) {
+      for (int t = 0; t < W; t += 4)
+        s = mma16(to_h4(q + t), to_h4(k + t), s), dp = mma16(to_h4(go + t), to_h4(v + t), dp);
+    } else {
+      for (int t = 0; t < W; ++t) s = mma(q[t], k[t], s), dp = mma(go[t], v[t], dp);
+    }
     float a[4], ds[4];
     for (int r = 0; r < 4; ++r) {  // query 16I + 4g + r, key j
       a[r] = li[r] > 0.0f && lcj > -1e29f ? __expf(s[r] * sc + lcj - mi[r]) * li[r] : 0.0f;
       ds[r] = a[r] * (dp[r] - dqi[r]);
       cfa += ds[r];
     }
-    for (int t = 0; t < DT; ++t)
-      for (int r = 0; r < 4; ++r) {
-        dk[t] = mma(Qs.at(4 * g + r, 16 * t + c), ds[r], dk[t]);
-        dv[t] = mma(Gs.at(4 * g + r, 16 * t + c), a[r], dv[t]);
+    if constexpr (FP16) {
+      const h4 dsh = to_h4(ds), ah = to_h4(a);
+      for (int t = 0; t < DT; ++t) {
+        const int col = 16 * t + c;
+        const h4 qh = h4{static_cast<_Float16>(Qs.at(4 * g + 0, col)), static_cast<_Float16>(Qs.at(4 * g + 1, col)),
+                         static_cast<_Float16>(Qs.at(4 * g + 2, col)), static_cast<_Float16>(Qs.at(4 * g + 3, col))};
+        const h4 gh = h4{static_cast<_Float16>(Gs.at(4 * g + 0, col)), static_cast<_Float16>(Gs.at(4 * g + 1, col)),
+                         static_cast<_Float16>(Gs.at(4 * g + 2, col)), static_cast<_Float16>(Gs.at(4 * g + 3, col))};
+        dk[t] = mma16(qh, dsh, dk[t]);
+        dv[t] = mma16(gh, ah, dv[t]);
       }
+    } else {
+      for (int t = 0; t < DT; ++t)
+        for (int r = 0; r < 4; ++r) {
+          dk[t] = mma(Qs.at(4 * g + r, 16 * t + c), ds[r], dk[t]);
+          dv[t] = mma(Gs.at(4 * g + r, 16 * t + c), a[r], dv[t]);
+        }
+    }
   }
   const float cft = sum16(cfa);
   if (j >= S) return;
@@ -1528,10 +1579,18 @@ void attention_impl(Workspace& ws, const std::string& key, View2D out, View2D qk
 #if defined(PET_MFMA)
   if constexpr (HD > 0 && HD % 16 == 0)
     if (N > 0) {
+      const bool fp16 = attention_mode() == AttentionMode::FP16;
       mfma::run("attention", [&](hipStream_t st) {
-        hipLaunchKernelGGL((mfma::forward<HD>), dim3(N * H * ((S + 15) / 16)), dim3(64), 0, st, qkv.data(),
-                           int(qkv.stride(0)), tk.off.data(), N, 0, N, cf_seq.data(), int(cf_seq.stride(0)), merged.data(),
-                           int(merged.stride(0)), save ? ml.data() : nullptr, S, H, float(sc), int(save));
+        if (fp16)
+          hipLaunchKernelGGL((mfma::forward<HD, true>), dim3(N * H * ((S + 15) / 16)), dim3(64), 0, st, qkv.data(),
+                             int(qkv.stride(0)), tk.off.data(), N, 0, N, cf_seq.data(), int(cf_seq.stride(0)),
+                             merged.data(), int(merged.stride(0)), save ? ml.data() : nullptr, S, H, float(sc),
+                             int(save));
+        else
+          hipLaunchKernelGGL((mfma::forward<HD, false>), dim3(N * H * ((S + 15) / 16)), dim3(64), 0, st, qkv.data(),
+                             int(qkv.stride(0)), tk.off.data(), N, 0, N, cf_seq.data(), int(cf_seq.stride(0)),
+                             merged.data(), int(merged.stride(0)), save ? ml.data() : nullptr, S, H, float(sc),
+                             int(save));
       });
       return finish();
     }
@@ -1838,11 +1897,18 @@ void attention_bwd_impl(Workspace& ws, const std::string& key, View2D in_adj, Vi
 #if defined(PET_MFMA)
   if constexpr (HD > 0 && HD % 16 == 0)
     if (N > 0) {
+      const bool fp16 = attention_mode() == AttentionMode::FP16;
       mfma::run("attn_bwd", [&](hipStream_t st) {
-        hipLaunchKernelGGL((mfma::backward<HD>), dim3(2 * N * H * ((S + 15) / 16)), dim3(64), 0, st, qkv.data(),
-                           int(qkv.stride(0)), tk.off.data(), N, 0, N, dmerged.data(), merged.data(), int(merged.stride(0)),
-                           ml.data(), cf_seq.data(), int(cf_seq.stride(0)), qkv_adj.data(), int(qkv_adj.stride(0)),
-                           cfh.data(), S, H, float(sc));
+        if (fp16)
+          hipLaunchKernelGGL((mfma::backward<HD, true>), dim3(2 * N * H * ((S + 15) / 16)), dim3(64), 0, st, qkv.data(),
+                             int(qkv.stride(0)), tk.off.data(), N, 0, N, dmerged.data(), merged.data(),
+                             int(merged.stride(0)), ml.data(), cf_seq.data(), int(cf_seq.stride(0)), qkv_adj.data(),
+                             int(qkv_adj.stride(0)), cfh.data(), S, H, float(sc));
+        else
+          hipLaunchKernelGGL((mfma::backward<HD, false>), dim3(2 * N * H * ((S + 15) / 16)), dim3(64), 0, st,
+                             qkv.data(), int(qkv.stride(0)), tk.off.data(), N, 0, N, dmerged.data(), merged.data(),
+                             int(merged.stride(0)), ml.data(), cf_seq.data(), int(cf_seq.stride(0)), qkv_adj.data(),
+                             int(qkv_adj.stride(0)), cfh.data(), S, H, float(sc));
       });
       cf_and_input_adjoint();
       return;
@@ -2098,16 +2164,23 @@ bool attention_chunked(Workspace& ws, const std::string& key, View2D out, const 
       Workspace::Scope scope(ws);
       View2D merged = save ? ws.n2(key + ":merged", T, D) : ws.tmp(T, D);
       View2D ml = save ? ws.n2(key + ":ml", N * H * S, 2) : View2D();
+      const bool fp16 = attention_mode() == AttentionMode::FP16;
       for (const Run& r : atom_runs(tk, chunk)) {
         Workspace::Scope run(ws);
         const int Nc = r.n1 - r.n0;
         View2D q = ws.tmp(Nc + r.e1 - r.e0, 3 * D);
         run_qkv(make_qkv, q, r, N);
         mfma::run("attention", [&](hipStream_t st) {
-          hipLaunchKernelGGL((mfma::forward<HD>), dim3(Nc * H * ((S + 15) / 16)), dim3(64), 0, st, q.data(),
-                             int(q.stride(0)), tk.off.data(), N, r.n0, Nc - r.e0, cf_seq.data(),
-                             int(cf_seq.stride(0)), merged.data(), int(merged.stride(0)),
-                             save ? ml.data() : nullptr, S, H, sc, int(save));
+          if (fp16)
+            hipLaunchKernelGGL((mfma::forward<HD, true>), dim3(Nc * H * ((S + 15) / 16)), dim3(64), 0, st, q.data(),
+                               int(q.stride(0)), tk.off.data(), N, r.n0, Nc - r.e0, cf_seq.data(),
+                               int(cf_seq.stride(0)), merged.data(), int(merged.stride(0)),
+                               save ? ml.data() : nullptr, S, H, sc, int(save));
+          else
+            hipLaunchKernelGGL((mfma::forward<HD, false>), dim3(Nc * H * ((S + 15) / 16)), dim3(64), 0, st, q.data(),
+                               int(q.stride(0)), tk.off.data(), N, r.n0, Nc - r.e0, cf_seq.data(),
+                               int(cf_seq.stride(0)), merged.data(), int(merged.stride(0)),
+                               save ? ml.data() : nullptr, S, H, sc, int(save));
         });
       }
       zero_dead(merged, tk);
@@ -2137,6 +2210,7 @@ bool attention_bwd_chunked(Workspace& ws, const std::string& key, View2D in_adj,
       Workspace::Scope scope(ws);
       View2D cfh = ws.tmp(N * S, H);  // per key and head: the cf adjoint's share
       View2D merged = ws.peek2(key + ":merged"), ml = ws.peek2(key + ":ml");
+      const bool fp16 = attention_mode() == AttentionMode::FP16;
       for (const Run& r : atom_runs(tk, chunk)) {
         Workspace::Scope run(ws);
         const int Nc = r.n1 - r.n0, Tc = Nc + r.e1 - r.e0;
@@ -2145,10 +2219,16 @@ bool attention_bwd_chunked(Workspace& ws, const std::string& key, View2D in_adj,
         linear_bwd(rows(dm, 0, Nc), rows(out_adj, r.n0, r.n1), w_out, 0);
         if (Tc > Nc) linear_bwd(rows(dm, Nc, Tc), rows(out_adj, N + r.e0, N + r.e1), w_out, 0);
         mfma::run("attn_bwd", [&](hipStream_t st) {
-          hipLaunchKernelGGL((mfma::backward<HD>), dim3(2 * Nc * H * ((S + 15) / 16)), dim3(64), 0, st, q.data(),
-                             int(q.stride(0)), tk.off.data(), N, r.n0, Nc - r.e0, dm.data(), merged.data(),
-                             int(merged.stride(0)), ml.data(), cf_seq.data(), int(cf_seq.stride(0)), qa.data(),
-                             int(qa.stride(0)), cfh.data(), S, H, sc);
+          if (fp16)
+            hipLaunchKernelGGL((mfma::backward<HD, true>), dim3(2 * Nc * H * ((S + 15) / 16)), dim3(64), 0, st,
+                               q.data(), int(q.stride(0)), tk.off.data(), N, r.n0, Nc - r.e0, dm.data(), merged.data(),
+                               int(merged.stride(0)), ml.data(), cf_seq.data(), int(cf_seq.stride(0)), qa.data(),
+                               int(qa.stride(0)), cfh.data(), S, H, sc);
+          else
+            hipLaunchKernelGGL((mfma::backward<HD, false>), dim3(2 * Nc * H * ((S + 15) / 16)), dim3(64), 0, st,
+                               q.data(), int(q.stride(0)), tk.off.data(), N, r.n0, Nc - r.e0, dm.data(), merged.data(),
+                               int(merged.stride(0)), ml.data(), cf_seq.data(), int(cf_seq.stride(0)), qa.data(),
+                               int(qa.stride(0)), cfh.data(), S, H, sc);
         });
         linear_bwd(rows(in_adj, r.n0, r.n1), rows(qa, 0, Nc), w_in, beta);
         if (Tc > Nc) linear_bwd(rows(in_adj, N + r.e0, N + r.e1), rows(qa, Nc, Tc), w_in, beta);

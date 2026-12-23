@@ -94,14 +94,15 @@ inline GemmMode& gemm_mode() {
 }
 
 // How attention's own products (scores, weights times values, and their
-// adjoints) run: Native fp32 on the CUDA cores; TF32x3, the TF32 kernels with
-// each operand split into two TF32 parts and three products for one (as
-// GemmMode::TF32x3), as accurate as Native (CUDA, compute capability 8.0 and
-// later, else Native); or TF32 on tensor cores, which changes the answer and is
-// off unless asked for. Separate from the GEMM mode, so each can be measured on
-// its own. Process-global, from PET_ATTN=native|tf32|3xtf32; unset, Native
-// (TF32x3, like the GEMM mode's, is opt-in).
-enum class AttentionMode { Native, TF32, TF32x3 };
+// adjoints) run: Native fp32 on the CUDA cores (or fp32 MFMA on AMD CDNA);
+// TF32x3, the TF32 kernels with each operand split into two TF32 parts and
+// three products for one (as GemmMode::TF32x3), as accurate as Native (CUDA,
+// compute capability 8.0 and later, else Native); TF32 on NVIDIA tensor cores;
+// or FP16 on AMD CDNA matrix cores (v_mfma_f32_16x16x16f16, fp32 softmax and
+// accumulation). Separate from the GEMM mode, so each can be measured on its
+// own. Process-global, from PET_ATTN=native|tf32|3xtf32|fp16; unset, Native.
+#define PET_HAS_ATTN_FP16 1
+enum class AttentionMode { Native, TF32, TF32x3, FP16 };
 
 inline AttentionMode default_attention_mode() { return AttentionMode::Native; }
 
@@ -110,10 +111,14 @@ inline AttentionMode parse_attention_mode(const char* e) {
   if (std::strcmp(e, "native") == 0) return AttentionMode::Native;
   if (std::strcmp(e, "tf32") == 0) return AttentionMode::TF32;
   if (std::strcmp(e, "3xtf32") == 0) return AttentionMode::TF32x3;
+  if (std::strcmp(e, "fp16") == 0) return AttentionMode::FP16;
   throw std::runtime_error(std::string("pet: unknown PET_ATTN mode '") + e + "'");
 }
 inline const char* attention_mode_name(AttentionMode m) {
-  return m == AttentionMode::TF32 ? "tf32" : m == AttentionMode::TF32x3 ? "3xtf32" : "native";
+  return m == AttentionMode::TF32     ? "tf32"
+         : m == AttentionMode::TF32x3 ? "3xtf32"
+         : m == AttentionMode::FP16   ? "fp16"
+                                      : "native";
 }
 
 inline AttentionMode& attention_mode() {

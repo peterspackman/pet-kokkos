@@ -101,6 +101,14 @@ bool swiglu_bwd_fused(View2D pre_adj, View2D out_adj, const View2D& w_out, View2
 // loads it (fused_gemm_hip.cpp, AMD CDNA); false elsewhere.
 bool swiglu_bwd_deferred(Workspace& ws, View2D in_adj, View2D out_adj, View2D pre, const WeightRef& w_in,
                          const WeightRef& w_out, Net beta);
+// RMSNorm-into-GEMM prologue fusion (AMD CDNA): checks if the immediately
+// following GEMM can consume raw `in` + per-row `inv_rms` + `norm_w`, avoiding
+// materialising the normed [R, D] tensor in DRAM.
+bool rmsnorm_gemm_ready(const View2D& in, const View2D& w, const View1D& norm_w, const View1D& b);
+bool linear_rmsnorm_fused(View2D out, View2D in, View1D inv_rms, View1D norm_w, const View2D& w, View1D b,
+                          Net beta = 0);
+bool swiglu_in_rmsnorm_fused(View2D pre, View2D h, View2D in, View1D inv_rms, View1D norm_w, const View2D& w,
+                             View1D b);
 
 // out = silu(pre), pre = compress.0 of one GNN layer through its CompressFold.
 // `sav`, unless empty, receives pre.
@@ -340,6 +348,33 @@ struct Fwd {
   }
 };
 
+template <class Pro>
+struct FwdInv {
+  View1D inv_out;
+  View2D in;
+  Pro pro;
+  template <int V>
+  __device__ void row(int r, int l) const {
+    const int D = 64 * V;
+    Net v = Net(0);
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+      const int d = l + 64 * j;
+      Net xj;
+      if constexpr (std::is_void_v<decltype(pro(r, d))>) {
+        pro(r, d);
+        xj = in(r, d);
+      } else {
+        xj = pro(r, d);
+        in(r, d) = xj;
+      }
+      v += xj * xj;
+    }
+    v = wave_sum(v);
+    if (l == 0) inv_out(r) = Net(1) / Kokkos::sqrt(v / D + Net(1.1920928955078125e-07));
+  }
+};
+
 template <class Sink>
 struct Bwd {
   View2D out_adj, in;
@@ -398,6 +433,26 @@ void norm_rows(const char* name, View2D out, View2D in, View1D weight, View1D bi
         Kokkos::parallel_for(Kokkos::ThreadVectorRange(t, D), [&](int d) {
           out(r, d) = (in(r, d) - mu) * inv * weight(d) + (ln ? bias(d) : Net(0));
         });
+      });
+}
+
+// RMSNorm statistics only: runs pro(r, d) into in(r, d) and writes inv_rms(r),
+// leaving scaling by inv_rms * weight to the immediately following GEMM's prologue.
+template <class Pro>
+void norm_rows_inv(const char* name, View1D inv_out, View2D in, Pro pro) {
+  const int N = in.extent(0), D = in.extent(1);
+#if defined(PET_HIP_NORMS)
+  if (hip_rows::launch(name, N, D, hip_rows::FwdInv<Pro>{inv_out, in, pro})) return;
+#endif
+  Kokkos::parallel_for(
+      name, norm_policy(N), KOKKOS_LAMBDA(const Team& t) {
+        const int r = t.league_rank() * kNormRows + t.team_rank();
+        if (r >= N) return;
+        Kokkos::parallel_for(Kokkos::ThreadVectorRange(t, D), [&](int d) { run_pro(pro, in, r, d); });
+        Net v = Net(0);
+        Kokkos::parallel_reduce(
+            Kokkos::ThreadVectorRange(t, D), [&](int d, Net& s) { s += in(r, d) * in(r, d); }, v);
+        Kokkos::single(Kokkos::PerThread(t), [&] { inv_out(r) = norm_inv(v, D, false); });
       });
 }
 

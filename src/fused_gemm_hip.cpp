@@ -20,8 +20,11 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #if defined(PET_FUSED_HIP)
 #include "mfma_gemm.hpp"
@@ -43,9 +46,52 @@ bool enabled() {
   }();
   return on;
 }
-// The fp32 modes: native, and TF32, which this hardware does not have (it runs
-// fp32). The 16-bit modes keep their own path (gemm_lowp.cpp).
+// BF16 16x16x16_1k MFMA exists on CDNA2/3 (gfx90a, gfx940, gfx942), not gfx908.
+bool bf16_mfma_supported() {
+#if defined(KOKKOS_ARCH_AMD_GFX90A) || defined(KOKKOS_ARCH_AMD_GFX940) || \
+    defined(KOKKOS_ARCH_AMD_GFX942) || defined(KOKKOS_ARCH_AMD_GFX942_APU)
+  return true;
+#else
+  return false;
+#endif
+}
+// Modes handled by the fused MFMA kernels: fp32 (Native, TF32), FP16, and BF16.
 bool fp32_mode() { return gemm_mode() == GemmMode::Native || gemm_mode() == GemmMode::TF32; }
+bool lowp_mode() {
+  return gemm_mode() == GemmMode::FP16 || (gemm_mode() == GemmMode::BF16 && bf16_mfma_supported());
+}
+bool supported_mode() { return fp32_mode() || lowp_mode(); }
+
+// Pre-converted 16-bit weight in [N, ldw] row-major layout (K-contiguous for
+// both NT and NN, ldw padded to a multiple of 8 with zeros), converted once on
+// first use and kept for the process (never destroyed after Kokkos::finalize).
+template <class Low>
+struct CachedWeight {
+  Kokkos::View<typename Low::Elem*, MemSpace> data;
+  int ldw = 0;
+};
+
+template <class Low>
+const CachedWeight<Low>& lowp_weight(const View2D& W, bool transpose) {
+  static auto* cache = new std::map<std::pair<const void*, bool>, CachedWeight<Low>>;
+  auto [it, fresh] = cache->try_emplace({W.data(), transpose});
+  if (!fresh) return it->second;
+  const int r = int(W.extent(0)), c = int(W.extent(1));
+  const int N = transpose ? c : r;
+  const int K = transpose ? r : c;
+  const int ldw = (K + 7) & ~7;
+  auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), W);
+  std::vector<typename Low::Elem> q(std::size_t(N) * ldw, Low::from_scalar(0.0f));
+  for (int n = 0; n < N; ++n)
+    for (int k = 0; k < K; ++k)
+      q[std::size_t(n) * ldw + k] = Low::from_scalar(float(transpose ? h(k, n) : h(n, k)));
+  CachedWeight<Low>& cw = it->second;
+  cw.ldw = ldw;
+  cw.data = Kokkos::View<typename Low::Elem*, MemSpace>("mfma_lowp_w", q.size());
+  Kokkos::deep_copy(cw.data, Kokkos::View<const typename Low::Elem*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+                                 q.data(), q.size()));
+  return cw;
+}
 
 // detail::set_cutlass_tile: a pinned block tile (0 large, 1 mid, 2 small) or -1.
 int& forced_tile() {
@@ -88,7 +134,7 @@ long blocks(int M, int N) {
 // gave two blocks a CU). Eight-wave 128 x 128 blocks were faster alone but 1%
 // slower in the network.
 template <class LayoutB, class Epi, class Pro>
-void launch(const char* name, int M, int N, int K, Pro A, const float* B, Epi epi) {
+void launch(const char* name, int M, int N, int K, Pro A, const View2D& W, Epi epi) {
   if (M == 0 || N == 0) return;
   constexpr bool NN = std::is_same_v<LayoutB, RM>;
   int t = forced_tile();
@@ -107,16 +153,45 @@ void launch(const char* name, int M, int N, int K, Pro A, const float* B, Epi ep
   uint64_t id = 0;
   if (Kokkos::Tools::profileLibraryLoaded()) Kokkos::Tools::beginParallelFor(name, 0, &id);
   const hipStream_t st = ExecSpace().hip_stream();
-  if (t == 0) mg::launch<Large, NN>(st, M, N, K, A, B, epi);
-  else if (t == 1) mg::launch<Mid, NN>(st, M, N, K, A, B, epi);
-  else if (t == 3) mg::launch<Wide, NN>(st, M, N, K, A, B, epi);
-  else mg::launch<Small, NN>(st, M, N, K, A, B, epi);
+  auto run_lowp = [&](auto tag) {
+    using Low = decltype(tag);
+    const auto& cw = lowp_weight<Low>(W, NN);
+    if (t == 0) mg::launch_lowp<Large, Low>(st, M, N, K, A, cw.data.data(), cw.ldw, epi);
+    else if (t == 1) mg::launch_lowp<Mid, Low>(st, M, N, K, A, cw.data.data(), cw.ldw, epi);
+    else if (t == 3) mg::launch_lowp<Wide, Low>(st, M, N, K, A, cw.data.data(), cw.ldw, epi);
+    else mg::launch_lowp<Small, Low>(st, M, N, K, A, cw.data.data(), cw.ldw, epi);
+  };
+  if (gemm_mode() == GemmMode::FP16) {
+    run_lowp(mg::Fp16{});
+  } else if (gemm_mode() == GemmMode::BF16 && bf16_mfma_supported()) {
+    run_lowp(mg::Bf16{});
+  } else {
+    const float* B = W.data();
+    if (t == 0) mg::launch<Large, NN>(st, M, N, K, A, B, epi);
+    else if (t == 1) mg::launch<Mid, NN>(st, M, N, K, A, B, epi);
+    else if (t == 3) mg::launch<Wide, NN>(st, M, N, K, A, B, epi);
+    else mg::launch<Small, NN>(st, M, N, K, A, B, epi);
+  }
   if (Kokkos::Tools::profileLibraryLoaded()) Kokkos::Tools::endParallelFor(id);
 }
 
 // The main loop reads both operands' rows 16 bytes at a time and the epilogues
 // write whole runs of four: contiguous, 16-byte aligned, K and N multiples of 4.
 mg::Rows rows(const View2D& v) { return {v.data(), int(v.extent(1))}; }
+
+// RMSNorm prologue: applies (x * inv_rms[r]) * norm_w[k..k+3] on load, exact
+// bit-for-bit match to hip_rows::Fwd for RMSNorm, avoiding materialising the
+// normed [R, D] matrix in DRAM.
+struct RmsNormRows {
+  const float *X, *inv, *nw;
+  int K;
+  __device__ float4 operator()(int r, int k) const {
+    const float4 x = *reinterpret_cast<const float4*>(X + size_t(r) * K + k);
+    const float4 w = *reinterpret_cast<const float4*>(nw + k);
+    const float s = inv[r];
+    return float4{(x.x * s) * w.x, (x.y * s) * w.y, (x.z * s) * w.z, (x.w * s) * w.w};
+  }
+};
 
 // The SwiGLU backward's pre-activation adjoint, made as the next GEMM loads
 // it: from h_adj [R, F] and pre [R, 2F] (v and gate interleaved), columns
@@ -136,7 +211,7 @@ struct SwigluAdj {
 
 bool vec_ok(const View2D& v) { return v.span_is_contiguous() && v.extent(1) % 4 == 0 && aligned(v.data()); }
 bool vec_ok(const View1D& v) { return aligned(v.data()); }
-bool usable(const View2D& in, const View2D& w) { return enabled() && fp32_mode() && vec_ok(in) && vec_ok(w); }
+bool usable(const View2D& in, const View2D& w) { return enabled() && supported_mode() && vec_ok(in) && vec_ok(w); }
 
 template <int L>
 __device__ void load(const float* p, float* v) {
@@ -343,15 +418,16 @@ int detail::x3_tile_count() { return 0; }
 void detail::set_tf32_tile(int) {}
 
 bool linear_fused(View2D out, View2D in, const View2D& w, bool w_transposed, View1D b, Net beta) {
-  if (!enabled() || !fp32_mode() || !w.span_is_contiguous()) return false;
+  if (!enabled() || !supported_mode() || !w.span_is_contiguous()) return false;
   const int M = out.extent(0), N = out.extent(1), K = in.extent(1);
   if (K % 4 == 0 && N % 4 == 0) {  // the main loop's shapes: unless an operand is laid out oddly
     if (!usable(in, w) || !vec_ok(out) || (b.data() && !vec_ok(b))) return false;
     const Plain epi{out.data(), b.data(), float(beta), N};
-    if (w_transposed) launch<CM>("linear", M, N, K, rows(in), w.data(), epi);
-    else launch<RM>("linear_bwd", M, N, K, rows(in), w.data(), epi);
+    if (w_transposed) launch<CM>("linear", M, N, K, rows(in), w, epi);
+    else launch<RM>("linear_bwd", M, N, K, rows(in), w, epi);
     return true;
   }
+  if (!fp32_mode()) return false;  // tiny heads (N=1 or K=1) run exact fp32 via fallback
   if (in.stride(1) != 1 || out.stride(1) != 1) return false;
   if (M == 0 || N == 0) return true;
   uint64_t id = 0;
@@ -369,28 +445,28 @@ bool linear_fused(View2D out, View2D in, const View2D& w, bool w_transposed, Vie
 
 bool silu_in_fused(View2D out, View2D pre, View2D in, const View2D& w, View1D b) {
   if (!usable(in, w) || !vec_ok(out) || (pre.data() && !vec_ok(pre)) || (b.data() && !vec_ok(b))) return false;
-  launch<CM>("fused linear_silu", out.extent(0), out.extent(1), in.extent(1), rows(in), w.data(),
+  launch<CM>("fused linear_silu", out.extent(0), out.extent(1), in.extent(1), rows(in), w,
              SiluFwd{out.data(), pre.data(), b.data(), int(out.extent(1)), fast_sigmoid()});
   return true;
 }
 
 bool silu_bwd_fused(View2D grad, View2D out_adj, const View2D& w, View2D pre) {
   if (!usable(out_adj, w) || !vec_ok(grad) || !vec_ok(pre)) return false;
-  launch<RM>("fused silu_bwd", grad.extent(0), grad.extent(1), out_adj.extent(1), rows(out_adj), w.data(),
+  launch<RM>("fused silu_bwd", grad.extent(0), grad.extent(1), out_adj.extent(1), rows(out_adj), w,
              SiluBwd{pre.data(), grad.data(), int(grad.extent(1)), fast_sigmoid()});
   return true;
 }
 
 bool swiglu_in_fused(View2D pre, View2D h, View2D in, const View2D& w, View1D b) {
   if (!usable(in, w) || !vec_ok(pre) || (h.data() && !vec_ok(h)) || !vec_ok(b)) return false;
-  launch<CM>("fused swiglu_in", pre.extent(0), pre.extent(1), in.extent(1), rows(in), w.data(),
+  launch<CM>("fused swiglu_in", pre.extent(0), pre.extent(1), in.extent(1), rows(in), w,
              SwigluFwd{pre.data(), h.data(), b.data(), int(pre.extent(1)), fast_sigmoid()});
   return true;
 }
 
 bool swiglu_bwd_fused(View2D pre_adj, View2D out_adj, const View2D& w_out, View2D pre) {
   if (!usable(out_adj, w_out) || !vec_ok(pre) || !vec_ok(pre_adj) || w_out.extent(1) % 4) return false;
-  launch<RM>("fused swiglu_bwd", out_adj.extent(0), w_out.extent(1), out_adj.extent(1), rows(out_adj), w_out.data(),
+  launch<RM>("fused swiglu_bwd", out_adj.extent(0), w_out.extent(1), out_adj.extent(1), rows(out_adj), w_out,
              SwigluBwd{pre.data(), pre_adj.data(), int(w_out.extent(1)), fast_sigmoid()});
   return true;
 }
@@ -409,10 +485,31 @@ bool swiglu_bwd_deferred(Workspace& ws, View2D in_adj, View2D out_adj, View2D pr
   View2D h_adj = ws.tmp(R, F);
   if (!vec_ok(h_adj)) return false;
   const int N = in_adj.extent(1);
-  launch<RM>("swiglu_bwd h_adj", R, F, out_adj.extent(1), rows(out_adj), w_out.v.data(),
+  launch<RM>("swiglu_bwd h_adj", R, F, out_adj.extent(1), rows(out_adj), w_out.v,
              Plain{h_adj.data(), nullptr, 0.0f, F});
-  launch<RM>("swiglu_bwd in_adj", R, N, 2 * F, SwigluAdj{h_adj.data(), pre.data(), F, fast_sigmoid()}, w_in.v.data(),
+  launch<RM>("swiglu_bwd in_adj", R, N, 2 * F, SwigluAdj{h_adj.data(), pre.data(), F, fast_sigmoid()}, w_in.v,
              Plain{in_adj.data(), nullptr, float(beta), N});
+  return true;
+}
+
+bool rmsnorm_gemm_ready(const View2D& in, const View2D& w, const View1D& norm_w, const View1D& b) {
+  return usable(in, w) && vec_ok(norm_w) && (!b.data() || vec_ok(b)) && w.extent(0) % 4 == 0 && w.extent(1) % 4 == 0;
+}
+
+bool linear_rmsnorm_fused(View2D out, View2D in, View1D inv_rms, View1D norm_w, const View2D& w, View1D b, Net beta) {
+  if (!rmsnorm_gemm_ready(in, w, norm_w, b) || !vec_ok(out)) return false;
+  const int M = out.extent(0), N = out.extent(1), K = in.extent(1);
+  launch<CM>("fused rmsnorm_linear", M, N, K, RmsNormRows{in.data(), inv_rms.data(), norm_w.data(), K}, w,
+             Plain{out.data(), b.data(), float(beta), N});
+  return true;
+}
+
+bool swiglu_in_rmsnorm_fused(View2D pre, View2D h, View2D in, View1D inv_rms, View1D norm_w, const View2D& w,
+                             View1D b) {
+  if (!rmsnorm_gemm_ready(in, w, norm_w, b) || !vec_ok(pre) || (h.data() && !vec_ok(h)) || !b.data()) return false;
+  const int M = pre.extent(0), N = pre.extent(1), K = in.extent(1);
+  launch<CM>("fused rmsnorm_swiglu_in", M, N, K, RmsNormRows{in.data(), inv_rms.data(), norm_w.data(), K}, w,
+             SwigluFwd{pre.data(), h.data(), b.data(), N, fast_sigmoid()});
   return true;
 }
 

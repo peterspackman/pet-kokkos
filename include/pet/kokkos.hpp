@@ -133,6 +133,7 @@ class Workspace {
     fill(v);
     return v;
   }
+  View1D tmp1(int n) { return View1D(tmp(n, 1).data(), n); }
 
   void set_zero(bool z) { zero_ = z; }
 

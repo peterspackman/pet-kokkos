@@ -10,6 +10,12 @@
 
 namespace pet {
 
+namespace {
+View2D rows_slice(const View2D& v, int r0, int r1) {
+  return View2D(v.data() + std::size_t(r0) * v.extent(1), r1 - r0, v.extent(1));
+}
+}  // namespace
+
 void PetModel::residual_layer(const DeviceEdgeData& dev, const PackedEdges& pk, int L, View2D input_edge,
                               View2D tokens, ResidualSaves* sav, bool save_wide) {
   const int N = dev.centres(), S = dev.max_neighbors + 1, E = pk.E;
@@ -44,11 +50,22 @@ void PetModel::residual_layer(const DeviceEdgeData& dev, const PackedEdges& pk, 
     View2D s2 = save ? (sav->s2[a] = keep("s2", a, T, D)) : ws_.n2("re_ff", T, D);
     {
       Workspace::Scope scope(ws_);
-      View2D qkv = wide ? (sav->qkv[a] = keep("qkv", a, T, 3 * D)) : ws_.tmp(T, 3 * D);
-      linear(qkv, tokens, mat(tl + ".attention.input_linear.weight"), vec(tl + ".attention.input_linear.bias"));
-      attention(ws_, key, s1, qkv, dev.cf_seq, mat(tl + ".attention.output_linear.weight"),
-                vec(tl + ".attention.output_linear.bias"), tk, S, h_.num_heads, h_.head_dim,
-                h_.attention_temperature, save);
+      const WeightRef w_in = mat(tl + ".attention.input_linear.weight");
+      const View1D b_in = vec(tl + ".attention.input_linear.bias");
+      const bool chunked = !wide && chunk_rows_ > 0 &&
+                           attention_chunked(
+                               ws_, key, s1,
+                               [&](View2D q, int r0, int r1) { linear(q, rows_slice(tokens, r0, r1), w_in, b_in); },
+                               dev.cf_seq, mat(tl + ".attention.output_linear.weight"),
+                               vec(tl + ".attention.output_linear.bias"), tk, S, h_.num_heads, h_.head_dim,
+                               h_.attention_temperature, save, chunk_rows_);
+      if (!chunked) {
+        View2D qkv = wide ? (sav->qkv[a] = keep("qkv", a, T, 3 * D)) : ws_.tmp(T, 3 * D);
+        linear(qkv, tokens, w_in, b_in);
+        attention(ws_, key, s1, qkv, dev.cf_seq, mat(tl + ".attention.output_linear.weight"),
+                  vec(tl + ".attention.output_linear.bias"), tk, S, h_.num_heads, h_.head_dim,
+                  h_.attention_temperature, save);
+      }
     }
     View2D tok_a = ws_.n2("re_tok_a", T, D);
     norm(tok_a, s1, tl + ".norm_attention", tokens);  // s1 += tokens first
@@ -102,6 +119,11 @@ DeviceOut PetModel::residual_pass(const DeviceEdgeData& dev, bool grad) {
   // layer's input_edge, the backward then re-running one layer at a time.
   const Recompute rc = recompute_tier(N, S, E);
   const bool keep_wide = rc == Recompute::Never, ckpt = grad && rc == Recompute::Layers;
+  struct Reset {
+    int& v;
+    ~Reset() { v = 0; }
+  } reset{chunk_rows_};
+  chunk_rows_ = rc != Recompute::Never && batch_invariant_gemms() ? edge_chunk_rows(E) : 0;
   std::vector<ResidualSaves> sav(grad && !ckpt ? G : 0);
   std::vector<View2D> inputs(ckpt ? G : 0);
   // Each layer's tokens (Tokens): its atom rows and edge rows are its node and
@@ -214,10 +236,19 @@ DeviceOut PetModel::residual_pass(const DeviceEdgeData& dev, bool grad) {
       norm_bwd(s1_adj, tok_a_adj, s.s1[a], tl + ".norm_attention", false);
       {
         Workspace::Scope scope(ws_);
-        attention_bwd(ws_, key, s1_adj, cf_seq_adj, s1_adj,
-                      kept_wide ? s.qkv[a] : rebuild(s.tin[a], "", tl + ".attention.input_linear"), dev.cf_seq,
-                      mat(tl + ".attention.input_linear.weight"), mat(tl + ".attention.output_linear.weight"),
-                      tk, S, h_.num_heads, h_.head_dim, h_.attention_temperature, 1);
+        const WeightRef w_in = mat(tl + ".attention.input_linear.weight");
+        const View1D b_in = vec(tl + ".attention.input_linear.bias");
+        const bool chunked = !kept_wide && chunk_rows_ > 0 &&
+                             attention_bwd_chunked(
+                                 ws_, key, s1_adj, cf_seq_adj, s1_adj,
+                                 [&](View2D q, int r0, int r1) { linear(q, rows_slice(s.tin[a], r0, r1), w_in, b_in); },
+                                 dev.cf_seq, w_in, mat(tl + ".attention.output_linear.weight"), tk, S, h_.num_heads,
+                                 h_.head_dim, h_.attention_temperature, 1, chunk_rows_);
+        if (!chunked)
+          attention_bwd(ws_, key, s1_adj, cf_seq_adj, s1_adj,
+                        kept_wide ? s.qkv[a] : rebuild(s.tin[a], "", tl + ".attention.input_linear"), dev.cf_seq, w_in,
+                        mat(tl + ".attention.output_linear.weight"), tk, S, h_.num_heads, h_.head_dim,
+                        h_.attention_temperature, 1);
       }
       tokens_adj = s1_adj;
     }

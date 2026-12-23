@@ -16,8 +16,8 @@ namespace pet {
 // answer for a row does not depend on how many rows there are, so a structure
 // gets the same bits whatever its batch.
 static void weight_gemm(char tw, Net beta, View2D out, View2D in, const WeightRef& W, View1D b = {}) {
-  if (gemm_lowp('N', tw, Net(1), in, W.v, beta, out, b)) return;
   if (!W.split && linear_fused(out, in, W.v, tw == 'T', b, beta)) return;
+  if (gemm_lowp('N', tw, Net(1), in, W.v, beta, out, b)) return;
   gemm_ozaki('N', tw, Net(1), in, W.v, beta, out, W.for_orientation(tw == 'T'), b);
 }
 

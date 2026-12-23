@@ -10,6 +10,9 @@
 
 #include "pet/gemm.hpp"
 #include "pet/kokkos.hpp"
+#if defined(KOKKOS_ENABLE_HIP)
+#include "../src/ops.hpp"
+#endif
 
 namespace {
 
@@ -116,6 +119,38 @@ TEST_CASE("BF16 and FP16 run on AMD matrix cores", "[gemm]") {
     CHECK(bf16 < 3e-2);
     CHECK(fp16 > 10 * native);
     CHECK(fp16 < bf16);  // 11 bits of mantissa against 8
+  }
+#else
+  SUCCEED("HIP only");
+#endif
+}
+
+TEST_CASE("fused MFMA FP16/BF16 linear matches fp64 within precision", "[gemm]") {
+#if defined(KOKKOS_ENABLE_HIP)
+  if (sizeof(pet::Net) != sizeof(float)) return;
+  ModeGuard guard;
+  const int m = 300, k = 256, n = 192;
+  const pet::View2D A = random_matrix(m, k, 11);
+  for (const bool transposed : {true, false}) {
+    const pet::View2D W = transposed ? random_matrix(n, k, 12) : random_matrix(k, n, 12);
+    pet::WeightRef wr;
+    wr.v = W;
+    pet::View2D C("C", m, n);
+    auto run_lin = [&](pet::GemmMode mode) {
+      pet::gemm_mode() = mode;
+      if (transposed) pet::linear(C, A, wr, {});
+      else pet::linear_bwd(C, A, wr, 0);
+      return error(C, A, W, transposed);
+    };
+    const double native = run_lin(pet::GemmMode::Native);
+    const double bf16 = run_lin(pet::GemmMode::BF16);
+    const double fp16 = run_lin(pet::GemmMode::FP16);
+    INFO("fused " << (transposed ? "NT" : "NN") << ": native " << native << ", bf16 " << bf16 << ", fp16 " << fp16);
+    CHECK(native < 1e-6);
+    CHECK(bf16 > 10 * native);
+    CHECK(bf16 < 3e-2);
+    CHECK(fp16 > 10 * native);
+    CHECK(fp16 < bf16);
   }
 #else
   SUCCEED("HIP only");

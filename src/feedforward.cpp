@@ -85,51 +85,85 @@ void PetModel::ff_layer(const DeviceEdgeData& dev, const PackedEdges& pk, int L,
     // atom rows go to the centre expansion, and its edge rows onto the edge
     // residual, eps = attn + edge_in, gathered as eps's norm reads them. The
     // block's edge output is eps + mlp(norm(eps)), accumulated onto a copy of
-    // eps -- or, when nothing is saved, onto eps itself. The rows the
-    // attention's norm wrote take eps's norm afterwards.
+    // eps -- or, when nothing is saved, onto eps itself. On AMD CDNA with
+    // RMSNorm, the norm writes only a per-row inv_rms and the immediately
+    // following GEMM scales on load via RmsNormRows, saving a full [T, D] and
+    // [E, D] DRAM write/read trip.
     View2D eps = save ? keep(sav->eps[a], "eps", a, E, D) : edge_next;
-    View2D normed = ws_.tmp(T, D);
-    View2D edge_norm(normed.data(), E, D);
+    View2D tokens_saved = in_place ? tok0 : save ? keep(sav->tokens[a], "tok", a, T, D) : View2D();
+    const WeightRef w_qkv = mat(tl + ".attention.input_linear.weight");
+    const View1D b_qkv = vec(tl + ".attention.input_linear.bias");
+    const View1D nw_attn = nweight(tl + ".norm_attention");
+    const WeightRef w_emlp_in = mat(tl + ".mlp.w_in.weight");
+    const View1D b_emlp_in = vec(tl + ".mlp.w_in.bias");
+    const View1D nw_mlp = nweight(tl + ".norm_mlp");
+    const bool fuse_tok =
+        !ln && save && save_wide && !w_qkv.split && rmsnorm_gemm_ready(tokens_saved, w_qkv.v, nw_attn, b_qkv);
+    const bool fuse_eps = !ln && save && save_wide && h_.activation == Activation::SwiGLU && !w_emlp_in.split &&
+                          rmsnorm_gemm_ready(eps, w_emlp_in.v, nw_mlp, b_emlp_in);
+    View2D normed = (!fuse_tok || !fuse_eps) ? ws_.tmp(T, D) : View2D();
+    View2D edge_norm = !fuse_eps ? View2D(normed.data(), E, D) : View2D();
+    View1D eps_inv = fuse_eps ? ws_.tmp1(E) : View1D();
     View2D node_exp = ws_.tmp(N, Dn);
     {
       Workspace::Scope attn_scope(ws_);
       View2D attn_out = ws_.tmp(T, D);
       {
         Workspace::Scope qkv_scope(ws_);
-        View2D attn_in = normed;
-        View2D tokens = in_place ? tok0 : save ? keep(sav->tokens[a], "tok", a, T, D) : attn_in;
-        if (in_place)
-          norm_rows("norm_tok", attn_in, tokens, nweight(tl + ".norm_attention"), nbias(tl + ".norm_attention"),
-                    KOKKOS_LAMBDA(int, int){});
-        else
-          norm_rows("norm_tok", attn_in, tokens, nweight(tl + ".norm_attention"), nbias(tl + ".norm_attention"),
-                    KOKKOS_LAMBDA(int row, int d) { return row < N ? input_node(row, d) : edge_cur(row - N, d); });
-        const WeightRef w_in = mat(tl + ".attention.input_linear.weight");
-        const View1D b_in = vec(tl + ".attention.input_linear.bias");
-        // Not kept: under Wide and Layers, made a run of atoms at a time.
-        const bool chunked = !(save && save_wide) && chunk_rows_ > 0 &&
-                             attention_chunked(
-                                 ws_, key, attn_out,
-                                 [&](View2D q, int r0, int r1) { linear(q, rows(attn_in, r0, r1), w_in, b_in); },
-                                 dev.cf_seq, mat(tl + ".attention.output_linear.weight"),
-                                 vec(tl + ".attention.output_linear.bias"), tk, S, h_.num_heads, h_.head_dim,
-                                 h_.attention_temperature, save, chunk_rows_);
-        if (!chunked) {
-          View2D qkv = save && save_wide ? keep(sav->qkv[a], "qkv", a, T, 3 * D) : ws_.tmp(T, 3 * D);
-          linear(qkv, attn_in, w_in, b_in);
+        if (fuse_tok) {
+          View2D tokens = tokens_saved;
+          View1D tok_inv = ws_.tmp1(T);
+          if (in_place)
+            norm_rows_inv("norm_tok", tok_inv, tokens, KOKKOS_LAMBDA(int, int){});
+          else
+            norm_rows_inv("norm_tok", tok_inv, tokens,
+                          KOKKOS_LAMBDA(int row, int d) { return row < N ? input_node(row, d) : edge_cur(row - N, d); });
+          View2D qkv = keep(sav->qkv[a], "qkv", a, T, 3 * D);
+          linear_rmsnorm_fused(qkv, tokens, tok_inv, nw_attn, w_qkv.v, b_qkv);
           attention(ws_, key, attn_out, qkv, dev.cf_seq, mat(tl + ".attention.output_linear.weight"),
                     vec(tl + ".attention.output_linear.bias"), tk, S, h_.num_heads, h_.head_dim,
                     h_.attention_temperature, save);
+        } else {
+          View2D attn_in = normed;
+          View2D tokens = save ? tokens_saved : attn_in;
+          if (in_place)
+            norm_rows("norm_tok", attn_in, tokens, nw_attn, nbias(tl + ".norm_attention"), KOKKOS_LAMBDA(int, int){});
+          else
+            norm_rows("norm_tok", attn_in, tokens, nw_attn, nbias(tl + ".norm_attention"),
+                      KOKKOS_LAMBDA(int row, int d) { return row < N ? input_node(row, d) : edge_cur(row - N, d); });
+          // Not kept: under Wide and Layers, made a run of atoms at a time.
+          const bool chunked = !(save && save_wide) && chunk_rows_ > 0 &&
+                               attention_chunked(
+                                   ws_, key, attn_out,
+                                   [&](View2D q, int r0, int r1) { linear(q, rows(attn_in, r0, r1), w_qkv, b_qkv); },
+                                   dev.cf_seq, mat(tl + ".attention.output_linear.weight"),
+                                   vec(tl + ".attention.output_linear.bias"), tk, S, h_.num_heads, h_.head_dim,
+                                   h_.attention_temperature, save, chunk_rows_);
+          if (!chunked) {
+            View2D qkv = save && save_wide ? keep(sav->qkv[a], "qkv", a, T, 3 * D) : ws_.tmp(T, 3 * D);
+            linear(qkv, attn_in, w_qkv, b_qkv);
+            attention(ws_, key, attn_out, qkv, dev.cf_seq, mat(tl + ".attention.output_linear.weight"),
+                      vec(tl + ".attention.output_linear.bias"), tk, S, h_.num_heads, h_.head_dim,
+                      h_.attention_temperature, save);
+          }
         }
       }
       linear(node_exp, View2D(attn_out.data(), N, D), mat(tl + ".center_expansion.weight"),
              vec(tl + ".center_expansion.bias"));
-      norm_rows("norm_eps", edge_norm, eps, nweight(tl + ".norm_mlp"), nbias(tl + ".norm_mlp"),
-                KOKKOS_LAMBDA(int k, int d) {  // a capacity's dead rows: no atom's, no attention
-                  const Net v = (k < off(N) ? attn_out(N + k, d) : Net(0)) + edge_cur(k, d);
-                  if (save) edge_next(k, d) = v;
-                  return v;
-                });
+      if (fuse_eps) {
+        norm_rows_inv("norm_eps", eps_inv, eps, KOKKOS_LAMBDA(int k, int d) {
+          const Net v = (k < off(N) ? attn_out(N + k, d) : Net(0)) + edge_cur(k, d);
+          edge_next(k, d) = v;
+          return v;
+        });
+      } else {
+        norm_rows("norm_eps", edge_norm, eps, nw_mlp, nbias(tl + ".norm_mlp"),
+                  KOKKOS_LAMBDA(int k, int d) {  // a capacity's dead rows: no atom's, no attention
+                    const Net v = (k < off(N) ? attn_out(N + k, d) : Net(0)) + edge_cur(k, d);
+                    if (save) edge_next(k, d) = v;
+                    return v;
+                  });
+      }
     }
 
     // The node side the same way: node_res = node_in + expansion(atom row), the
@@ -145,7 +179,13 @@ void PetModel::ff_layer(const DeviceEdgeData& dev, const PackedEdges& pk, int L,
               });
     View2D pre_center = save ? keep(sav->tmp_center[a], "tc", a, N, cw) : ws_.tmp(N, cw);
     feedforward(node_next, node_norm, tl + ".center_mlp", pre_center, save, 1);
-    if (save && save_wide) {
+    if (fuse_eps) {
+      Workspace::Scope mlp_scope(ws_);
+      View2D pre = keep(sav->tmp_edge[a], "te", a, E, ew);
+      View2D h = ws_.tmp(E, ew / 2);
+      swiglu_in_rmsnorm_fused(pre, h, eps, eps_inv, nw_mlp, w_emlp_in.v, b_emlp_in);
+      linear(edge_next, h, mat(tl + ".mlp.w_out.weight"), vec(tl + ".mlp.w_out.bias"), 1);
+    } else if (save && save_wide) {
       Workspace::Scope mlp_scope(ws_);
       feedforward(edge_next, edge_norm, tl + ".mlp", keep(sav->tmp_edge[a], "te", a, E, ew), save, 1);
     } else {  // the pre-activation is scratch: a chunk of rows at a time under Wide and Layers

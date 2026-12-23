@@ -635,6 +635,9 @@ bool swiglu_bwd_fused(View2D, View2D, const View2D&, View2D) { return false; }
 
 #if !defined(PET_FUSED_HIP)
 bool swiglu_bwd_deferred(Workspace&, View2D, View2D, View2D, const WeightRef&, const WeightRef&, Net) { return false; }
+bool rmsnorm_gemm_ready(const View2D&, const View2D&, const View1D&, const View1D&) { return false; }
+bool linear_rmsnorm_fused(View2D, View2D, View1D, View1D, const View2D&, View1D, Net) { return false; }
+bool swiglu_in_rmsnorm_fused(View2D, View2D, View2D, View1D, View1D, const View2D&, View1D) { return false; }
 #endif
 
 }  // namespace pet

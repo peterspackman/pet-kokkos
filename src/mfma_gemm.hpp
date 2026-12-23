@@ -43,9 +43,56 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cstdint>
+
 namespace pet::mfma_gemm {
 
 typedef float f4 __attribute__((ext_vector_type(4)));
+typedef _Float16 h4 __attribute__((ext_vector_type(4)));
+typedef short s4 __attribute__((ext_vector_type(4)));
+
+// Exact round-to-nearest-even float32 -> bf16 (as short bits), host and device.
+__host__ __device__ inline short f32_to_bf16_rn(float x) {
+  uint32_t u;
+  __builtin_memcpy(&u, &x, sizeof u);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return short((u >> 16) | 0x0040u);  // NaN
+  const uint32_t lsb = (u >> 16) & 1u;
+  return short((u + 0x7fffu + lsb) >> 16);
+}
+
+struct Fp16 {
+  using Elem = _Float16;
+  using Vec4 = h4;
+  __host__ __device__ static Elem from_scalar(float x) { return static_cast<_Float16>(x); }
+  __device__ static Vec4 from_f4(float4 v) {
+    return h4{static_cast<_Float16>(v.x), static_cast<_Float16>(v.y), static_cast<_Float16>(v.z),
+              static_cast<_Float16>(v.w)};
+  }
+  __device__ static f4 mma(Vec4 a, Vec4 b, f4 c) {
+    return __builtin_amdgcn_mfma_f32_16x16x16f16(a, b, c, 0, 0, 0);
+  }
+};
+
+struct Bf16 {
+  using Elem = short;
+  using Vec4 = s4;
+  __host__ __device__ static Elem from_scalar(float x) { return f32_to_bf16_rn(x); }
+  __device__ static Vec4 from_f4(float4 v) {
+    return s4{f32_to_bf16_rn(v.x), f32_to_bf16_rn(v.y), f32_to_bf16_rn(v.z), f32_to_bf16_rn(v.w)};
+  }
+  __device__ static f4 mma(Vec4 a, Vec4 b, f4 c) {
+#if defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx942__)
+    return __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b, c, 0, 0, 0);
+#else
+    (void) a, (void) b;
+    return c;
+#endif
+  }
+};
+
+// Swizzle for [rows][32] 16-bit LDS tiles (4-element = 8-byte chunks, 8 per row):
+// conflict-free for 8-byte writes (As/Bs) and 8-byte fragment reads across all 32 banks.
+__device__ inline int swz16(int r, int chunk) { return r * 32 + ((chunk ^ (r >> 1)) & 7) * 4; }
 
 // A block of BM x BN outputs, waves of WM x WN, k in tiles of 16.
 template <int BM_, int BN_, int WM_, int WN_>
@@ -213,6 +260,128 @@ __global__ void __launch_bounds__(T::kThreads, (min_waves<T, Epi>())) gemm(int M
   }
 }
 
+// 16-bit (FP16 / BF16) matrix-core GEMM with fp32 accumulation and the exact
+// same CShuffle epilogue and activation prologue Pro as the fp32 kernel.
+// W_nk is pre-converted to Low::Elem in [N, ldw] row-major layout (both NT and
+// NN weights stored K-contiguous, ldw a multiple of 8, padded tail zeroed), so
+// every weight load is a coalesced 16-byte load of 8 elements. Activations are
+// loaded via Pro A (returning float4) and cast to Low::Vec4 in registers; k
+// runs in tiles of 32 (two 16x16x16 MFMAs per LDS tile), keeping the same 16 KB
+// LDS footprint as the fp32 kernel's k=16 tile.
+template <class T, class Low, class Epi, class Pro>
+__global__ void __launch_bounds__(T::kThreads, (min_waves<T, Epi>()))
+    gemm_lowp(int M, int N, int K, Pro A, const typename Low::Elem* __restrict__ W_nk, int ldw, Epi epi) {
+  using Elem = typename Low::Elem;
+  using Vec4 = typename Low::Vec4;
+  constexpr int BM = T::BM, BN = T::BN, FM = T::FM, FN = T::FN, NT = T::kThreads;
+  constexpr int AQ = (BM * 8) / NT;  // 4-element activation loads (float4 -> Vec4) per thread per k=32 tile
+  constexpr int BQ = (BN * 4) / NT;  // 8-element (16-byte) weight loads per thread per k=32 tile
+  constexpr int AS = BM * 32, BS = BN * 32;  // in 16-bit elements
+  constexpr int WS = 16 * (T::WN + 4);       // in floats for epilogue CShuffle
+  constexpr int kHalfFloats = (AS + BS + 1) / 2;
+  __shared__ float smem[kHalfFloats > T::kWaves * WS ? kHalfFloats : T::kWaves * WS];
+  Elem* const As = reinterpret_cast<Elem*>(smem);
+  Elem* const Bs = As + AS;
+  const int tid = threadIdx.x, lane = tid % 64, wave = tid / 64, c = lane % 16, g = lane / 16;
+  const int ntiles = (N + BN - 1) / BN;
+  const int m0 = (blockIdx.x / ntiles) * BM, n0 = (blockIdx.x % ntiles) * BN;
+  const int wm = (wave / (BN / T::WN)) * T::WM, wn = (wave % (BN / T::WN)) * T::WN;
+
+  f4 acc[FM][FN];
+#pragma unroll
+  for (int i = 0; i < FM; ++i)
+#pragma unroll
+    for (int j = 0; j < FN; ++j) acc[i][j] = f4{0, 0, 0, 0};
+
+  // Keep raw float4 loads in ra[] so load((t+1)*32) stays in flight during
+  // compute() with zero s_waitcnt stall; cast float4 -> Low::Vec4 in store().
+  float4 ra[AQ];
+  int4 rb[BQ];
+  auto load = [&](int k0) {
+#pragma unroll
+    for (int q = 0; q < AQ; ++q) {
+      const int e = tid + q * NT, r = e / 8, k = k0 + (e % 8) * 4;
+      ra[q] = (m0 + r < M && k < K) ? A(m0 + r, k) : float4{0, 0, 0, 0};
+    }
+#pragma unroll
+    for (int q = 0; q < BQ; ++q) {
+      const int e = tid + q * NT, r = e / 4, k = k0 + (e % 4) * 8;
+      rb[q] = (n0 + r < N && k < ldw) ? *reinterpret_cast<const int4*>(W_nk + size_t(n0 + r) * ldw + k)
+                                      : int4{0, 0, 0, 0};
+    }
+  };
+  auto store = [&] {
+#pragma unroll
+    for (int q = 0; q < AQ; ++q) {
+      const int e = tid + q * NT;
+      *reinterpret_cast<Vec4*>(As + swz16(e / 8, e % 8)) = Low::from_f4(ra[q]);
+    }
+#pragma unroll
+    for (int q = 0; q < BQ; ++q) {
+      const int e = tid + q * NT, r = e / 4, c0 = (e % 4) * 2;
+      const Vec4* p = reinterpret_cast<const Vec4*>(&rb[q]);
+      *reinterpret_cast<Vec4*>(Bs + swz16(r, c0)) = p[0];
+      *reinterpret_cast<Vec4*>(Bs + swz16(r, c0 + 1)) = p[1];
+    }
+  };
+  auto compute = [&] {
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      Vec4 af[FM], bf[FN];
+#pragma unroll
+      for (int i = 0; i < FM; ++i) af[i] = *reinterpret_cast<const Vec4*>(As + swz16(wm + 16 * i + c, s * 4 + g));
+#pragma unroll
+      for (int j = 0; j < FN; ++j) bf[j] = *reinterpret_cast<const Vec4*>(Bs + swz16(wn + 16 * j + c, s * 4 + g));
+#pragma unroll
+      for (int i = 0; i < FM; ++i)
+#pragma unroll
+        for (int j = 0; j < FN; ++j) acc[i][j] = Low::mma(bf[j], af[i], acc[i][j]);
+    }
+  };
+
+  const int nk = (K + 31) / 32;
+  load(0);
+  for (int t = 0; t < nk; ++t) {
+    store();
+    __syncthreads();
+    if (t + 1 < nk) load((t + 1) * 32);
+    compute();
+    __syncthreads();
+  }
+
+  // Exact same LDS CShuffle epilogue as the fp32 kernel.
+  constexpr int WN = T::WN, LPR = WN / 4, RPI = 64 / LPR, NP = 16 / RPI;
+  float* const ws = smem + wave * WS;
+  const int lc = (lane % LPR) * 4, lr = lane / LPR, col = n0 + wn + lc;
+  typename Epi::Col cl;
+  if (col < N) epi.col(col, cl);
+#pragma unroll
+  for (int i = 0; i < FM; ++i) {
+#pragma unroll
+    for (int j = 0; j < FN; ++j)
+      *reinterpret_cast<float4*>(ws + c * (WN + 4) + 16 * j + 4 * g) =
+          float4{acc[i][j][0], acc[i][j][1], acc[i][j][2], acc[i][j][3]};
+    __builtin_amdgcn_wave_barrier();
+    float4 v4[NP];
+    typename Epi::Row in[NP];
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+      const int r = m0 + wm + 16 * i + lr + p * RPI;
+      v4[p] = *reinterpret_cast<const float4*>(ws + (lr + p * RPI) * (WN + 4) + lc);
+      if (r < M && col < N) epi.row(r, col, in[p]);
+    }
+    __builtin_amdgcn_wave_barrier();
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+      const int r = m0 + wm + 16 * i + lr + p * RPI;
+      if (r < M && col < N) {
+        const float v[4] = {v4[p].x, v4[p].y, v4[p].z, v4[p].w};
+        epi.run(r, col, v, cl, in[p]);
+      }
+    }
+  }
+}
+
 template <class T, bool NN, class Epi, class Pro>
 void launch(hipStream_t st, int M, int N, int K, Pro A, const float* W, Epi epi) {
   const int blocks = ((M + T::BM - 1) / T::BM) * ((N + T::BN - 1) / T::BN);
@@ -221,6 +390,13 @@ void launch(hipStream_t st, int M, int N, int K, Pro A, const float* W, Epi epi)
 template <class T, bool NN, class Epi>
 void launch(hipStream_t st, int M, int N, int K, const float* A, const float* W, Epi epi) {
   launch<T, NN>(st, M, N, K, Rows{A, K}, W, epi);
+}
+
+template <class T, class Low, class Epi, class Pro>
+void launch_lowp(hipStream_t st, int M, int N, int K, Pro A, const typename Low::Elem* W_nk, int ldw, Epi epi) {
+  const int blocks = ((M + T::BM - 1) / T::BM) * ((N + T::BN - 1) / T::BN);
+  hipLaunchKernelGGL((gemm_lowp<T, Low, Epi, Pro>), dim3(blocks), dim3(T::kThreads), 0, st, M, N, K, A, W_nk, ldw,
+                     epi);
 }
 
 }  // namespace pet::mfma_gemm
