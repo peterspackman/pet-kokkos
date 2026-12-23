@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "mlip/config.hpp"
+#include "mlip/engine.hpp"
 #include "mlip/kokkos.hpp"
 
 #if defined(MLIP_HAVE_PET)
@@ -66,6 +67,8 @@ struct Options {
   bool graphs = true;
   bool non_conservative = false;
   bool smooth_cutoff = false;
+  int device_share = 1;
+  bool md_fixed_shapes = false;
 };
 
 // Optional prebuilt device CSR neighbor list (e.g. from LAMMPS pair_style_kokkos).
@@ -135,6 +138,11 @@ struct Results {
   std::vector<double> spins;                 // [Ntot] atomic spins (PolarMACE)
   std::vector<double> dipole;                // [B * 3] total dipole (PolarMACE)
   std::vector<int> n_atoms;                  // [B]
+  // Engine compute_step() optional outputs (in dEdstrain sign, +V*stress):
+  // PET populates edge_gradient [E*3] (and atom_virial [N*6] for D3 when enabled);
+  // MACE populates atom_virial [N*6] directly (including D3 when enabled).
+  std::vector<double> edge_gradient;         // [n_edges * 3] eV/A
+  std::vector<double> atom_virial;           // [Ntot * 6] eV, Voigt [xx, yy, zz, xy, xz, yz]
 };
 
 // Unified high-level calculator auto-dispatching to PET, MACE, or MACE-POLAR.
@@ -158,6 +166,28 @@ class Calculator {
   DeviceGeom stage(const std::vector<System>& systems) const;
   // Evaluate staged device geometry; results stay on device.
   DeviceResults compute_device(const DeviceGeom& geom, bool compute_forces = true) const;
+
+  // ---- MD engine stepping interface (LAMMPS MLIP-KK, etc.) ----
+  // Register an engine neighbor list (host CSR or device 2D strided) at rebuild.
+  void set_neighbors(const EngineEdgeListView& list);
+  void set_neighbors(const DeviceEdgeListView& list);
+  // Step positions on host using the last registered neighbor list.
+  Results compute_step(const double* positions, const double* cell = nullptr,
+                       bool compute_forces = true, bool atom_virial = false) const;
+  // Step positions on device using the last registered neighbor list; accumulates
+  // into arrays.forces/per_atom_energy/per_atom_virial and returns scalar totals.
+  Totals compute_step(const DeviceArrays& arrays, const double* cell = nullptr) const;
+
+  // Required ghost shell depth past owned atoms for multi-rank domain decomposition:
+  //   ghost_cutoff()          : deep-ghost mode (no edge exchange between ranks)
+  //   exchange_ghost_cutoff() : 1-cutoff exchange mode (when supports_exchange() is true)
+  double ghost_cutoff() const;
+  double exchange_ghost_cutoff() const;
+  bool supports_exchange() const;
+  bool supports_ghosts() const;
+  bool has_d3() const;
+  // Optional diagnostic line when memory recompute tier changes (PET); empty otherwise.
+  std::string memory_plan_summary(int& last_tier) const;
 
   Architecture architecture() const;
   double cutoff() const;

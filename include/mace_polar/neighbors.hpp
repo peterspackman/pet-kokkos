@@ -20,6 +20,11 @@ struct BatchedGraph {
   int n_graphs = 0;
   int n_atoms = 0;
   int n_edges = 0;
+  // Owned-atom count for domain-decomposed MD (B == 1): atoms [0, n_local)
+  // contribute to energy; [n_local, n_atoms) are ghosts. -1 means all owned.
+  int n_local = -1;
+  // Always compute d_strain = sum_e sym(v_e (x) g_e) even when pbcs == 0 (for MD ghost mode).
+  bool force_virial = false;
 
   // Host metadata (small, per-graph)
   std::vector<int> atom_offsets;            // [n_graphs + 1]

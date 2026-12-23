@@ -278,6 +278,93 @@ int main(int argc, char** argv) {
           check_near(h_f(i, d), res.forces[i * 3 + d], tol, "MACE device force");
         }
       }
+      // Engine set_neighbors / compute_step (host & device) + per-atom virial identity
+      if (expected_arch == mlip::Architecture::MACE) {
+        const auto& sys = batch[1];  // periodic water box (6 atoms, 6.5 A cube)
+        const int N = sys.n_atoms;
+        const double rc = calc.cutoff();
+        const double rc2 = (rc + 0.5) * (rc + 0.5);  // include skin pairs!
+        std::vector<int> off(N + 1, 0), nbr, shifts;
+        for (int i = 0; i < N; ++i) {
+          for (int j = 0; j < N; ++j) {
+            for (int sx = -1; sx <= 1; ++sx)
+              for (int sy = -1; sy <= 1; ++sy)
+                for (int sz = -1; sz <= 1; ++sz) {
+                  if (i == j && sx == 0 && sy == 0 && sz == 0) continue;
+                  const double dx = sys.positions[3 * j + 0] - sys.positions[3 * i + 0] + sx * sys.cell[0];
+                  const double dy = sys.positions[3 * j + 1] - sys.positions[3 * i + 1] + sy * sys.cell[4];
+                  const double dz = sys.positions[3 * j + 2] - sys.positions[3 * i + 2] + sz * sys.cell[8];
+                  if (dx * dx + dy * dy + dz * dz < rc2) {
+                    nbr.push_back(j);
+                    shifts.push_back(sx);
+                    shifts.push_back(sy);
+                    shifts.push_back(sz);
+                  }
+                }
+          }
+          off[i + 1] = static_cast<int>(nbr.size());
+        }
+        mlip::EngineEdgeListView ev;
+        ev.n_atoms = N;
+        ev.n_local = N;
+        ev.atomic_numbers = sys.atomic_numbers.data();
+        ev.offsets = off.data();
+        ev.neighbors = nbr.data();
+        ev.shifts = shifts.data();
+        ev.cell = sys.cell.data();
+        ev.periodic = 7;
+        calc.set_neighbors(ev);
+
+        // Host compute_step with atom_virial
+        const auto sr = calc.compute_step(sys.positions.data(), sys.cell.data(), true, true);
+        check_near(sr.energy[0], res.energy[1], tol, "MACE engine host step E");
+        for (int i = 0; i < N * 3; ++i)
+          check_near(sr.forces[i], res.forces[batch[0].n_atoms * 3 + i], tol, "MACE engine host step F");
+        double av_sum[6] = {0, 0, 0, 0, 0, 0};
+        for (int i = 0; i < N; ++i)
+          for (int k = 0; k < 6; ++k) av_sum[k] += sr.atom_virial[6 * i + k];
+        for (int k = 0; k < 6; ++k) {
+          check_near(sr.dEdstrain[k], res.dEdstrain[6 + k], tol, "MACE engine host step dEdstrain");
+          check_near(av_sum[k], sr.dEdstrain[k], tol, "MACE engine host sum(atom_virial) == dEdstrain");
+        }
+
+        // Device compute_step with DeviceArrays (forces, pe/atom, vatom with virial_scale = -1)
+        Kokkos::View<double*, mlip::MemSpace> d_pos("t:pos", N * 3);
+        Kokkos::View<double*, mlip::MemSpace> d_f("t:f", N * 3);
+        Kokkos::View<double*, mlip::MemSpace> d_ea("t:ea", N);
+        Kokkos::View<double*, mlip::MemSpace> d_va("t:va", N * 6);
+        auto h_p = Kokkos::create_mirror_view(d_pos);
+        for (int i = 0; i < N * 3; ++i) h_p(i) = sys.positions[i];
+        Kokkos::deep_copy(d_pos, h_p);
+        Kokkos::deep_copy(d_f, 0.0);
+        Kokkos::deep_copy(d_ea, 0.0);
+        Kokkos::deep_copy(d_va, 0.0);
+
+        mlip::DeviceArrays da;
+        da.positions = d_pos.data();
+        da.forces = d_f.data();
+        da.per_atom_energy = d_ea.data();
+        da.per_atom_virial = d_va.data();
+        da.virial_scale = -1.0;
+        const auto tot = calc.compute_step(da, sys.cell.data());
+        check_near(tot.energy, res.energy[1], tol, "MACE engine dev step E");
+        auto h_df = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_f);
+        auto h_dea = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_ea);
+        auto h_dva = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_va);
+        for (int i = 0; i < N * 3; ++i)
+          check_near(h_df(i), res.forces[batch[0].n_atoms * 3 + i], tol, "MACE engine dev step F");
+        double ea_sum = 0.0;
+        for (int i = 0; i < N; ++i) ea_sum += h_dea(i);
+        check_near(ea_sum, tot.energy, tol, "MACE engine dev sum(pe/atom) == E");
+        double dva_sum[6] = {0, 0, 0, 0, 0, 0};
+        for (int i = 0; i < N; ++i)
+          for (int k = 0; k < 6; ++k) dva_sum[k] += h_dva(6 * i + k);
+        for (int k = 0; k < 6; ++k) {
+          check_near(tot.virial[k], -tot.dEdstrain[k], 1e-12, "MACE engine dev virial == -dEdstrain");
+          check_near(dva_sum[k], tot.virial[k], tol, "MACE engine dev sum(vatom) == virial");
+        }
+      }
+
       check_true(!calc.workspace_breakdown().empty(), "MACE workspace_breakdown non-empty");
 #if defined(MLIP_HAVE_PET)
       if (expected_arch == mlip::Architecture::MACE) {

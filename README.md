@@ -46,9 +46,9 @@ atoms.calc = MLIPCalculator("models/mace-omat-0-medium", d3="pbe")
 
 A backward-compatible `pet_kokkos` shim (`PETCalculator`) is also included. Install with `pip install .` (or `uv pip install .`).
 
-## LAMMPS (`ML-MLIP`)
+## LAMMPS (`MLIP-KK`)
 
-Patch a LAMMPS tree with `lammps/patch_lammps.sh /path/to/lammps` and configure with `-D PKG_ML-MLIP=ON` (and `-D PKG_KOKKOS=ON` for GPU-resident `pair_style mlip/kk` and `pet/kk`). See [lammps/README.md](lammps/README.md).
+Patch a LAMMPS tree with `lammps/patch_lammps.sh /path/to/lammps` and configure with `-D PKG_MLIP-KK=ON` (and `-D PKG_KOKKOS=ON` for GPU-resident `pair_style mlip/kk` and alias `pet/kk`). Supports `compute pe/atom`, `compute stress/atom`, DFT-D3, and multi-rank MPI (`mode exchange` for PET, `mode ghosts` for PET and MACE). See [lammps/README.md](lammps/README.md).
 
 ## Building
 

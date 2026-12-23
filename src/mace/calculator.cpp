@@ -286,6 +286,7 @@ void eval_edge_geometry(View2D bessel, View1D cutoff, View2D sh, RView1D node_es
                         bool need_pair_idx) {
   const int E = g.n_edges;
   if (E == 0) return;
+  const int n_local = g.n_local;
   const int nb = m.num_bessel;
   const double r_max = m.r_max;
   const double pref = m.bessel_prefactor;
@@ -374,7 +375,7 @@ void eval_edge_geometry(View2D bessel, View1D cutoff, View2D sh, RView1D node_es
           }
         }
 
-        if (do_zbl) {
+        if (do_zbl && (n_local < 0 || edst(e) < n_local)) {
           const int Zu = z_dev(spec(esrc(e)));
           const int Zv = z_dev(spec(edst(e)));
           const double r_max_z = zbl_cov(Zu) + zbl_cov(Zv);
@@ -417,8 +418,8 @@ using EdgeBwdTeam128 =
 template <bool NeedBessel, bool DoZBL>
 struct EdgeGeomBwdGpuFunctor {
   static constexpr int kBlk = 128;
-  int E, B, nb, p, zbl_p;
-  bool apply_cut;
+  int E, B, nb, p, zbl_p, n_local;
+  bool apply_cut, force_virial;
   Model::RadialType rtype;
   Model::DistanceTransform dt;
   double r_max, pref, g_coeff, dt_a, dt_q, dt_p, dt_alpha;
@@ -527,28 +528,30 @@ struct EdgeGeomBwdGpuFunctor {
       }
 
       if constexpr (DoZBL) {
-        const int Zu = z_dev(spec(esrc(e)));
-        const int Zv = z_dev(spec(edst(e)));
-        const double r_max_z = zbl_cov(Zu) + zbl_cov(Zv);
-        if (r < r_max_z) {
-          const double a = zbl_apref * 0.529 /
-                           (Kokkos::pow(static_cast<double>(Zu), zbl_aexp) +
-                            Kokkos::pow(static_cast<double>(Zv), zbl_aexp));
-          const double inv_a = 1.0 / a;
-          const double u = r * inv_a;
-          const double e0 = zbl_c0 * Kokkos::exp(-3.2 * u);
-          const double e1 = zbl_c1 * Kokkos::exp(-0.9423 * u);
-          const double e2 = zbl_c2 * Kokkos::exp(-0.4028 * u);
-          const double e3 = zbl_c3 * Kokkos::exp(-0.2016 * u);
-          const double phi = e0 + e1 + e2 + e3;
-          const double dphi_dr = -(3.2 * e0 + 0.9423 * e1 + 0.4028 * e2 + 0.2016 * e3) * inv_a;
-          const double zfac = 14.3996 * static_cast<double>(Zu * Zv);
-          const double v = zfac * phi * inv_r;
-          const double dv_dr = zfac * (dphi_dr * r - phi) * inv_r * inv_r;
-          const double env_z = poly_cutoff_val(r, r_max_z, zbl_p);
-          const double denv_z = poly_cutoff_deriv(r, r_max_z, zbl_p);
-          const double de_zbl_dr = 0.5 * (dv_dr * env_z + v * denv_z);
-          dE_dr += scale_sp(spec(edst(e))) * de_zbl_dr;
+        if (n_local < 0 || edst(e) < n_local) {
+          const int Zu = z_dev(spec(esrc(e)));
+          const int Zv = z_dev(spec(edst(e)));
+          const double r_max_z = zbl_cov(Zu) + zbl_cov(Zv);
+          if (r < r_max_z) {
+            const double a = zbl_apref * 0.529 /
+                             (Kokkos::pow(static_cast<double>(Zu), zbl_aexp) +
+                              Kokkos::pow(static_cast<double>(Zv), zbl_aexp));
+            const double inv_a = 1.0 / a;
+            const double u = r * inv_a;
+            const double e0 = zbl_c0 * Kokkos::exp(-3.2 * u);
+            const double e1 = zbl_c1 * Kokkos::exp(-0.9423 * u);
+            const double e2 = zbl_c2 * Kokkos::exp(-0.4028 * u);
+            const double e3 = zbl_c3 * Kokkos::exp(-0.2016 * u);
+            const double phi = e0 + e1 + e2 + e3;
+            const double dphi_dr = -(3.2 * e0 + 0.9423 * e1 + 0.4028 * e2 + 0.2016 * e3) * inv_a;
+            const double zfac = 14.3996 * static_cast<double>(Zu * Zv);
+            const double v = zfac * phi * inv_r;
+            const double dv_dr = zfac * (dphi_dr * r - phi) * inv_r * inv_r;
+            const double env_z = poly_cutoff_val(r, r_max_z, zbl_p);
+            const double denv_z = poly_cutoff_deriv(r, r_max_z, zbl_p);
+            const double de_zbl_dr = 0.5 * (dv_dr * env_z + v * denv_z);
+            dE_dr += scale_sp(spec(edst(e))) * de_zbl_dr;
+          }
         }
       }
 
@@ -567,7 +570,7 @@ struct EdgeGeomBwdGpuFunctor {
       edge_grad(e, 2) = gz;
 
       const int b = (B == 1) ? 0 : batch(esrc(e));
-      if (is_pbc(b)) {
+      if (force_virial || is_pbc(b)) {
         st0 = gx * vx;
         st1 = gy * vy;
         st2 = gz * vz;
@@ -585,7 +588,7 @@ struct EdgeGeomBwdGpuFunctor {
       }
     }
 
-    if (B == 1 && is_pbc(0)) {
+    if (B == 1 && (force_virial || is_pbc(0))) {
       st0 = warp_reduce_sum_d(st0); st1 = warp_reduce_sum_d(st1); st2 = warp_reduce_sum_d(st2);
       st3 = warp_reduce_sum_d(st3); st4 = warp_reduce_sum_d(st4); st5 = warp_reduce_sum_d(st5);
       constexpr int n_warps = kBlk / kWarpSize;
@@ -609,34 +612,72 @@ struct EdgeGeomBwdGpuFunctor {
   }
 };
 
+template <bool DoAtomVirial>
 struct EdgePosFoldWarpFunctor {
   IView1D dst_off, dst_edges, src_off;
-  RView2D edge_grad, d_pos;
+  RView2D vec, edge_grad, d_pos, atom_virial;
   KOKKOS_INLINE_FUNCTION void operator()(const int gtid) const {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     const int n = gtid / kWarpSize;
     const int lane = gtid % kWarpSize;
     double gx = 0.0, gy = 0.0, gz = 0.0;
+    double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0, v4 = 0.0, v5 = 0.0;
     const int d0 = dst_off(n), d1 = dst_off(n + 1);
     for (int k = d0 + lane; k < d1; k += kWarpSize) {
       const int e = dst_edges(k);
-      gx += edge_grad(e, 0);
-      gy += edge_grad(e, 1);
-      gz += edge_grad(e, 2);
+      const double egx = edge_grad(e, 0), egy = edge_grad(e, 1), egz = edge_grad(e, 2);
+      gx += egx;
+      gy += egy;
+      gz += egz;
+      if constexpr (DoAtomVirial) {
+        const double vx = vec(e, 0), vy = vec(e, 1), vz = vec(e, 2);
+        v0 += egx * vx;
+        v1 += egy * vy;
+        v2 += egz * vz;
+        v3 += 0.5 * (egx * vy + egy * vx);
+        v4 += 0.5 * (egx * vz + egz * vx);
+        v5 += 0.5 * (egy * vz + egz * vy);
+      }
     }
     const int s0 = src_off(n), s1 = src_off(n + 1);
     for (int e = s0 + lane; e < s1; e += kWarpSize) {
-      gx -= edge_grad(e, 0);
-      gy -= edge_grad(e, 1);
-      gz -= edge_grad(e, 2);
+      const double egx = edge_grad(e, 0), egy = edge_grad(e, 1), egz = edge_grad(e, 2);
+      gx -= egx;
+      gy -= egy;
+      gz -= egz;
+      if constexpr (DoAtomVirial) {
+        const double vx = vec(e, 0), vy = vec(e, 1), vz = vec(e, 2);
+        v0 += egx * vx;
+        v1 += egy * vy;
+        v2 += egz * vz;
+        v3 += 0.5 * (egx * vy + egy * vx);
+        v4 += 0.5 * (egx * vz + egz * vx);
+        v5 += 0.5 * (egy * vz + egz * vy);
+      }
     }
     gx = warp_reduce_sum_d(gx);
     gy = warp_reduce_sum_d(gy);
     gz = warp_reduce_sum_d(gz);
+    if constexpr (DoAtomVirial) {
+      v0 = warp_reduce_sum_d(v0);
+      v1 = warp_reduce_sum_d(v1);
+      v2 = warp_reduce_sum_d(v2);
+      v3 = warp_reduce_sum_d(v3);
+      v4 = warp_reduce_sum_d(v4);
+      v5 = warp_reduce_sum_d(v5);
+    }
     if (lane == 0) {
       d_pos(n, 0) += gx;
       d_pos(n, 1) += gy;
       d_pos(n, 2) += gz;
+      if constexpr (DoAtomVirial) {
+        atom_virial(n, 0) = static_cast<Real>(0.5 * v0);
+        atom_virial(n, 1) = static_cast<Real>(0.5 * v1);
+        atom_virial(n, 2) = static_cast<Real>(0.5 * v2);
+        atom_virial(n, 3) = static_cast<Real>(0.5 * v3);
+        atom_virial(n, 4) = static_cast<Real>(0.5 * v4);
+        atom_virial(n, 5) = static_cast<Real>(0.5 * v5);
+      }
     }
 #else
     (void)gtid;
@@ -645,14 +686,18 @@ struct EdgePosFoldWarpFunctor {
 };
 #endif
 
-// Backprop d_bessel [E, nb], d_cutoff [E], d_edge_dr [E], d_sh [E, 16] (+ ZBL) -> d_pos [N, 3] and d_strain [B, 6]
-void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
+// Backprop d_bessel [E, nb], d_cutoff [E], d_edge_dr [E], d_sh [E, 16] (+ ZBL) -> d_pos [N, 3], d_strain [B, 6],
+// and optional atom_virial [N, 6] (dEdstrain sign, +0.5 * sym(v (x) g) to each end of every edge).
+void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain, RView2D atom_virial,
                        View2D d_bessel, View1D d_cutoff, RView1D d_edge_dr, View2D d_sh,
                        const BatchedGraph& g, const KSpaceGeometry& kg, const Model& m,
                        bool need_bessel) {
   const int E = g.n_edges;
   const int N = g.n_atoms;
   const int B = g.n_graphs;
+  const int n_local = g.n_local;
+  const bool force_virial = g.force_virial;
+  const bool do_atom_virial = (static_cast<int>(atom_virial.extent(0)) >= N && N > 0);
   if (E == 0) return;
   const int nb = m.num_bessel;
   const double r_max = m.r_max;
@@ -694,8 +739,8 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
     constexpr bool kNB = decltype(nb_tag)::value;
     constexpr bool kZBL = decltype(zbl_tag)::value;
     EdgeGeomBwdGpuFunctor<kNB, kZBL> fn{
-        E, B, nb, p, zbl_p, apply_cut, rtype, dt, r_max, pref, g_coeff, dt_a, dt_q, dt_p, dt_alpha,
-        zbl_c0, zbl_c1, zbl_c2, zbl_c3, zbl_aexp, zbl_apref,
+        E, B, nb, p, zbl_p, n_local, apply_cut, force_virial, rtype, dt, r_max, pref, g_coeff,
+        dt_a, dt_q, dt_p, dt_alpha, zbl_c0, zbl_c1, zbl_c2, zbl_c3, zbl_aexp, zbl_apref,
         dt_cov, zbl_cov, scale_sp, bw, dist, d_edge_dr,
         z_dev, spec, esrc, edst, g.batch, is_pbc,
         d_bessel, d_sh, d_cutoff, vec, edge_grad, d_strain};
@@ -707,9 +752,16 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
   else if (need_bessel && !do_zbl)  launch_gpu_bwd(std::true_type{}, std::false_type{});
   else                              launch_gpu_bwd(std::true_type{}, std::true_type{});
 
-  // Pass 2 (GPU): warp-parallel coalesced fold into d_pos[N, 3] (zero atomics!)
-  Kokkos::parallel_for("mp::edge_pos_fold_gpu", RangePolicy(0, N * kWarpSize),
-                       EdgePosFoldWarpFunctor{dst_off, dst_edges, src_off, edge_grad, d_pos});
+  // Pass 2 (GPU): warp-parallel coalesced fold into d_pos[N, 3] (+ optional atom_virial[N, 6], zero atomics!)
+  if (do_atom_virial) {
+    Kokkos::parallel_for("mp::edge_pos_fold_gpu_v", RangePolicy(0, N * kWarpSize),
+                         EdgePosFoldWarpFunctor<true>{dst_off, dst_edges, src_off, vec, edge_grad,
+                                                      d_pos, atom_virial});
+  } else {
+    Kokkos::parallel_for("mp::edge_pos_fold_gpu", RangePolicy(0, N * kWarpSize),
+                         EdgePosFoldWarpFunctor<false>{dst_off, dst_edges, src_off, vec, edge_grad,
+                                                       d_pos, atom_virial});
+  }
 #else
   // Pass 1 (CPU): per-edge dE/d(edge_vec) (zero atomics!)
   Kokkos::parallel_for(
@@ -804,7 +856,7 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
           }
         }
 
-        if (do_zbl) {
+        if (do_zbl && (n_local < 0 || edst(e) < n_local)) {
           const int Zu = z_dev(spec(esrc(e)));
           const int Zv = z_dev(spec(edst(e)));
           const double r_max_z = zbl_cov(Zu) + zbl_cov(Zv);
@@ -842,31 +894,60 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain,
         edge_grad(e, 2) = static_cast<double>(dv[2]) + rad_fac * vz;
       });
 
-  // Pass 2 (CPU): zero-atomic CSR fold into d_pos[N, 3]
+  // Pass 2 (CPU): zero-atomic CSR fold into d_pos[N, 3] (+ optional atom_virial[N, 6])
   Kokkos::parallel_for(
       "mp::edge_pos_fold", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
         double gx = 0.0, gy = 0.0, gz = 0.0;
+        double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0, v4 = 0.0, v5 = 0.0;
         const int d0 = dst_off(n), d1 = dst_off(n + 1);
         for (int k = d0; k < d1; ++k) {
           const int e = dst_edges(k);
-          gx += edge_grad(e, 0);
-          gy += edge_grad(e, 1);
-          gz += edge_grad(e, 2);
+          const double egx = edge_grad(e, 0), egy = edge_grad(e, 1), egz = edge_grad(e, 2);
+          gx += egx;
+          gy += egy;
+          gz += egz;
+          if (do_atom_virial) {
+            const double vx = vec(e, 0), vy = vec(e, 1), vz = vec(e, 2);
+            v0 += egx * vx;
+            v1 += egy * vy;
+            v2 += egz * vz;
+            v3 += 0.5 * (egx * vy + egy * vx);
+            v4 += 0.5 * (egx * vz + egz * vx);
+            v5 += 0.5 * (egy * vz + egz * vy);
+          }
         }
         const int s0 = src_off(n), s1 = src_off(n + 1);
         for (int e = s0; e < s1; ++e) {
-          gx -= edge_grad(e, 0);
-          gy -= edge_grad(e, 1);
-          gz -= edge_grad(e, 2);
+          const double egx = edge_grad(e, 0), egy = edge_grad(e, 1), egz = edge_grad(e, 2);
+          gx -= egx;
+          gy -= egy;
+          gz -= egz;
+          if (do_atom_virial) {
+            const double vx = vec(e, 0), vy = vec(e, 1), vz = vec(e, 2);
+            v0 += egx * vx;
+            v1 += egy * vy;
+            v2 += egz * vz;
+            v3 += 0.5 * (egx * vy + egy * vx);
+            v4 += 0.5 * (egx * vz + egz * vx);
+            v5 += 0.5 * (egy * vz + egz * vy);
+          }
         }
         d_pos(n, 0) += gx;
         d_pos(n, 1) += gy;
         d_pos(n, 2) += gz;
+        if (do_atom_virial) {
+          atom_virial(n, 0) = static_cast<Real>(0.5 * v0);
+          atom_virial(n, 1) = static_cast<Real>(0.5 * v1);
+          atom_virial(n, 2) = static_cast<Real>(0.5 * v2);
+          atom_virial(n, 3) = static_cast<Real>(0.5 * v3);
+          atom_virial(n, 4) = static_cast<Real>(0.5 * v4);
+          atom_virial(n, 5) = static_cast<Real>(0.5 * v5);
+        }
       });
 
   // Pass 3 (CPU): parallel fold into d_strain[B, 6] (parallel over edges even when B == 1!)
   for (int b = 0; b < B; ++b) {
-    if (!is_pbc(b)) continue;
+    if (!force_virial && !is_pbc(b)) continue;
     const int e0 = src_off(aoff(b));
     const int e1 = src_off(aoff(b + 1));
     Sum6D st;
@@ -946,6 +1027,7 @@ struct CoreOutputs {
   RView2D final_fukui;
   RView2D d_pos;
   RView2D d_strain;
+  RView2D atom_virial;
 };
 
 bool device_spec_matches(IView1D spec, IView1D cached, int N) {
@@ -965,7 +1047,8 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
                               const BatchedGraph& g, const KSpaceGeometry& kg,
                               RView1D d_ta, RView1D d_tb, RView2D d_ef,
                               const SpeciesBuckets* sp_buckets, bool use_pair_splines,
-                              bool compute_forces, double ms_neigh, double ms_kgeom);
+                              bool compute_forces, bool compute_atom_virial,
+                              double ms_neigh, double ms_kgeom);
 
 }  // namespace
 
@@ -1334,6 +1417,8 @@ DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_fo
     g.n_graphs = B;
     g.n_atoms = N;
     g.n_edges = geom.edges.n_edges;
+    g.n_local = geom.n_local;
+    g.force_virial = geom.force_virial;
     g.positions = geom.pos;
     g.species = geom.spec;
     g.batch = geom.sid;
@@ -1439,6 +1524,8 @@ DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_fo
     g = build_batched_graph_device(
         ws, B, N, geom.pos, geom.sid, geom.spec, geom.soff, geom.scnt, geom.sper, geom.scell,
         m.r_max, ncache_ptr, skin, m.has_polar);
+    g.n_local = geom.n_local;
+    g.force_virial = geom.force_virial;
   }
 
   KSpaceGeometry kg;
@@ -1480,11 +1567,12 @@ DeviceResults Calculator::compute_device(const DeviceGeom& geom, bool compute_fo
 
   const CoreOutputs out = compute_core_impl(
       m, ws, impl_->pair_splines, g, kg, d_ta, d_tb, d_ef, sp_buckets, use_pair_splines,
-      compute_forces, 0.0, 0.0);
+      compute_forces, geom.compute_atom_virial, 0.0, 0.0);
 
   DeviceResults dr;
   dr.energy = out.total_e_graph;
   dr.per_atom_energy = out.per_atom_energy;
+  dr.atom_virial = out.atom_virial;
   if (m.has_polar) {
     dr.charges = ws.r1("dr:q", N);
     auto dq = dr.charges;
@@ -1628,7 +1716,7 @@ Results Calculator::compute(const std::vector<System>& systems, bool compute_for
 
   const CoreOutputs out = compute_core_impl(
       m, ws, impl_->pair_splines, g, kg, d_ta, d_tb, d_ef, sp_buckets, use_pair_splines,
-      compute_forces, ms_neigh, ms_kgeom);
+      compute_forces, false, ms_neigh, ms_kgeom);
 
   // Copy Results to Host
   Kokkos::fence();
@@ -1715,7 +1803,8 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
                               const BatchedGraph& g, const KSpaceGeometry& kg,
                               RView1D d_ta, RView1D d_tb, RView2D d_ef,
                               const SpeciesBuckets* sp_buckets, bool use_pair_splines,
-                              bool compute_forces, double ms_neigh, double ms_kgeom) {
+                              bool compute_forces, bool compute_atom_virial,
+                              double ms_neigh, double ms_kgeom) {
   const auto& pol = m.polar;
 
   static const int prof_lvl = [] {
@@ -1739,6 +1828,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
   const int B = g.n_graphs;
   const int N = g.n_atoms;
   const int E = g.n_edges;
+  const int n_local = g.n_local;
   const int n_sig = m.has_polar ? static_cast<int>(pol.field_feature_widths.size()) : 0;
   const int field_dim = n_sig * 4;
 
@@ -1754,10 +1844,12 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     Kokkos::parallel_for(
         "mp::e0_sum", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
           const int b = team.league_rank();
-          const int a0 = aoff(b), a1 = aoff(b + 1);
+          const int a0 = aoff(b);
+          const int a1 = aoff(b + 1);
+          const int a1_own = (n_local >= 0 && a1 > n_local) ? n_local : a1;
           double s = 0.0;
           Kokkos::parallel_reduce(
-              Kokkos::TeamThreadRange(team, a0, a1),
+              Kokkos::TeamThreadRange(team, a0, a1_own),
               [&](const int i, double& acc) { acc += ae(spec(i)); }, s);
           Kokkos::single(Kokkos::PerTeam(team), [&]() { e0_graph(b) = s; });
         });
@@ -2124,14 +2216,19 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
         "mp::inter_e", TeamPolicy(B, tsz), KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
           const int b = team.league_rank();
           const int a0 = aoff(b), a1 = aoff(b + 1);
+          const int a1_own = (n_local >= 0 && a1 > n_local) ? n_local : a1;
           double s = 0.0;
           Kokkos::parallel_reduce(
               Kokkos::TeamThreadRange(team, a0, a1),
               [&](const int n, double& acc) {
-                const int sp = spec(n);
-                const double ie = scale_sp(sp) * node_es_acc(n) + shift_sp(sp);
-                per_atom_energy(n) = static_cast<Real>(ae(sp) + ie);
-                acc += ie;
+                if (n < a1_own) {
+                  const int sp = spec(n);
+                  const double ie = scale_sp(sp) * node_es_acc(n) + shift_sp(sp);
+                  per_atom_energy(n) = static_cast<Real>(ae(sp) + ie);
+                  acc += ie;
+                } else {
+                  per_atom_energy(n) = Real(0);
+                }
               },
               s);
           Kokkos::single(Kokkos::PerTeam(team), [&]() { inter_e_graph(b) = s; });
@@ -2427,11 +2524,12 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
   const double ms_pol_fwd = do_prof ? toc_ms(t0) : 0.0;
   t0 = tic();
   double ms_pol_bwd = 0.0, ms_bb_bwd = 0.0;
-  RView2D d_pos, d_strain;
+  RView2D d_pos, d_strain, atom_virial;
 
   if (compute_forces) {
     d_pos = ws.r2("mp:d_pos", N, 3, true);
     d_strain = ws.r2("mp:d_strain", B, 6, true);
+    if (compute_atom_virial) atom_virial = ws.r2("mp:atom_v", N, 6, E == 0);
     // Allocate accumulated gradients on node_feats_list[li]
     std::vector<IrrepTensor> d_nf_list(m.num_interactions);
     for (int li = 0; li < m.num_interactions; ++li) {
@@ -2715,7 +2813,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
         auto spec = g.species;
         Kokkos::parallel_for(
             "mp::dro_scale", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
-              dro0(n, 0) = static_cast<Net>(scale_sp(spec(n)));
+              dro0(n, 0) = (n_local < 0 || n < n_local) ? static_cast<Net>(scale_sp(spec(n))) : Net(0);
             });
       }
       readout_bwd(ws, lp + ".ro", d_nf, d_ro_out, layer.readout, lc.ro_cache, true);
@@ -2974,9 +3072,10 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       }
     }
 
-    // 7.7 Edge geometry backward (d_bessel, d_cutoff, d_edge_dr, d_sh, ZBL -> d_pos, d_strain)
+    // 7.7 Edge geometry backward (d_bessel, d_cutoff, d_edge_dr, d_sh, ZBL -> d_pos, d_strain, atom_virial)
     auto teg = do_prof2 ? tic() : t0;
-    bwd_edge_geometry(ws, d_pos, d_strain, d_bessel, d_cutoff, d_edge_dr, d_sh, g, kg, m, need_bessel);
+    bwd_edge_geometry(ws, d_pos, d_strain, atom_virial, d_bessel, d_cutoff, d_edge_dr, d_sh, g, kg, m,
+                      need_bessel);
     if (do_prof2) std::cerr << "  [P2] edge_geom_bwd=" << toc_ms(teg) << " ms\n";
     if (do_prof) ms_bb_bwd = toc_ms(t0);
   }
@@ -3002,6 +3101,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
   out.final_fukui = final_fukui;
   out.d_pos = d_pos;
   out.d_strain = d_strain;
+  out.atom_virial = atom_virial;
   return out;
 }
 

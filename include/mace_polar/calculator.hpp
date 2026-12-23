@@ -54,6 +54,9 @@ struct DeviceGeom {
   EdgeListView edges; // optional prebuilt neighbor list (when edges.provided == true)
   int Ntot = 0;
   int B = 0;
+  int n_local = -1;               // -1: all atoms owned; >= 0: owned count (B == 1)
+  bool compute_atom_virial = false;  // populate DeviceResults::atom_virial [Ntot, 6]
+  bool force_virial = false;         // compute dEdstrain even if sper == 0 (MD ghosts mode)
   bool staged = false;
 };
 
@@ -64,6 +67,7 @@ struct DeviceResults {
   RView2D forces;           // [Ntot, 3] F = -dE/dr (eV/A)
   RView2D dEdstrain;        // [B, 6] dE/d(strain), Voigt [xx, yy, zz, xy, xz, yz] (eV)
   RView2D virial;           // [B, 6] W = -dE/d(strain), Voigt [xx, yy, zz, xy, xz, yz] (eV)
+  RView2D atom_virial;      // [Ntot, 6] per-atom dE/d(strain) share (+0.5 sym(v (x) g)), when requested
   RView1D charges;          // [Ntot] total atomic charge
   RView2D dipole;           // [B, 3] total dipole (e*A)
 };
