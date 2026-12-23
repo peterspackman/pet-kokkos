@@ -1,0 +1,61 @@
+#pragma once
+
+#include <array>
+#include <vector>
+
+#include "mace_polar/kokkos.hpp"
+#include "mace_polar/model.hpp"
+#include "mace_polar/neighbors.hpp"
+
+namespace mace_polar {
+
+// Precomputed per-graph k-vector list + cached trig/Gaussian tables on device.
+// Reused across all recursion steps, both spin channels, energy, and backward
+// so cos(k.r), sin(k.r), and exp(-0.5*sig^2*k^2) are evaluated ONLY ONCE per eval!
+struct KSpaceGeometry {
+  int n_graphs = 0;
+  int n_k = 0;
+  int total_pairs = 0;
+  bool has_cached_trig = false;
+  bool any_open = false;
+  bool any_pbc = false;
+
+  std::vector<int> k_offsets;  // [n_graphs + 1]
+  RView2D k_vecs;              // [n_k, 3]
+  RView1D k_norm2;             // [n_k]
+  IView1D k_graph;             // [n_k]
+  RView1D volumes;             // [n_graphs]
+  IView1D graph_is_pbc;        // [n_graphs], 1 if periodic, 0 if open
+  IView1D atom_offsets;        // [n_graphs + 1]
+  IView1D k_offsets_dev;       // [n_graphs + 1]
+
+  // Cached per-k Gaussians and per-(k, atom) cos/sin tables (Workspace-backed)
+  RView1D ed;                  // [n_k] exp(-0.5 * sig_d^2 * k^2)
+  RView2D es;                  // [n_k, n_sig] exp(-0.5 * sig_r[s]^2 * k^2)
+  std::vector<int> pair_offsets_host;  // [n_graphs + 1]
+  IView1D pair_offsets;                // [n_graphs + 1], graph b has (k_cnt[b] * a_cnt[b]) pairs
+  RView1D cos_kr;                      // [total_pairs]
+  RView1D sin_kr;                      // [total_pairs]
+};
+
+KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const PolarParams& p);
+void update_kspace_trig(KSpaceGeometry& kg, const BatchedGraph& g);
+
+// Forward GTO electrostatic features for a single spin channel.
+void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedGraph& g,
+                      const KSpaceGeometry& kgeom, const PolarParams& p);
+
+// Exact analytic VJP of gto_features_fwd.
+void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain, RView2D d_feat,
+                      RView2D q, const BatchedGraph& g, const KSpaceGeometry& kgeom,
+                      const PolarParams& p);
+
+// Forward GTO electrostatic Coulomb energy.
+void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph& g,
+                    const KSpaceGeometry& kgeom, const PolarParams& p);
+
+// Exact analytic VJP of gto_energy_fwd.
+void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain, RView2D q,
+                    const BatchedGraph& g, const KSpaceGeometry& kgeom, const PolarParams& p);
+
+}  // namespace mace_polar
