@@ -388,14 +388,25 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::compute(int eflag_i
     for (int k = 0; k < 6; ++k) virial[k] += t.virial[k];
   if (eflag_atom) {
     k_eatom.template modify<DeviceType>();
-    k_eatom.template sync<LMPHostType>();
+    k_eatom.sync_host();
   }
   if (vflag_atom) {
     k_vatom.template modify<DeviceType>();
-    k_vatom.template sync<LMPHostType>();
+    k_vatom.sync_host();
   }
   if (a.forces) atomKK->modified(execution_space, F_MASK);
 }
+
+namespace {
+template <typename K, typename = void> struct LegacyPairComm {
+  static bool fwd(const K *k) { return k->forward_pair_comm_classic; }
+  static bool rev(const K *k) { return k->reverse_pair_comm_classic; }
+};
+template <typename K> struct LegacyPairComm<K, std::void_t<decltype(std::declval<const K *>()->forward_pair_comm_legacy)>> {
+  static bool fwd(const K *k) { return k->forward_pair_comm_legacy; }
+  static bool rev(const K *k) { return k->reverse_pair_comm_legacy; }
+};
+}  // namespace
 
 template <class DeviceType> bool PairMLIPKokkos<DeviceType>::mpi_gpu_aware() const
 {
@@ -415,7 +426,7 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::atoms_forward(mlip:
 
 template <class DeviceType> void PairMLIPKokkos<DeviceType>::lammps_forward(mlip::RView1D a)
 {
-  if (lmp->kokkos->forward_pair_comm_classic) return PairMLIP::atoms_forward(a);
+  if (LegacyPairComm<KokkosLMP>::fwd(lmp->kokkos)) return PairMLIP::atoms_forward(a);
   d_atom = a;
   comm->forward_comm(this);
 }
@@ -439,7 +450,7 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::atoms_reverse(mlip:
         "mlip_zero_ghosts", Range(nlocal, a.extent(0)), KOKKOS_LAMBDA(int i) { a(i) = 0; });
     return;
   }
-  if (lmp->kokkos->reverse_pair_comm_classic) return PairMLIP::atoms_reverse(a);
+  if (LegacyPairComm<KokkosLMP>::rev(lmp->kokkos)) return PairMLIP::atoms_reverse(a);
   d_atom = a;
   comm->reverse_comm(this);
   Kokkos::parallel_for(
@@ -447,11 +458,11 @@ template <class DeviceType> void PairMLIPKokkos<DeviceType>::atoms_reverse(mlip:
 }
 
 template <class DeviceType>
-int PairMLIPKokkos<DeviceType>::pack_forward_comm_kokkos(int n, DAT::tdual_int_1d k_list, DAT::tdual_xfloat_1d &buf,
+int PairMLIPKokkos<DeviceType>::pack_forward_comm_kokkos(int n, DAT::tdual_int_1d k_list, CommBuf &buf,
                                                          int, int *)
 {
   auto list = k_list.view<DeviceType>();
-  auto b = buf.view<DeviceType>();
+  auto b = buf.template view<DeviceType>();
   auto a = d_atom;
   Kokkos::parallel_for(
       "mlip_pack_forward", Kokkos::RangePolicy<DeviceType>(0, n), KOKKOS_LAMBDA(int i) { b(i) = a(list(i)); });
@@ -459,18 +470,18 @@ int PairMLIPKokkos<DeviceType>::pack_forward_comm_kokkos(int n, DAT::tdual_int_1
 }
 
 template <class DeviceType>
-void PairMLIPKokkos<DeviceType>::unpack_forward_comm_kokkos(int n, int first, DAT::tdual_xfloat_1d &buf)
+void PairMLIPKokkos<DeviceType>::unpack_forward_comm_kokkos(int n, int first, CommBuf &buf)
 {
-  auto b = buf.view<DeviceType>();
+  auto b = buf.template view<DeviceType>();
   auto a = d_atom;
   Kokkos::parallel_for(
       "mlip_unpack_forward", Kokkos::RangePolicy<DeviceType>(0, n), KOKKOS_LAMBDA(int i) { a(first + i) = b(i); });
 }
 
 template <class DeviceType>
-int PairMLIPKokkos<DeviceType>::pack_reverse_comm_kokkos(int n, int first, DAT::tdual_xfloat_1d &buf)
+int PairMLIPKokkos<DeviceType>::pack_reverse_comm_kokkos(int n, int first, CommBuf &buf)
 {
-  auto b = buf.view<DeviceType>();
+  auto b = buf.template view<DeviceType>();
   auto a = d_atom;
   Kokkos::parallel_for(
       "mlip_pack_reverse", Kokkos::RangePolicy<DeviceType>(0, n), KOKKOS_LAMBDA(int i) { b(i) = a(first + i); });
@@ -478,10 +489,10 @@ int PairMLIPKokkos<DeviceType>::pack_reverse_comm_kokkos(int n, int first, DAT::
 }
 
 template <class DeviceType>
-void PairMLIPKokkos<DeviceType>::unpack_reverse_comm_kokkos(int n, DAT::tdual_int_1d k_list, DAT::tdual_xfloat_1d &buf)
+void PairMLIPKokkos<DeviceType>::unpack_reverse_comm_kokkos(int n, DAT::tdual_int_1d k_list, CommBuf &buf)
 {
   auto list = k_list.view<DeviceType>();
-  auto b = buf.view<DeviceType>();
+  auto b = buf.template view<DeviceType>();
   auto a = d_atom;
   Kokkos::parallel_for(
       "mlip_unpack_reverse", Kokkos::RangePolicy<DeviceType>(0, n), KOKKOS_LAMBDA(int i) { a(list(i)) += b(i); });

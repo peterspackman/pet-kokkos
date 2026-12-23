@@ -998,6 +998,21 @@ BatchedGraph build_batched_graph_device(Workspace& ws,
                                         double skin_opt,
                                         bool need_host_cells) {
   const double eff_skin = resolve_skin(skin_opt);
+  if (static_cast<int>(pos.extent(0)) > Ntot)
+    pos = Kokkos::subview(pos, std::make_pair(0, Ntot), Kokkos::ALL);
+  if (static_cast<int>(sid.extent(0)) > Ntot)
+    sid = Kokkos::subview(sid, std::make_pair(0, Ntot));
+  if (static_cast<int>(spec.extent(0)) > Ntot)
+    spec = Kokkos::subview(spec, std::make_pair(0, Ntot));
+  if (static_cast<int>(soff.extent(0)) > B)
+    soff = Kokkos::subview(soff, std::make_pair(0, B));
+  if (static_cast<int>(scnt.extent(0)) > B)
+    scnt = Kokkos::subview(scnt, std::make_pair(0, B));
+  if (static_cast<int>(sper.extent(0)) > B)
+    sper = Kokkos::subview(sper, std::make_pair(0, B));
+  if (static_cast<int>(scell.extent(0)) > B)
+    scell = Kokkos::subview(scell, std::make_pair(0, B), Kokkos::ALL);
+
   BatchedGraph g;
   g.n_graphs = B;
   g.n_atoms = Ntot;

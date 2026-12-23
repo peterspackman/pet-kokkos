@@ -1296,7 +1296,10 @@ struct Calculator::Impl {
     bool match = (static_cast<int>(sp_buckets_spec.size()) == N) &&
                  device_spec_matches(spec, dev_spec_cache, N);
     if (!match) {
-      auto h_spec = Kokkos::create_mirror_view_and_copy(HostSpace(), spec);
+      IView1D spec_sub = spec;
+      if (static_cast<int>(spec.extent(0)) > N)
+        spec_sub = Kokkos::subview(spec, std::make_pair(0, N));
+      auto h_spec = Kokkos::create_mirror_view_and_copy(HostSpace(), spec_sub);
       sp_buckets_spec.resize(N);
       for (int i = 0; i < N; ++i) sp_buckets_spec[i] = h_spec(i);
       build_species_buckets_from_spec(sp_buckets_spec, N);
@@ -1304,7 +1307,7 @@ struct Calculator::Impl {
       if (static_cast<int>(dev_spec_cache.extent(0)) != N) {
         dev_spec_cache = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mp:dev_spec"), N);
       }
-      Kokkos::deep_copy(ExecSpace(), dev_spec_cache, spec);
+      Kokkos::deep_copy(ExecSpace(), dev_spec_cache, spec_sub);
     }
     out_buckets = (sp_buckets.n_nodes == N && !sp_buckets.active_species.empty()) ? &sp_buckets : nullptr;
     out_pair_splines = dev_spec_pair_ok;
@@ -2422,6 +2425,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     }
 
     le_graph = ws.r1("mp:le_g", B, true);
+    View2D le_node;
     if (pol.add_local_electron_energy) {
       const auto& le = pol.local_electron_energy;
       RView2D qa_sum = ws.r2("mp:le_qas", N, 4);
@@ -2461,8 +2465,8 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
               le_cat(n, C + c) = gv(n, c);
             });
       }
-      View2D le_node = radial_mlp_fwd(ws, "mp:le_mlp", le_cat, le.mlp,
-                                      compute_forces ? &le_mlp_cache : nullptr);
+      le_node = radial_mlp_fwd(ws, "mp:le_mlp", le_cat, le.mlp,
+                               compute_forces ? &le_mlp_cache : nullptr);
       auto aoff = kg.atom_offsets;
       const int tsz = graph_team_size(B);
       Kokkos::parallel_for(
@@ -2516,6 +2520,25 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
                                d_ef(b, 2) * dipole_graph(b, 2);
           total_e_graph(b) = e0_graph(b) + inter_e_graph(b) + le_graph(b) + elec_e_graph(b) + ext_e;
         });
+
+    // Fold polar energy terms into per_atom_energy so sum_n per_atom_energy(n) == total_e_graph(b).
+    {
+      auto pos = g.positions;
+      auto batch = g.batch;
+      auto aoff = kg.atom_offsets;
+      const bool has_le = pol.add_local_electron_energy;
+      Kokkos::parallel_for(
+          "mp::pa_e_pol", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
+            const int b = batch(n);
+            const int na_b = aoff(b + 1) - aoff(b);
+            double de = (na_b > 0) ? (static_cast<double>(elec_e_graph(b)) / double(na_b)) : 0.0;
+            if (has_le) de += static_cast<double>(le_node(n, 0));
+            de += d_ef(b, 0) * (q_tot(n, 0) * pos(n, 0) + q_tot(n, 3)) +
+                  d_ef(b, 1) * (q_tot(n, 0) * pos(n, 1) + q_tot(n, 1)) +
+                  d_ef(b, 2) * (q_tot(n, 0) * pos(n, 2) + q_tot(n, 2));
+            per_atom_energy(n) += static_cast<Real>(de);
+          });
+    }
   }
 
   // =========================================================================
@@ -3074,8 +3097,27 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
 
     // 7.7 Edge geometry backward (d_bessel, d_cutoff, d_edge_dr, d_sh, ZBL -> d_pos, d_strain, atom_virial)
     auto teg = do_prof2 ? tic() : t0;
+    RView2D d_strain_pol;
+    if (m.has_polar && compute_atom_virial && N > 0) {
+      d_strain_pol = ws.r2("mp:ds_pol", B, 6);
+      Kokkos::deep_copy(ExecSpace(), d_strain_pol, d_strain);
+    }
     bwd_edge_geometry(ws, d_pos, d_strain, atom_virial, d_bessel, d_cutoff, d_edge_dr, d_sh, g, kg, m,
                       need_bessel);
+    if (m.has_polar && compute_atom_virial && N > 0) {
+      auto batch = g.batch;
+      auto aoff = kg.atom_offsets;
+      Kokkos::parallel_for(
+          "mp::atom_v_pol", RangePolicy(0, N), KOKKOS_LAMBDA(const int n) {
+            const int b = batch(n);
+            const int na_b = aoff(b + 1) - aoff(b);
+            if (na_b > 0) {
+              const double inv_na = 1.0 / double(na_b);
+              for (int k = 0; k < 6; ++k)
+                atom_virial(n, k) += static_cast<Real>(static_cast<double>(d_strain_pol(b, k)) * inv_na);
+            }
+          });
+    }
     if (do_prof2) std::cerr << "  [P2] edge_geom_bwd=" << toc_ms(teg) << " ms\n";
     if (do_prof) ms_bb_bwd = toc_ms(t0);
   }
