@@ -1,2 +1,0 @@
-add_executable(mace_polar_eval mace_polar_eval.cpp)
-target_link_libraries(mace_polar_eval PRIVATE mace_polar::mace_polar nlohmann_json::nlohmann_json mace_polar_warnings)
