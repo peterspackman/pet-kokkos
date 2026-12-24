@@ -5,7 +5,7 @@
 cmake_minimum_required(VERSION 3.18)
 
 project(mlip_kk
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "Unified Kokkos inference library for PET, MACE, and MACE-POLAR MLIPs"
     LANGUAGES CXX)
 
