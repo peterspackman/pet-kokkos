@@ -263,7 +263,7 @@ def extract_energy_scale(model, target: str) -> float:
     return float(block.values.reshape(-1)[0])
 
 
-def extract_llpr(raw, target: str):
+def extract_llpr(raw, target: str, energy_scale: float = 1.0):
     """The LLPR energy uncertainty of an uncertainty-wrapped model, or None.
 
     metatrain's sigma is multiplier * |L^-1 f|, f the last-layer features and L
@@ -273,6 +273,7 @@ def extract_llpr(raw, target: str):
     (members x features, no bias) comes along when there is one.
     """
     llpr = getattr(raw, "core", raw)
+    ensemble_scale = 1.0
     if hasattr(llpr, "llpr_ensemble_layers"):
         name = "energy_uncertainty" if target == "energy" else f"mtt::aux::{target}_uncertainty"
         if name not in llpr.supported_outputs():
@@ -281,9 +282,13 @@ def extract_llpr(raw, target: str):
         multiplier = float(llpr._get_multiplier(name).reshape(-1)[0])
         layer = llpr.llpr_ensemble_layers[target] if target in llpr.llpr_ensemble_layers else None
     elif hasattr(llpr, "targets") and target in llpr.targets:
+        # metatrain >= 2026.5 stores _TargetLLPR in core (unscaled) units and
+        # applies both energy_scale and multipliers at forward time.
         t = llpr.targets[target]
         L = t.covariances[0].cholesky.detach().double()
-        multiplier = float(t.multipliers.reshape(-1)[0])
+        raw_mult = float(t.multipliers.reshape(-1)[0])
+        multiplier = raw_mult * energy_scale
+        ensemble_scale = multiplier
         layer = t.ensemble_layers[0] if getattr(t, "has_ensemble", False) and len(t.ensemble_layers) > 0 else None
     else:
         return None
@@ -298,7 +303,7 @@ def extract_llpr(raw, target: str):
         w = getattr(layer, "weight", None)
         if w is None:
             w = next(iter(layer.parameters()))
-        tensors["llpr.energy.ensemble"] = w.detach().double().contiguous()
+        tensors["llpr.energy.ensemble"] = (w.detach().double() * ensemble_scale).contiguous()
         meta["ensemble"] = int(w.shape[0])
     return {"meta": {"energy": meta}, "tensors": tensors}
 
@@ -417,7 +422,7 @@ def main():
             for name, canonical in nc.items()
         }
     renames = {target: "energy", **nc}
-    llpr = extract_llpr(raw, target)
+    llpr = extract_llpr(raw, target, meta["energy_scale"])
     if llpr:
         meta["uncertainty"] = llpr["meta"]
 
