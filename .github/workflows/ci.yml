@@ -11,7 +11,7 @@ jobs:
     env:
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v6
 
@@ -19,7 +19,7 @@ jobs:
       # committed; the cache keeps them between runs.
       - name: Cache models
         id: models
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: models
           key: models-${{ hashFiles('tools/pet/convert_pet.py', 'tools/pet/make_random_pet.py') }}
@@ -39,7 +39,7 @@ jobs:
           done
 
       - name: Cache dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .cpm
           key: cpm-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}
