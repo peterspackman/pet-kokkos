@@ -844,7 +844,10 @@ Recompute PetModel::recompute_tier(int N, int S, int E) const {
   // Under Wide and Layers the edge MLP's two wide temporaries are a chunk's (and
   // on AMD's matrix cores so are the attention's qkv and its adjoint, which the
   // terms below never counted separately: they share the work term's room).
-  const std::size_t chunk = res || !batch_invariant_gemms() ? NE : std::min<std::size_t>(NE, edge_chunk_rows(E));
+  // With smooth attention the full qkv and its adjoint still need that room.
+  const bool whole_qkv = h_.smooth_attention_cutoff && attention_chunks(h_.head_dim);
+  const std::size_t chunk =
+      res || whole_qkv || !batch_invariant_gemms() ? NE : std::min<std::size_t>(NE, edge_chunk_rows(E));
   const std::size_t work_chunked = work - sizeof(Net) * (NE - chunk) * 2 * ew;
   // The pool came out at 0.86-0.96 of these for Wide and 0.99-1.07 for Layers
   // with the edge MLP and attention chunked (MI250X GCD, pet-mad-s, -xs,
@@ -902,9 +905,9 @@ std::size_t PetModel::pass_elements(long centres, int max_neighbors, long edges,
   const std::size_t narrow = std::max(2 * h_.d_pet, h_.d_head);
   // The widest two -- the edge MLP's pre-activation, attention's qkv -- are a
   // chunk's under Wide and Layers (a run of whole atoms: up to S rows over), the
-  // qkv only where attention_chunks().
+  // qkv only where attention_chunks() and the attention is not smooth.
   const std::size_t part = chunk > 0 ? std::min(rows, std::size_t(chunk) + S) : rows;
-  const std::size_t qkv_rows = attention_chunks(h_.head_dim) ? part : rows;
+  const std::size_t qkv_rows = attention_chunks(h_.head_dim) && !h_.smooth_attention_cutoff ? part : rows;
   const std::size_t ffw = std::max<std::size_t>(2 * h_.d_feedforward, ffn_pre_width("gnn_layers.0.trans.layers.0.mlp"));
   return std::max({rows * narrow, C * 2 * h_.d_node, part * ffw, qkv_rows * 3 * h_.d_pet, C * h_.num_heads * S * 2});
 }

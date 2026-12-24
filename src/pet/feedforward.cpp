@@ -122,7 +122,7 @@ void PetModel::ff_layer(const DeviceEdgeData& dev, const PackedEdges& pk, int L,
           linear_rmsnorm_fused(qkv, tokens, tok_inv, nw_attn, w_qkv.v, b_qkv);
           attention(ws_, key, attn_out, qkv, dev.cf_seq, mat(tl + ".attention.output_linear.weight"),
                     vec(tl + ".attention.output_linear.bias"), tk, S, h_.num_heads, h_.head_dim,
-                    h_.attention_temperature, save);
+                    h_.attention_temperature, save, h_.smooth_attention_cutoff);
         } else {
           View2D attn_in = normed;
           View2D tokens = save ? tokens_saved : attn_in;
@@ -132,7 +132,7 @@ void PetModel::ff_layer(const DeviceEdgeData& dev, const PackedEdges& pk, int L,
             norm_rows("norm_tok", attn_in, tokens, nw_attn, nbias(tl + ".norm_attention"),
                       KOKKOS_LAMBDA(int row, int d) { return row < N ? input_node(row, d) : edge_cur(row - N, d); });
           // Not kept: under Wide and Layers, made a run of atoms at a time.
-          const bool chunked = !(save && save_wide) && chunk_rows_ > 0 &&
+          const bool chunked = !(save && save_wide) && chunk_rows_ > 0 && !h_.smooth_attention_cutoff &&
                                attention_chunked(
                                    ws_, key, attn_out,
                                    [&](View2D q, int r0, int r1) { linear(q, rows(attn_in, r0, r1), w_qkv, b_qkv); },
@@ -144,7 +144,7 @@ void PetModel::ff_layer(const DeviceEdgeData& dev, const PackedEdges& pk, int L,
             linear(qkv, attn_in, w_qkv, b_qkv);
             attention(ws_, key, attn_out, qkv, dev.cf_seq, mat(tl + ".attention.output_linear.weight"),
                       vec(tl + ".attention.output_linear.bias"), tk, S, h_.num_heads, h_.head_dim,
-                      h_.attention_temperature, save);
+                      h_.attention_temperature, save, h_.smooth_attention_cutoff);
           }
         }
       }
@@ -344,7 +344,7 @@ void PetModel::ff_layer_bwd(const DeviceEdgeData& dev, const PackedEdges& pk, in
       const View1D b_in = vec(tl + ".attention.input_linear.bias");
       const View2D tokens = sav.tokens[a];
       // Not kept: under Wide and Layers, rebuilt a run of atoms at a time.
-      const bool chunked = !kept_wide && chunk_rows_ > 0 &&
+      const bool chunked = !kept_wide && chunk_rows_ > 0 && !h_.smooth_attention_cutoff &&
                            attention_bwd_chunked(
                                ws_, key, attn_in_adj, cf_seq_adj, attn_out_adj,
                                [&](View2D q, int r0, int r1) {
@@ -360,7 +360,7 @@ void PetModel::ff_layer_bwd(const DeviceEdgeData& dev, const PackedEdges& pk, in
                       kept_wide ? sav.qkv[a]
                                 : rebuild(sav.tokens[a], tl + ".norm_attention", tl + ".attention.input_linear", false),
                       dev.cf_seq, w_in, mat(tl + ".attention.output_linear.weight"), tk, S, h_.num_heads, h_.head_dim,
-                      h_.attention_temperature, 0);
+                      h_.attention_temperature, 0, h_.smooth_attention_cutoff);
       norm_rows_bwd("norm_tok_bwd", attn_in_adj, sav.tokens[a], vec(tl + ".norm_attention.weight"),
                     h_.normalization == Normalization::LayerNorm, KOKKOS_LAMBDA(int row, int d, Net g) {
                       if (row < N) input_node_adj(row, d) = g;

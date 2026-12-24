@@ -201,10 +201,21 @@ std::unique_ptr<metatensor::SimpleDataArray<double>> array(std::vector<uintptr_t
   return std::make_unique<metatensor::SimpleDataArray<double>>(std::move(shape), std::move(data));
 }
 
-metatensor::TensorMap single_block_map(metatensor::TensorBlock block, bool device) {
+struct OutputLabels {
+  bool device;
+  metatensor::Labels key = labels_on(device, {"_"}, {0});
+  metatensor::Labels energy = labels_on(device, {"energy"}, {0});
+  metatensor::Labels system = labels_on(device, {"system"}, {0});
+  metatensor::Labels sample = labels_on(device, {"sample"}, {0});
+  metatensor::Labels xyz = labels_on(device, {"xyz"}, {0, 1, 2});
+  metatensor::Labels xyz_1 = labels_on(device, {"xyz_1"}, {0, 1, 2});
+  metatensor::Labels xyz_2 = labels_on(device, {"xyz_2"}, {0, 1, 2});
+};
+
+metatensor::TensorMap single_block_map(metatensor::TensorBlock block, const metatensor::Labels& key) {
   std::vector<metatensor::TensorBlock> blocks;
   blocks.emplace_back(std::move(block));
-  return metatensor::TensorMap(labels_on(device, {"_"}, {0}), std::move(blocks));
+  return metatensor::TensorMap(key, std::move(blocks));
 }
 
 // --- the model ---------------------------------------------------------------
@@ -378,11 +389,12 @@ class PetModel final : public metatomic::BaseModel {
                  .cutoff(calc_->cutoff())
                  .full_list(true)
                  .strict(false)
-                 .add_requestor("pet-kokkos")
+                 .add_request("pet-kokkos")
                  .build();
   }
 
   ~PetModel() override {
+    device_labels_.reset();
     calc_.reset();  // its device memory, before Kokkos may go
     kokkos_release();
   }
@@ -413,7 +425,8 @@ class PetModel final : public metatomic::BaseModel {
     const std::vector<Device> devices = {Device::CPU};
 #endif
     // Everything an atom's energy depends on: one cutoff per message-passing
-    // layer, and one more for the adaptive cutoff (ghost_cutoff).
+    // layer, one more for the feedforward featurizer and one more for the
+    // adaptive cutoff (ghost_cutoff).
     return metatomic::ModelCapabilities::builder()
         .atomic_types(types)
         .interaction_range(calc_->ghost_cutoff())
@@ -434,9 +447,11 @@ class PetModel final : public metatomic::BaseModel {
         .build();
   }
 
-  std::vector<metatomic::PairListOptions> requested_pair_lists() const override { return {pairs_}; }
+  std::vector<metatomic::PairListOptions> requested_pair_lists(const std::vector<metatomic::Quantity>&) const override {
+    return {pairs_};
+  }
 
-  std::vector<metatomic::Quantity> requested_inputs() const override {
+  std::vector<metatomic::Quantity> requested_inputs(const std::vector<metatomic::Quantity>&) const override {
     if (!calc_->hypers().system_conditioning) return {};
     return {
         metatomic::Quantity::builder().name("charge").unit("e").sample_kind(metatomic::SampleKind::System).build(),
@@ -446,7 +461,10 @@ class PetModel final : public metatomic::BaseModel {
 
   std::vector<metatensor::TensorMap> execute_inner(const std::vector<metatomic::System>& systems,
                                                    std::optional<metatensor::Labels> selected_atoms,
-                                                   const std::vector<metatomic::Quantity>& requested_outputs) override {
+                                                   const std::vector<metatomic::Quantity>& requested_outputs,
+                                                   std::optional<int64_t> stream) override {
+    // Kokkos reads the inputs on its own stream.
+    metatomic::stream_synchronize(pet_metatomic::kokkos_device(), stream);
     bool positions = false, strain = false;
     for (const auto& output : requested_outputs) {
       if (output.name() != "energy") throw metatomic::Error("pet-kokkos: unsupported output '" + output.name() + "'");
@@ -492,11 +510,13 @@ class PetModel final : public metatomic::BaseModel {
                                : evaluate_host(systems[s], std::move(selection[s]), gradients));
     }
 
+    if (device && !device_labels_) device_labels_.emplace(OutputLabels{true});
+    const auto& labels = device ? *device_labels_ : host_labels_;
     std::vector<metatensor::TensorMap> outputs;
     for (const auto& output : requested_outputs)
       outputs.push_back(output.sample_kind() == metatomic::SampleKind::System
-                            ? system_energy(results, device, gradients, selected_atoms.has_value(), output)
-                            : atom_energy(results, device));
+                            ? system_energy(results, labels, gradients, selected_atoms.has_value(), output)
+                            : atom_energy(results, labels));
     return outputs;
   }
 
@@ -714,8 +734,9 @@ class PetModel final : public metatomic::BaseModel {
 
   // One row per system; with a selection, only the systems it has atoms in.
   // A gradient's "sample" is the row.
-  metatensor::TensorMap system_energy(const std::vector<SystemResult>& results, bool device, bool gradients,
-                                      bool selection, const metatomic::Quantity& request) const {
+  metatensor::TensorMap system_energy(const std::vector<SystemResult>& results, const OutputLabels& labels,
+                                      bool gradients, bool selection, const metatomic::Quantity& request) const {
+    const bool device = labels.device;
     std::vector<int32_t> ids, rows;
     for (std::size_t s = 0; s < results.size(); ++s) {
       if (selection && results[s].selected.empty()) continue;
@@ -724,8 +745,8 @@ class PetModel final : public metatomic::BaseModel {
     const std::size_t R = ids.size();
     Output energy(device, {R, 1});
     for (std::size_t r = 0; r < R; ++r) energy.put(r, results[ids[r]], SystemResult::kEnergy, 1);
-    const auto property = labels_on(device, {"energy"}, {0});
-    metatensor::TensorBlock block(energy.release(), labels_on(device, {"system"}, ids), {}, property);
+    const auto systems = R == 1 && ids[0] == 0 ? labels.system : labels_on(device, {"system"}, ids);
+    metatensor::TensorBlock block(energy.release(), systems, {}, labels.energy);
 
     for (auto g : request.gradients()) {
       if (!gradients) throw metatomic::Error("pet-kokkos: internal error, gradients were not computed");
@@ -740,20 +761,20 @@ class PetModel final : public metatomic::BaseModel {
           at += res.n_atoms;
         }
         block.add_gradient("positions", metatensor::TensorBlock(values.release(), gradient_samples(results, ids, device),
-                                                                {labels_on(device, {"xyz"}, {0, 1, 2})}, property));
+                                                                {labels.xyz}, labels.energy));
       } else {
         Output values(device, {R, 3, 3, 1});
         for (std::size_t r = 0; r < R; ++r) values.put(9 * r, results[ids[r]], SystemResult::kStrain, 9);
-        block.add_gradient("strain", metatensor::TensorBlock(
-                                         values.release(), labels_on(device, {"sample"}, rows),
-                                         {labels_on(device, {"xyz_1"}, {0, 1, 2}), labels_on(device, {"xyz_2"}, {0, 1, 2})},
-                                         property));
+        const auto samples = R == 1 ? labels.sample : labels_on(device, {"sample"}, rows);
+        block.add_gradient("strain", metatensor::TensorBlock(values.release(), samples, {labels.xyz_1, labels.xyz_2},
+                                                             labels.energy));
       }
     }
-    return single_block_map(std::move(block), device);
+    return single_block_map(std::move(block), labels.key);
   }
 
-  metatensor::TensorMap atom_energy(const std::vector<SystemResult>& results, bool device) const {
+  metatensor::TensorMap atom_energy(const std::vector<SystemResult>& results, const OutputLabels& labels) const {
+    const bool device = labels.device;
     std::size_t rows = 0;
     for (const auto& r : results) rows += r.selected.size();
     Output values(device, {rows, 1});
@@ -763,11 +784,13 @@ class PetModel final : public metatomic::BaseModel {
       at += r.selected.size();
     }
     return single_block_map(metatensor::TensorBlock(values.release(), atom_samples(results, device), {},
-                                                    labels_on(device, {"energy"}, {0})),
-                            device);
+                                                    labels.energy),
+                            labels.key);
   }
 
  private:
+  OutputLabels host_labels_{false};
+  std::optional<OutputLabels> device_labels_;
   std::string name_;
   std::unique_ptr<pet::Calculator> calc_;
   metatomic::PairListOptions pairs_ = metatomic::PairListOptions::builder().cutoff(1.0).full_list(true).build();

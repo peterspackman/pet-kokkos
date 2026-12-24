@@ -79,7 +79,11 @@ struct Teams {
 };
 Teams teams(int N, int H, int S, std::size_t values) {
   const std::size_t bytes = sizeof(Net) * values + 16;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
   const int T = std::min(256, (S + kLanes - 1) / kLanes * kLanes);
+#else
+  const int T = 1;
+#endif
   const int level = bytes <= std::size_t(AttnPolicy::scratch_size_max(0)) ? 0 : 1;
   return {AttnPolicy(N * H, T).set_scratch_size(level, Kokkos::PerTeam(bytes)), level, bytes};
 }
@@ -216,6 +220,7 @@ struct Forward {
   bool save;
   int level = 0;
   std::size_t bytes = 0;
+  bool smooth = false;
 
   KOKKOS_INLINE_FUNCTION void token(int n, int h, int sq, Rows K, Rows V, LogCf lcf) const {
     constexpr int CAP = HD > 0 ? HD : kMaxHeadDim;
@@ -236,7 +241,7 @@ struct Forward {
     for (int d = 0; d < nd; ++d) acc[d] = Net(0);
     Net mx = kOff, l = Net(0);
     for (int k = 0; k < cnt; ++k) {
-      const Net lc = lcf(k);
+      const Net lc = smooth && k == sq ? Net(0) : lcf(k);
       if (off(lc)) continue;
       const Net s = dot_row<HD>(K(k), q, nd) * sc + lc;
       const Net nm = s > mx ? s : mx;
@@ -1084,7 +1089,7 @@ std::size_t backward_floats(int S) { return std::size_t((S + 15) / 16 * 16) * (2
 // (row 0 of its C tiles) and 16w + g + 8 (row 1).
 template <int HD, bool X3 = false>
 __global__ void forward(const float* qkv, int ldq, const int* off, int N, const float* cf_seq, int ldc, float* merged,
-                        int ldm, float* ml, int ldml, int S, int H, float sc) {
+                        int ldm, float* ml, int ldml, int S, int H, float sc, int smooth) {
   constexpr int P = pitch<HD>, DK = HD / 8;
   extern __shared__ float smem[];
   const int n = blockIdx.x / H, h = blockIdx.x % H, D = H * HD;
@@ -1121,7 +1126,8 @@ __global__ void forward(const float* qkv, int ldq, const int* off, int N, const 
     float p[4];
     for (int i = 0; i < 2; ++i) {  // query row i: s[2i], s[2i+1] against k0, k0 + 1
       float x[2];
-      for (int j = 0; j < 2; ++j) x[j] = lc[j] > -1e29f ? s[2 * i + j] * sc + lc[j] : -1e30f;
+      for (int j = 0; j < 2; ++j)
+        x[j] = lc[j] > -1e29f ? s[2 * i + j] * sc + (smooth && k0 + j == qr[i] ? 0.0f : lc[j]) : -1e30f;
       const float nm = fmaxf(mx[i], quad_max(fmaxf(x[0], x[1])));
       const float alpha = __expf(mx[i] - nm);
       for (int j = 0; j < 2; ++j) p[2 * i + j] = lc[j] > -1e29f ? __expf(x[j] - nm) : 0.0f;
@@ -1160,7 +1166,7 @@ __global__ void forward(const float* qkv, int ldq, const int* off, int N, const 
 template <int HD, bool X3 = false>
 __global__ void backward(const float* qkv, int ldq, const int* off, int N, const float* dmerged, const float* merged,
                          int ldm, const float* ml, int ldml, const float* cf_seq, int ldc, float* qkv_adj, int lda,
-                         float* cfh, int S, int H, float sc) {
+                         float* cfh, int S, int H, float sc, int smooth) {
   constexpr int P = pitch<HD>, DK = HD / 8;
   extern __shared__ float smem[];
   const int n = blockIdx.x / H, h = blockIdx.x % H, D = H * HD;
@@ -1220,8 +1226,8 @@ __global__ void backward(const float* qkv, int ldq, const int* off, int N, const
       Frag<X3> dsa;
       for (int e = 0; e < 4; ++e) {  // query rr[e / 2], key k0 + e % 2
         const int i = e / 2;
-        const float lc = slc[k0 + e % 2];
-        const float a = li[i] > 0.0f && lc > -1e29f ? __expf(s[e] * sc + lc - mi[i]) * li[i] : 0.0f;
+        const float lc = slc[k0 + e % 2], lcs = smooth && k0 + e % 2 == rr[i] ? 0.0f : lc;
+        const float a = li[i] > 0.0f && lc > -1e29f ? __expf(s[e] * sc + lcs - mi[i]) * li[i] : 0.0f;
         dsa.set((e % 2) * 2 + e / 2, a * (dp[e] - di[i]));  // as A: (ds0, ds2, ds1, ds3)
       }
       for (int c = 0; c < DK; ++c) mmaf<X3>(dq[c], dsa, sk[k0 * P + 8 * c + g], sk[(k0 + 1) * P + 8 * c + g]);
@@ -1255,9 +1261,11 @@ __global__ void backward(const float* qkv, int ldq, const int* off, int N, const
       Frag<X3> aa, dsa;  // as A: (x0, x2, x1, x3)
       for (int e = 0; e < 4; ++e) {  // key rr[e / 2], query q0 + e % 2
         const int i = e / 2, q = q0 + e % 2, slot = (e % 2) * 2 + e / 2;
-        const float a = sl[q] > 0.0f && lc[i] > -1e29f ? __expf(s[e] * sc + lc[i] - sm[q]) * sl[q] : 0.0f;
+        const bool self = smooth && q == rr[i];
+        const float lcs = self ? 0.0f : lc[i];
+        const float a = sl[q] > 0.0f && lc[i] > -1e29f ? __expf(s[e] * sc + lcs - sm[q]) * sl[q] : 0.0f;
         const float ds = a * (dp[e] - sd[q]);
-        cfa[i] += ds;
+        if (!self) cfa[i] += ds;
         aa.set(slot, a), dsa.set(slot, ds);
       }
       for (int c = 0; c < DK; ++c) {
@@ -1998,28 +2006,177 @@ void backward(Workspace& ws, View2D qkv, View2D dmerged, View2D merged, View2D m
 }  // namespace cpu_attn
 #endif
 
+// Replace the central row with metatrain's smooth_cutoff_attention.
+// For 0 < f < 1 its score is L + log f - softplus(log(1 - f) + L - O),
+// where O = logsumexp(L + P log f) over the other keys.
+constexpr Net kLogitCap = Net(5);
+constexpr Net kEstablishedPower = Net(8);
+constexpr Net kTinyFactor = Net(1e-15);  // below it, log f passes no gradient
+
+KOKKOS_INLINE_FUNCTION Net softplus(Net u) {
+  return u > Net(0) ? u + Kokkos::log1p(Kokkos::exp(-u)) : Kokkos::log1p(Kokkos::exp(u));
+}
+KOKKOS_INLINE_FUNCTION Net sigmoid(Net u) { return Net(1) / (Net(1) + Kokkos::exp(-u)); }
+
+// Exclude j before summing to avoid cancellation when it dominates.
+KOKKOS_INLINE_FUNCTION Net log_others(const Net* x, int cnt, int j) {
+  Net mx = kOff;
+  for (int k = 0; k < cnt; ++k)
+    if (k != j && x[k] > mx) mx = x[k];
+  if (off(mx)) return kOff;
+  Net sum = Net(0);
+  for (int k = 0; k < cnt; ++k)
+    if (k != j && !off(x[k])) sum += Kokkos::exp(x[k] - mx);
+  return mx + Kokkos::log(sum);
+}
+
+struct CentralRow {
+  View2D qkv, cf_seq;
+  Tokens tk;
+  int S, H, hd;
+  Net sc;
+  int level;
+  std::size_t bytes;
+
+  KOKKOS_INLINE_FUNCTION static std::size_t values(int S) { return 7 * std::size_t(S); }
+
+  KOKKOS_INLINE_FUNCTION void weights(const Member& m, int n, int h, Net* L, Net* x, Net* O, Net* w) const {
+    const int D = H * hd, cnt = tk.count(n), row0 = tk.row(n, 0);
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(m, cnt), [&](int j) {
+      const int rj = tk.row(n, j);
+      Net l = Net(0);
+      for (int d = 0; d < hd; ++d) l += qkv(row0, h * hd + d) * qkv(rj, D + h * hd + d);
+      const Net f = cf_seq(n, j);
+      L[j] = kLogitCap * Kokkos::tanh(l * sc / kLogitCap);
+      x[j] = f > Net(0) ? L[j] + kEstablishedPower * Kokkos::log(f) : kOff;
+    });
+    m.team_barrier();
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(m, cnt), [&](int j) {
+      const Net f = cf_seq(n, j);
+      const bool partial = f > Net(0) && f < Net(1);
+      O[j] = partial ? log_others(x, cnt, j) : Net(0);
+      w[j] = f >= Net(1) ? L[j] : partial ? L[j] + Kokkos::log(f) - softplus(Kokkos::log1p(-f) + L[j] - O[j]) : kOff;
+    });
+    m.team_barrier();
+    Net mx = kOff, sum = Net(0);
+    Kokkos::parallel_reduce(
+        Kokkos::TeamThreadRange(m, cnt), [&](int j, Net& v) { v = w[j] > v ? w[j] : v; }, Kokkos::Max<Net>(mx));
+    Kokkos::parallel_reduce(
+        Kokkos::TeamThreadRange(m, cnt), [&](int j, Net& v) { v += off(w[j]) ? Net(0) : Kokkos::exp(w[j] - mx); }, sum);
+    m.team_barrier();
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(m, cnt),
+                         [&](int j) { w[j] = off(w[j]) ? Net(0) : Kokkos::exp(w[j] - mx) / sum; });
+    m.team_barrier();
+  }
+};
+
+struct CentralForward {
+  CentralRow r;
+  View2D merged;
+
+  KOKKOS_INLINE_FUNCTION void operator()(const Member& m) const {
+    const int n = m.league_rank() / r.H, h = m.league_rank() % r.H, hd = r.hd, D = r.H * hd;
+    const int cnt = r.tk.count(n), row0 = r.tk.row(n, 0);
+    Net* L = scratch(m, r.level, r.bytes);
+    Net *x = L + r.S, *O = x + r.S, *w = O + r.S;
+    r.weights(m, n, h, L, x, O, w);
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(m, hd), [&](int d) {
+      Net acc = Net(0);
+      for (int j = 0; j < cnt; ++j) acc += w[j] * r.qkv(r.tk.row(n, j), 2 * D + h * hd + d);
+      merged(row0, h * hd + d) = acc;
+    });
+  }
+};
+
+// a is the adjoint of O. X collects the contributions from the other keys.
+struct CentralBackward {
+  CentralRow r;
+  View2D g0, qkv_adj, cfh;
+
+  KOKKOS_INLINE_FUNCTION void operator()(const Member& m) const {
+    const int n = m.league_rank() / r.H, h = m.league_rank() % r.H, hd = r.hd, D = r.H * hd, S = r.S;
+    const int cnt = r.tk.count(n), row0 = r.tk.row(n, 0);
+    Net* L = scratch(m, r.level, r.bytes);
+    Net *x = L + S, *O = x + S, *w = O + S, *ds = w + S, *a = ds + S, *dl = a + S;
+    r.weights(m, n, h, L, x, O, w);
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(m, cnt), [&](int j) {
+      const int rj = r.tk.row(n, j);
+      Net dw = Net(0);
+      for (int d = 0; d < hd; ++d) dw += g0(n, h * hd + d) * r.qkv(rj, 2 * D + h * hd + d);
+      ds[j] = dw;
+    });
+    m.team_barrier();
+    Net dq = Net(0);
+    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(m, cnt), [&](int j, Net& v) { v += w[j] * ds[j]; }, dq);
+    m.team_barrier();
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(m, cnt), [&](int j) {
+      const Net f = r.cf_seq(n, j);
+      ds[j] = w[j] * (ds[j] - dq);
+      a[j] = f > Net(0) && f < Net(1) ? ds[j] * sigmoid(Kokkos::log1p(-f) + L[j] - O[j]) : Net(0);
+    });
+    m.team_barrier();
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(m, cnt), [&](int k) {
+      const Net f = r.cf_seq(n, k);
+      dl[k] = Net(0);
+      if (f <= Net(0)) return;
+      Net X = Net(0);
+      for (int j = 0; j < cnt; ++j)
+        if (j != k && a[j] != Net(0)) X += a[j] * Kokkos::exp(x[k] - O[j]);
+      Net dL = X, dlf = kEstablishedPower * X, share = Net(0);
+      if (f >= Net(1)) {
+        dL += ds[k];
+      } else {
+        const Net sg = sigmoid(Kokkos::log1p(-f) + L[k] - O[k]);
+        dL += ds[k] * (Net(1) - sg);
+        dlf += ds[k];
+        share = f * ds[k] * sg / (Net(1) - f);
+      }
+      if (f > kTinyFactor) share += dlf;
+      const Net t = L[k] / kLogitCap;
+      dl[k] = dL * (Net(1) - t * t) * r.sc;
+      cfh(n * S + k, h) += share;
+      const int rk = r.tk.row(n, k);
+      for (int d = 0; d < hd; ++d) {
+        qkv_adj(rk, D + h * hd + d) += dl[k] * r.qkv(row0, h * hd + d);
+        qkv_adj(rk, 2 * D + h * hd + d) += w[k] * g0(n, h * hd + d);
+      }
+    });
+    m.team_barrier();
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(m, hd), [&](int d) {
+      Net acc = Net(0);
+      for (int k = 0; k < cnt; ++k) acc += dl[k] * r.qkv(r.tk.row(n, k), D + h * hd + d);
+      qkv_adj(row0, h * hd + d) += acc;
+    });
+  }
+};
+
 template <int HD>
 void attention_impl(Workspace& ws, const std::string& key, View2D out, View2D qkv, View2D cf_seq,
                     const WeightRef& w_out, View1D b_out, const Tokens& tk, int S, int H, int hd,
-                    double temperature, bool save) {
+                    double temperature, bool save, bool smooth) {
   const int D = H * hd, N = tk.N, T = qkv.extent(0);
   const Net sc = Net(1.0 / (Kokkos::sqrt((double) hd) * temperature));
   Workspace::Scope scope(ws);
   View2D merged = save ? ws.n2(key + ":merged", T, D) : ws.tmp(T, D);
   View2D ml = save ? ws.n2(key + ":ml", N * H * S, 2) : View2D();
   auto finish = [&] {
+    if (smooth) {
+      const Teams t = teams(N, H, S, CentralRow::values(S));
+      const CentralRow row{qkv, cf_seq, tk, S, H, hd, sc, t.level, t.bytes};
+      Kokkos::parallel_for("attn_central", t.policy, CentralForward{row, merged});
+    }
     zero_dead(merged, tk);
     linear(out, merged, w_out, b_out);
   };
 #if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
-  if (N > 0) {
+  if (N > 0 && !smooth) {
     cpu_attn::forward<HD>(ws, qkv, cf_seq, merged, ml, tk, S, H, hd, sc, save);
     return finish();
   }
 #endif
 #if defined(PET_MFMA)
   if constexpr (HD > 0 && HD % 16 == 0)
-    if (N > 0) {
+    if (N > 0 && !smooth) {
       const bool fp16 = attention_mode() == AttentionMode::FP16;
       mfma::run("attention", [&](hipStream_t st) {
         if (fp16)
@@ -2043,11 +2200,11 @@ void attention_impl(Workspace& ws, const std::string& key, View2D out, View2D qk
       tc::run("attention", x3 ? tc::forward<HD, true> : tc::forward<HD, false>, N * H, (S + 15) / 16 * 32, sizeof(float) * tc::forward_floats<HD>(S),
               (const float*) qkv.data(), int(qkv.stride(0)), (const int*) tk.off.data(), N,
               (const float*) cf_seq.data(), int(cf_seq.stride(0)), merged.data(), int(merged.stride(0)),
-              save ? ml.data() : nullptr, save ? int(ml.stride(0)) : 0, S, H, float(sc));
+              save ? ml.data() : nullptr, save ? int(ml.stride(0)) : 0, S, H, float(sc), int(smooth));
       return finish();
     }
 #endif
-  launch("attention", Forward<HD>{qkv, cf_seq, merged, ml, tk, S, H, hd, sc, save}, N, H, S,
+  launch("attention", Forward<HD>{qkv, cf_seq, merged, ml, tk, S, H, hd, sc, save, 0, 0, smooth}, N, H, S,
          2 * std::size_t(S) * hd + S);
   finish();
 }
@@ -2070,6 +2227,7 @@ struct Queries {
   Net sc;
   int level = 0;
   std::size_t bytes = 0;
+  bool smooth = false;
 
   KOKKOS_INLINE_FUNCTION void token(int n, int h, int sq, Rows K, Rows V, LogCf lcf) const {
     constexpr int CAP = HD > 0 ? HD : kMaxHeadDim;
@@ -2086,7 +2244,7 @@ struct Queries {
     dq_out(si, 0) = Dq;
     if (invl > Net(0))  // else a query on an edge at its cutoff: no weights, no adjoints
       for (int k = 0; k < cnt; ++k) {
-        const Net lc = lcf(k);
+        const Net lc = smooth && k == sq ? Net(0) : lcf(k);
         if (off(lc)) continue;  // padding key
         const Net a = fast_exp(dot_row<HD>(K(k), q, nd) * sc + lc - m) * invl;
         const Net ds = a * (dot_row<HD>(V(k), dout, nd) - Dq) * sc;
@@ -2123,6 +2281,7 @@ struct Keys {
   Net sc;
   int level = 0;
   std::size_t bytes = 0;
+  bool smooth = false;
 
   // Per query: max, 1/sum and Dq, each at its stride.
   struct Stats {
@@ -2151,13 +2310,14 @@ struct Keys {
       for (int q = 0; q < cnt; ++q) {
         const Net invl = st.l[q * st.sm];
         if (invl <= Net(0)) continue;  // padding query
-        const Net a = fast_exp(dot_row<HD>(Q(q), k, nd) * sc + lcf - st.m[q * st.sm]) * invl;
+        const bool self = smooth && q == sk;
+        const Net a = fast_exp(dot_row<HD>(Q(q), k, nd) * sc + (self ? Net(0) : lcf) - st.m[q * st.sm]) * invl;
         Net ds = Net(0);
         if constexpr (DK) ds = a * (dot_row<HD>(G(q), v, nd) - st.d[q * st.sd]);
         if constexpr (!DV) reread();
         if constexpr (DK) axpby_row<HD>(dk, Net(1), ds * sc, Q(q), nd);
         if constexpr (DV) axpby_row<HD>(dv, Net(1), a, G(q), nd);
-        cf_acc += ds;
+        if (!self) cf_acc += ds;
       }
     }
     for (int d = 0; d < nd; ++d) {
@@ -2220,6 +2380,7 @@ struct Pairs {
   Net sc;
   int level = 0;
   std::size_t bytes = 0;
+  bool smooth = false;
 
   static int pitch(int hd) { return hd + 4; }
   static std::size_t values(int S, int hd) { return 4 * std::size_t(S) * pitch(hd) + 2 * std::size_t(S) * S + 4 * S; }
@@ -2275,7 +2436,7 @@ struct Pairs {
           const Net4 x = ld4(sq_ + q * P + d), y = ld4(sk + k * P + d), g = ld4(sg + q * P + d), v = ld4(sv + k * P + d);
           for (int j = 0; j < 4; ++j) s += x.v[j] * y.v[j], dp += g.v[j] * v.v[j];
         }
-        a = fast_exp(s * sc + lc - sm[q]) * invl;
+        a = fast_exp(s * sc + (smooth && q == k ? Net(0) : lc) - sm[q]) * invl;
         ds = a * (dp - sd[q]);
       }
       sa[t] = a, sds[t] = ds;
@@ -2300,7 +2461,8 @@ struct Pairs {
     });
     Kokkos::parallel_for(Kokkos::TeamThreadRange(m, S), [&](int k) {
       Net acc = Net(0);
-      for (int q = 0; q < S; ++q) acc += sds[q * S + k];
+      for (int q = 0; q < S; ++q)
+        if (!(smooth && q == k)) acc += sds[q * S + k];
       cfh(n * S + k, h) = acc;
     });
   }
@@ -2310,7 +2472,7 @@ template <int HD>
 void attention_bwd_impl(Workspace& ws, const std::string& key, View2D in_adj, View2D cf_seq_adj,
                         View2D out_adj, View2D qkv, View2D cf_seq, const WeightRef& w_in,
                         const WeightRef& w_out, const Tokens& tk, int S, int H, int hd, double temperature,
-                        Net beta) {
+                        Net beta, bool smooth) {
   const int D = H * hd, N = tk.N, T = qkv.extent(0);
   const Net sc = Net(1.0 / (Kokkos::sqrt((double) hd) * temperature));
   Workspace::Scope scope(ws);
@@ -2320,8 +2482,21 @@ void attention_bwd_impl(Workspace& ws, const std::string& key, View2D in_adj, Vi
   View2D cfh = ws.tmp(N * S, H);  // per key and head: the cf adjoint's share
   View2D dq_out = ws.tmp(N * H * S, 1);  // per query and head: dO.out
   View2D merged = ws.peek2(key + ":merged"), ml = ws.peek2(key + ":ml");
+  // Only CentralBackward should propagate the central row's adjoint.
+  View2D g0 = smooth ? ws.tmp(N, D) : View2D();
+  if (smooth)
+    Kokkos::parallel_for(
+        "attn_central_adj", RangePolicy(0, N * D), KOKKOS_LAMBDA(int i) {
+          g0(i / D, i % D) = dmerged(i / D, i % D);
+          dmerged(i / D, i % D) = Net(0);
+        });
   // Last: the cf shares summed over heads, and the input's adjoint.
   auto cf_and_input_adjoint = [&] {
+    if (smooth) {
+      const Teams t = teams(N, H, S, CentralRow::values(S));
+      const CentralRow row{qkv, cf_seq, tk, S, H, hd, sc, t.level, t.bytes};
+      Kokkos::parallel_for("attn_central_bwd", t.policy, CentralBackward{row, g0, qkv_adj, cfh});
+    }
     Kokkos::parallel_for(
         "attn_bwd_cf", RangePolicy(0, N * S), KOKKOS_LAMBDA(int i) {
           const int sk = i % S, n = i / S;
@@ -2337,7 +2512,7 @@ void attention_bwd_impl(Workspace& ws, const std::string& key, View2D in_adj, Vi
 
 #if defined(PET_MFMA)
   if constexpr (HD > 0 && HD % 16 == 0)
-    if (N > 0) {
+    if (N > 0 && !smooth) {
       const bool fp16 = attention_mode() == AttentionMode::FP16;
       mfma::run("attn_bwd", [&](hipStream_t st) {
         if (fp16)
@@ -2364,13 +2539,13 @@ void attention_bwd_impl(Workspace& ws, const std::string& key, View2D in_adj, Vi
               (const float*) dmerged.data(), (const float*) merged.data(), int(merged.stride(0)),
               (const float*) ml.data(), int(ml.stride(0)),
               (const float*) cf_seq.data(), int(cf_seq.stride(0)), qkv_adj.data(), int(qkv_adj.stride(0)),
-              cfh.data(), S, H, float(sc));
+              cfh.data(), S, H, float(sc), int(smooth));
       cf_and_input_adjoint();
       return;
     }
 #endif
 #if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
-  if (N > 0) {
+  if (N > 0 && !smooth) {
     cpu_attn::backward<HD>(ws, qkv, dmerged, merged, ml, cf_seq, qkv_adj, cfh, tk, S, H, hd, sc);
     cf_and_input_adjoint();
     return;
@@ -2386,12 +2561,13 @@ void attention_bwd_impl(Workspace& ws, const std::string& key, View2D in_adj, Vi
     const std::size_t pb = sizeof(Net) * Pairs<HD>::values(S, hd) + 16;
     if (hd % 4 == 0 && pb <= std::size_t(AttnPolicy::scratch_size_max(0)) && (2 * (pb + 1024) <= sm_bytes || hd >= 48)) {
       Kokkos::parallel_for("attn_bwd", AttnPolicy(N * H, kPairThreads).set_scratch_size(0, Kokkos::PerTeam(pb)),
-                           Pairs<HD>{qkv, dmerged, merged, ml, cf_seq, qkv_adj, cfh, tk, S, H, hd, sc, 0, pb});
+                           Pairs<HD>{qkv, dmerged, merged, ml, cf_seq, qkv_adj, cfh, tk, S, H, hd, sc, 0, pb, smooth});
       cf_and_input_adjoint();
       return;
     }
   }
-  launch("attn_bwd_queries", Queries<HD>{qkv, dmerged, merged, ml, dq_out, cf_seq, qkv_adj, tk, S, H, hd, sc}, N, H, S,
+  launch("attn_bwd_queries",
+         Queries<HD>{qkv, dmerged, merged, ml, dq_out, cf_seq, qkv_adj, tk, S, H, hd, sc, 0, 0, smooth}, N, H, S,
          2 * std::size_t(S) * hd + S);
 
   // From head_dim 32, one keys pass holding k, v, dk and dv takes 374 registers
@@ -2404,7 +2580,9 @@ void attention_bwd_impl(Workspace& ws, const std::string& key, View2D in_adj, Vi
   constexpr bool split = false;
 #endif
   const std::size_t kv = 2 * std::size_t(S) * hd + 3 * S;
-  auto keys = [&](auto tag) { return decltype(tag){qkv, dmerged, ml, dq_out, cf_seq, qkv_adj, cfh, tk, S, H, hd, sc}; };
+  auto keys = [&](auto tag) {
+    return decltype(tag){qkv, dmerged, ml, dq_out, cf_seq, qkv_adj, cfh, tk, S, H, hd, sc, 0, 0, smooth};
+  };
   if constexpr (split) {
     launch("attn_bwd_keys", keys(Keys<HD, true, false>{}), N, H, S, kv);
     launch("attn_bwd_values", keys(Keys<HD, false, true>{}), N, H, S, kv);
@@ -2711,20 +2889,20 @@ bool attention_bwd_chunked(Workspace& ws, const std::string& key, View2D in_adj,
 
 void attention(Workspace& ws, const std::string& key, View2D out, View2D qkv, View2D cf_seq,
                const WeightRef& w_out, View1D b_out, const Tokens& tk, int S, int heads, int head_dim,
-               double temperature, bool save) {
+               double temperature, bool save, bool smooth) {
   with_head_dim(head_dim, [&](auto hd) {
     attention_impl<decltype(hd)::value>(ws, key, out, qkv, cf_seq, w_out, b_out, tk, S, heads,
-                                        head_dim, temperature, save);
+                                        head_dim, temperature, save, smooth);
   });
 }
 
 void attention_bwd(Workspace& ws, const std::string& key, View2D in_adj, View2D cf_seq_adj,
                    View2D out_adj, View2D qkv, View2D cf_seq, const WeightRef& w_in,
                    const WeightRef& w_out, const Tokens& tk, int S, int heads, int head_dim,
-                   double temperature, Net beta) {
+                   double temperature, Net beta, bool smooth) {
   with_head_dim(head_dim, [&](auto hd) {
     attention_bwd_impl<decltype(hd)::value>(ws, key, in_adj, cf_seq_adj, out_adj, qkv, cf_seq,
-                                            w_in, w_out, tk, S, heads, head_dim, temperature, beta);
+                                            w_in, w_out, tk, S, heads, head_dim, temperature, beta, smooth);
   });
 }
 

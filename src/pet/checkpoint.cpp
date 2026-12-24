@@ -38,6 +38,7 @@ Checkpoint::Checkpoint(const std::string& json_path, const std::string& safetens
   p.num_attention_layers = h.at("num_attention_layers");
   p.num_gnn_layers = h.at("num_gnn_layers");
   p.attention_temperature = h.at("attention_temperature");
+  p.smooth_attention_cutoff = h.value("smooth_attention_cutoff", false);
   p.cutoff = h.at("cutoff");
   p.cutoff_width = h.at("cutoff_width");
   if (!h.at("num_neighbors_adaptive").is_null()) p.num_neighbors_adaptive = h.at("num_neighbors_adaptive");

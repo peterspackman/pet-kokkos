@@ -27,6 +27,7 @@ add_executable(pet_tests
     test_hvp.cpp
     test_d3.cpp
     test_d3_calc.cpp
+    test_smooth_attention.cpp
 )
 
 target_link_libraries(pet_tests PRIVATE
@@ -52,6 +53,7 @@ add_test(NAME pet_cell_list    COMMAND pet_tests "[cells]")
 add_test(NAME pet_edges        COMMAND pet_tests "[edges]")
 add_test(NAME pet_hvp          COMMAND pet_tests "[hvp]")
 add_test(NAME pet_d3           COMMAND pet_tests "[d3]")
+add_test(NAME pet_smooth_attention COMMAND pet_tests "[smooth]")
 
 set_tests_properties(pet_finite_diff PROPERTIES TIMEOUT 900)
 set_tests_properties(pet_golden pet_determinism pet_paths_agree PROPERTIES TIMEOUT 600)

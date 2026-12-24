@@ -52,7 +52,7 @@ void PetModel::residual_layer(const DeviceEdgeData& dev, const PackedEdges& pk, 
       Workspace::Scope scope(ws_);
       const WeightRef w_in = mat(tl + ".attention.input_linear.weight");
       const View1D b_in = vec(tl + ".attention.input_linear.bias");
-      const bool chunked = !wide && chunk_rows_ > 0 &&
+      const bool chunked = !wide && chunk_rows_ > 0 && !h_.smooth_attention_cutoff &&
                            attention_chunked(
                                ws_, key, s1,
                                [&](View2D q, int r0, int r1) { linear(q, rows_slice(tokens, r0, r1), w_in, b_in); },
@@ -64,7 +64,7 @@ void PetModel::residual_layer(const DeviceEdgeData& dev, const PackedEdges& pk, 
         linear(qkv, tokens, w_in, b_in);
         attention(ws_, key, s1, qkv, dev.cf_seq, mat(tl + ".attention.output_linear.weight"),
                   vec(tl + ".attention.output_linear.bias"), tk, S, h_.num_heads, h_.head_dim,
-                  h_.attention_temperature, save);
+                  h_.attention_temperature, save, h_.smooth_attention_cutoff);
       }
     }
     View2D tok_a = ws_.n2("re_tok_a", T, D);
@@ -238,7 +238,7 @@ DeviceOut PetModel::residual_pass(const DeviceEdgeData& dev, bool grad) {
         Workspace::Scope scope(ws_);
         const WeightRef w_in = mat(tl + ".attention.input_linear.weight");
         const View1D b_in = vec(tl + ".attention.input_linear.bias");
-        const bool chunked = !kept_wide && chunk_rows_ > 0 &&
+        const bool chunked = !kept_wide && chunk_rows_ > 0 && !h_.smooth_attention_cutoff &&
                              attention_bwd_chunked(
                                  ws_, key, s1_adj, cf_seq_adj, s1_adj,
                                  [&](View2D q, int r0, int r1) { linear(q, rows_slice(s.tin[a], r0, r1), w_in, b_in); },
@@ -248,7 +248,7 @@ DeviceOut PetModel::residual_pass(const DeviceEdgeData& dev, bool grad) {
           attention_bwd(ws_, key, s1_adj, cf_seq_adj, s1_adj,
                         kept_wide ? s.qkv[a] : rebuild(s.tin[a], "", tl + ".attention.input_linear"), dev.cf_seq, w_in,
                         mat(tl + ".attention.output_linear.weight"), tk, S, h_.num_heads, h_.head_dim,
-                        h_.attention_temperature, 1);
+                        h_.attention_temperature, 1, h_.smooth_attention_cutoff);
       }
       tokens_adj = s1_adj;
     }
