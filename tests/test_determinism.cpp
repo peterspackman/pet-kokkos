@@ -206,7 +206,7 @@ TEST_CASE("a reused Calculator gives the same batched answer every time",
 
 TEST_CASE("recomputing activations in the backward changes nothing", "[model][determinism]") {
   // Every recompute tier re-runs the same kernels on the same data: bit-identical.
-  for (const auto& model : golden_models()) {
+  for (const auto& model : all_golden_models()) {
     const auto found = find_model(model);
     if (!found) continue;
     auto calc = [&](pet::Recompute r) {

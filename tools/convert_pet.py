@@ -154,6 +154,12 @@ def unwrap(model):
     network itself -- see pet_backbone())."""
     if not (hasattr(model, "gnn_layers") or hasattr(model, "backend")):
         model = getattr(model, "model", model)
+    # Newer metatrain versions keep the composition and scaler on the wrapper.
+    if hasattr(model, "core") and not hasattr(model.core, "scaler"):
+        core = model.core
+        core.additive_models = model.additive_models
+        core.scaler = model.scaler
+        model = core
     return model
 
 
@@ -233,6 +239,9 @@ def load_named_model(model_name: str, version: str = "latest"):
 
 def extract_composition(model, target: str, n_species: int):
     """Per-species-index composition (reference) energies, length n_species."""
+    if len(model.additive_models) == 0:
+        warnings.warn("no additive models in the checkpoint, assuming zero composition energies")
+        return [0.0] * n_species
     cm = model.additive_models[0]
     inner = getattr(cm, "model", cm)
     block = inner.weights[target].block(0)
@@ -243,6 +252,9 @@ def extract_composition(model, target: str, n_species: int):
 
 def extract_energy_scale(model, target: str) -> float:
     sc = model.scaler
+    if sc is None:
+        warnings.warn("no scaler in the checkpoint, assuming an energy scale of 1")
+        return 1.0
     inner = getattr(sc, "model", sc)
     block = inner.scales[target].block(0)
     return float(block.values.reshape(-1)[0])
@@ -359,6 +371,7 @@ def main():
             "transformer_type": str(h["transformer_type"]),
             "featurizer_type": featurizer,
             "attention_temperature": float(h.get("attention_temperature", 1.0)),
+            "smooth_attention_cutoff": bool(h.get("smooth_attention_cutoff", False)),
             "cutoff": float(h["cutoff"]),
             "cutoff_width": float(h["cutoff_width"]),
             "cutoff_function": str(h["cutoff_function"]),
@@ -399,7 +412,7 @@ def main():
     tensors = {}
     dropped = []
     for name, t in sd.items():
-        if not torch.is_floating_point(t):
+        if not torch.is_tensor(t) or not torch.is_floating_point(t):
             dropped.append(name)
             continue
         if not keep_weight(name, renames):

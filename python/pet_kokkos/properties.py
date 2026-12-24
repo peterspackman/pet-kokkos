@@ -123,8 +123,8 @@ def _check_fd_precision(allow_reduced_precision):
     if not allow_reduced_precision and (gemm not in ("native", "ozaki") or attention != "native"):
         raise ValueError(
             f"pet_kokkos.properties: gemm={gemm}, attention={attention}: a finite difference turns their noise "
-            "into errors of several cm^-1 and GPa (the exact product does not: use method='exact', or fp32 "
-            "(native), or pass allow_reduced_precision=True)")
+            "into errors of several cm^-1 and GPa. Use fp32 (native), method='exact' if supported "
+            "by the model, or pass allow_reduced_precision=True.")
 
 
 @dataclass

@@ -45,6 +45,7 @@ struct Hypers {
   CutoffFunction cutoff_function = CutoffFunction::Bump;
 
   double attention_temperature = 1.0;
+  bool smooth_attention_cutoff = false;
   double cutoff = 7.5;
   double cutoff_width = 0.5;
   double num_neighbors_adaptive = -1.0;  // <= 0: no adaptive cutoff

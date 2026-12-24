@@ -22,7 +22,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models
-          key: models-${{ hashFiles('tools/convert_pet.py') }}
+          key: models-${{ hashFiles('tools/convert_pet.py', 'tools/make_random_pet.py') }}
 
       - name: Make models
         if: steps.models.outputs.cache-hit != 'true'
@@ -31,6 +31,12 @@ jobs:
           uv run tools/convert_pet.py --model pet-mad-xs --version 1.6.0 --out models/pet-mad-xs-v1.6
           uv run tools/convert_pet.py --model pet-mols-s --version 1.1.0 --out models/pet-mols-s-v1.1
           uv run tools/convert_pet.py --model pet-omol-s --version 1.0.0 --out models/pet-omol-s
+          mt="metatrain @ git+https://github.com/metatensor/metatrain.git@a1de62667"
+          uv run tools/make_random_pet.py --out models/pet-random-smooth.ckpt
+          uv run tools/make_random_pet.py --adaptive 4 --out models/pet-random-smooth-adaptive.ckpt
+          for m in pet-random-smooth pet-random-smooth-adaptive; do
+            uv run --with "$mt" tools/convert_pet.py --ckpt models/$m.ckpt --out models/$m
+          done
 
       - name: Cache dependencies
         uses: actions/cache@v4
@@ -47,4 +53,10 @@ jobs:
       - name: Test
         env:
           PET_TEST_QUICK: "1"  # skips the batch-invariance test: minutes on the serial backend
-        run: ctest --preset serial -j 4
+        run: |
+          # The tests skip models that are missing locally.
+          for m in pet-random-smooth pet-random-smooth-adaptive; do
+            test -s models/$m.json
+            test -s models/$m.safetensors
+          done
+          ctest --preset serial -j 4

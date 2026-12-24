@@ -27,6 +27,7 @@ add_executable(pet_tests
     test_hvp.cpp
     test_d3.cpp
     test_d3_calc.cpp
+    test_smooth_attention.cpp
 )
 
 target_link_libraries(pet_tests PRIVATE
@@ -55,6 +56,7 @@ add_test(NAME cell_list    COMMAND pet_tests "[cells]")
 add_test(NAME edges        COMMAND pet_tests "[edges]")
 add_test(NAME hvp          COMMAND pet_tests "[hvp]")
 add_test(NAME d3           COMMAND pet_tests "[d3]")
+add_test(NAME smooth_attention COMMAND pet_tests "[smooth]")
 
 # The finite-difference test evaluates the model a few hundred times.
 set_tests_properties(finite_diff PROPERTIES TIMEOUT 900)

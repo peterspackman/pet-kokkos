@@ -1,0 +1,92 @@
+{
+  "model": "pet-random-smooth",
+  "variant": null,
+  "case": "molecule",
+  "description": "Golden reference for metatrain PET model 'pet-random-smooth', case 'molecule'. Energy in eV, positions in Angstrom, forces in eV/Angstrom. Total energy INCLUDES composition energies and the output scaler.",
+  "evaluation_path": "metatrain.utils.io.load_model(ckpt).export() -> metatomic AtomisticModel; MetatomicCalculator(model, variants={'energy': 'None'}).compute_energy(atoms, compute_forces_and_stresses=True, per_atom=True)",
+  "units": {
+    "energy": "eV",
+    "length": "Angstrom",
+    "forces": "eV/Angstrom"
+  },
+  "atomic_numbers": [
+    8,
+    1,
+    1
+  ],
+  "positions": [
+    [
+      0.0,
+      0.0,
+      0.11926
+    ],
+    [
+      0.0,
+      0.76323,
+      -0.47704
+    ],
+    [
+      0.0,
+      -0.76323,
+      -0.47704
+    ]
+  ],
+  "cell": [
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ]
+  ],
+  "pbc": [
+    false,
+    false,
+    false
+  ],
+  "periodic": false,
+  "n_atoms": 3,
+  "total_energy": -2.5502941608428955,
+  "per_atom_energies": [
+    0.49272215366363525,
+    0.14911280572414398,
+    -3.192129135131836
+  ],
+  "forces": [
+    [
+      -1.1628544330596924,
+      -1.339646339416504,
+      0.10055756568908691
+    ],
+    [
+      -0.1345996856689453,
+      0.9864927530288696,
+      1.475520133972168
+    ],
+    [
+      1.2974541187286377,
+      0.35315364599227905,
+      -1.5760774612426758
+    ]
+  ],
+  "stress": null,
+  "virial": null,
+  "volume": 0.0,
+  "result_keys": [
+    "energy",
+    "energies",
+    "forces"
+  ],
+  "model_metadata": {
+    "energy_scale": 1.0
+  }
+}
