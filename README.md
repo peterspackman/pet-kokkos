@@ -32,8 +32,8 @@ python tools/mace/convert_mace_polar.py --model mace-polar-1-m.model --out model
 ### CLI (`mlip-kk`)
 
 ```bash
-mlip-kk models/mace-polar-1-m structure.xyz --forces --stress
-mlip-kk models/pet-mad-s structure.xyz --forces --d3 pbe
+mlip-kk models/mace-polar-1-m structure.xyz
+mlip-kk --d3=pbe models/pet-mad-s structure.xyz
 ```
 
 ### Python & ASE (`mlip_kk`)
