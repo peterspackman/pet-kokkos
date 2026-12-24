@@ -213,7 +213,7 @@ bool check_cache_valid(const NeighborCache& cache, const std::vector<System>& sy
   return true;
 }
 
-// Fast O(E_cand) filter from cached candidate (src, dst, shift) pairs -> exact r <= r_max graph!
+// O(E_cand) filter from cached candidate (src, dst, shift) pairs to r <= r_max graph.
 void filter_candidates_to_graph(Workspace& ws, BatchedGraph& g,
                                 IView1D cand_src_off, IView1D cand_dst, IView2D cand_shift,
                                 RView2D d_cells, double r_max) {
@@ -225,7 +225,7 @@ void filter_candidates_to_graph(Workspace& ws, BatchedGraph& g,
   IView1D d_counts = ws.i1("ng:fcounts", N);
   IView1D d_dst_counts = ws.i1("ng:fdcounts", N, true);
 
-  // Pass 1: count active edges per sender atom (zero atomics!)
+  // Pass 1: count active edges per sender atom (no atomics)
   Kokkos::parallel_for(
       "mp::ng_filt_cnt", RangePolicy(0, N), KOKKOS_LAMBDA(const int i) {
         const int b = batch(i);
@@ -282,7 +282,7 @@ void filter_candidates_to_graph(Workspace& ws, BatchedGraph& g,
   auto evec = g.edge_vec;
   auto edist = g.edge_dist;
 
-  // Pass 2: fill active edges (zero atomics on edge_*!) + count receiver degrees
+  // Pass 2: fill active edges (no atomics on edge_*) and count receiver degrees
   Kokkos::parallel_for(
       "mp::ng_filt_fill", RangePolicy(0, N), KOKKOS_LAMBDA(const int i) {
         const int b = batch(i);
@@ -824,7 +824,7 @@ BatchedGraph build_batched_graph(Workspace& ws,
   upload_into_2d(g.positions, h_pos, total_atoms, 3);
   upload_into_2d(d_cells, h_cells, g.n_graphs, 9);
 
-  // Fast path: Verlet skin cache HIT!
+  // Verlet skin cache hit
   if (cache && eff_skin > 0.0 && cache->skin == eff_skin && check_cache_valid(*cache, systems, r_max)) {
     g.species = cache->species;
     g.batch = cache->batch;
@@ -846,7 +846,7 @@ BatchedGraph build_batched_graph(Workspace& ws,
   std::vector<std::array<double, 9>> inv_cells_arr(g.n_graphs);
   std::vector<double> ref_diam(g.n_graphs, 0.0);
 
-  // Per-graph cell-list parameters (used when periodic 3D box has >= 3 cells along every axis!)
+  // Per-graph cell-list parameters (used when periodic 3D box has >= 3 cells along every axis)
   std::vector<int> h_use_cl(g.n_graphs, 0);
   std::vector<int> h_cl_dims(std::size_t(g.n_graphs) * 3, 1);
   std::vector<int> h_cl_off(g.n_graphs + 1, 0);
@@ -883,7 +883,7 @@ BatchedGraph build_batched_graph(Workspace& ws,
       h_nimg[3 * b + d] = n_img[d];
     }
 
-    // Check if 3D periodic cell list applies (strictly >= 3 bins per axis -> 27 unique neighbor cells!)
+    // Check if 3D periodic cell list applies (>= 3 bins per axis -> 27 unique neighbor cells)
     h_cl_off[b] = total_cells;
     if (sys.pbc[0] && sys.pbc[1] && sys.pbc[2] && na >= 128 && g.volumes[b] > 1e-12) {
       double hp[3];
@@ -1041,7 +1041,7 @@ BatchedGraph build_batched_graph_device(Workspace& ws,
     g.atom_offsets[B] = Ntot;
   };
 
-  // Fast path: zero-host-copy device Verlet skin validity check!
+  // Device-side Verlet skin validity check (avoids host copy on cache hit)
   if (cache && eff_skin > 0.0 && cache->valid && cache->device_refs_valid &&
       cache->r_max == r_max && cache->skin == eff_skin &&
       cache->n_graphs == B && cache->n_atoms == Ntot) {
@@ -1108,7 +1108,7 @@ BatchedGraph build_batched_graph_device(Workspace& ws,
     }
   }
 
-  // Cache MISS: copy ONLY tiny per-graph metadata (B scalars + B*9 cells; NEVER pos or spec!)
+  // Cache miss: copy only per-graph metadata (B scalars + B*9 cells; not pos or spec)
   populate_host_cells();
   const double skin = (cache != nullptr) ? eff_skin : 0.0;
   const double r_cut = r_max + skin;

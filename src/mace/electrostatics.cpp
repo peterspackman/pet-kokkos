@@ -188,7 +188,7 @@ struct PmeGraph {
   C3 spec_q;      // [K0, K1, H2] holds F[Q]
   C3 spec_d;      // [K0, K1, H2] scratch for F[D_s]
   C3 spec_d_sum;  // [K0, K1, H2] accumulates sum_s G_s * F[D_s]
-  std::vector<C3> cached_spec_q;  // per-(step, spin) cached global F[Q] reused in backward!
+  std::vector<C3> cached_spec_q;  // per-(step, spin) cached global F[Q] reused in backward
   std::vector<uint64_t> cached_spec_gen;  // generation stamp for each cached_spec_q slot
   uint64_t spec_gen = 0;          // bumped on init / update_cell / update_splines
   uint64_t energy_spec_gen = 0;   // generation stamp when spec_q holds energy F[Q]
@@ -1019,7 +1019,7 @@ KSpaceGeometry build_kspace_geometry(Workspace& ws, const BatchedGraph& g, const
   upload_into_1d(kg.atom_offsets, h_own_aoff);
   upload_into_1d(kg.k_offsets_dev, kg.k_offsets);
 
-  // Precompute per-k Gaussian factors and (k, atom) cos/sin table ONCE per eval!
+  // Precompute per-k Gaussian factors and (k, atom) cos/sin table once per eval.
   const int n_sig = static_cast<int>(p.field_feature_widths.size());
   if (n_sig > 8) throw std::runtime_error("PolarMACE supports at most 8 field_feature_widths");
   kg.ed = ws.r1("ks:ed", kg.n_k);
@@ -1106,7 +1106,7 @@ void update_kspace_trig(KSpaceGeometry& kg, const BatchedGraph& g) {
         }
       });
 #else
-  // Team-parallel over k-vectors, threads across atoms in graph b -> 100% coalesced!
+  // Team-parallel over k-vectors, threads across atoms in graph b for coalesced loads.
   Kokkos::parallel_for(
       "mp::ks_trig", TeamPolicy(kg.n_k, kTeamSize),
       KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
@@ -1173,9 +1173,7 @@ bool try_update_kspace_cell(KSpaceGeometry& kg, const BatchedGraph& g, const Pol
 #endif
 }
 
-// -----------------------------------------------------------------------------
-// GTO Electrostatic Features: Forward
-// -----------------------------------------------------------------------------
+// GTO electrostatic features: forward
 void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedGraph& g,
                       const KSpaceGeometry& kg, const PolarParams& p, int cache_slot) {
   if (out_feat.extent(0) > 0) Kokkos::deep_copy(ExecSpace(), out_feat, Real(0));
@@ -1317,7 +1315,7 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
     auto sin_kr = kg.sin_kr;
 
     if (cached && n_k > 0) {
-      // Fast BLAS GEMM path: 100% coalesced C/S matmuls per periodic graph!
+      // BLAS GEMM path: coalesced C/S matmuls per periodic graph
       const int fdim = 4 * n_sig;
       int max_nk = 0;
       for (int b = 0; b < g.n_graphs; ++b) {
@@ -1452,7 +1450,7 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
           });
         });
 
-    // Step 2b: team-parallel projection per atom (all SMs active!)
+    // Step 2b: team-parallel projection per atom
     if (NP > 0)
     Kokkos::parallel_for(
         "mp::ks_feat_proj", TeamPolicy(NP, kTeamSize),
@@ -1469,7 +1467,7 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
           const double rx = pos(i, 0), ry = pos(i, 1), rz = pos(i, 2);
           const double pref = 2.0 * kFieldConst / volumes(b);
 
-          // Reduce up to n_sig * 4 <= 8 (for n_sig=2) values per team!
+          // Reduce up to n_sig * 4 <= 8 values per team
           // Loop over radial widths s (typically n_sig = 2) cleanly using Sum8 for n_sig <= 2.
           for (int s = 0; s < n_sig; ++s) {
             Sum6 fsum;  // [f0, f1_y, f1_z, f1_x, 0, 0]
@@ -1515,9 +1513,7 @@ void gto_features_fwd(Workspace& ws, RView2D out_feat, RView2D q, const BatchedG
   }
 }
 
-// -----------------------------------------------------------------------------
-// GTO Electrostatic Features: Exact Analytic Backward
-// -----------------------------------------------------------------------------
+// GTO electrostatic features: analytic backward
 void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain, RView2D d_feat,
                       RView2D q, const BatchedGraph& g, const KSpaceGeometry& kg,
                       const PolarParams& p, int cache_slot) {
@@ -1692,7 +1688,7 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
           auto sq_use = use_cached ? pg.cached_spec_q[cache_slot] : pg.spec_q;
           for (int s = 0; s < n_sig; ++s) {
             const double sig2_sum = sig_d * sig_d + sig_r[s] * sig_r[s];
-            // Local D_r(k) (no MPI per s!): Re(D_r * Q_global^*) sums across ranks to exact strain!
+            // Local D_r(k) (no MPI per s): Re(D_r * Q_global^*) sums across ranks to exact strain.
             pg.spread_and_rfft(d_feat, s, n_sig + s * 3, kTwoSqrtPi, c1_arr[s], pg.spec_d,
                                nullptr, /*do_allreduce=*/false);
             pg.convolve_feat_bwd_step(sig2_sum, d_strain, b, s == 0, sq_use);
@@ -2136,7 +2132,7 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
           });
         });
 
-    // Step 2b: team-parallel atom backward (dq[4], dpos[3] = 7 doubles!)
+    // Step 2b: team-parallel atom backward (dq[4], dpos[3] = 7 doubles)
     if (NP > 0)
     Kokkos::parallel_for(
         "mp::ks_feat_bwd_atom", TeamPolicy(NP, kTeamSize),
@@ -2233,9 +2229,7 @@ void gto_features_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strai
   }
 }
 
-// -----------------------------------------------------------------------------
-// GTO Electrostatic Coulomb Energy: Forward
-// -----------------------------------------------------------------------------
+// GTO electrostatic Coulomb energy: forward
 void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph& g,
                     const KSpaceGeometry& kg, const PolarParams& p, RView1D per_atom_e) {
   (void)ws;
@@ -2570,9 +2564,7 @@ void gto_energy_fwd(Workspace& ws, RView1D energy, RView2D q, const BatchedGraph
   }
 }
 
-// -----------------------------------------------------------------------------
-// GTO Electrostatic Coulomb Energy: Exact Analytic Backward
-// -----------------------------------------------------------------------------
+// GTO electrostatic Coulomb energy: analytic backward
 void gto_energy_bwd(Workspace& ws, RView2D d_q, RView2D d_pos, RView2D d_strain, RView2D q,
                     const BatchedGraph& g, const KSpaceGeometry& kg, const PolarParams& p,
                     bool reuse_fwd_spec) {

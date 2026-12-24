@@ -1004,7 +1004,7 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain, RView2D a
   RView2D edge_grad = ws.r2("mp:egrad", E, 3);
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-  // Pass 1 (GPU): templated edge_geom_bwd + fused block-reduced strain accumulation!
+  // Pass 1 (GPU): edge_geom_bwd + fused block-reduced strain accumulation
   const int n_blks = (E + EdgeGeomBwdGpuFunctor<false, false>::kBlk - 1) /
                      EdgeGeomBwdGpuFunctor<false, false>::kBlk;
   auto launch_gpu_bwd = [&](auto nb_tag, auto zbl_tag) {
@@ -1024,7 +1024,7 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain, RView2D a
   else if (need_bessel && !do_zbl)  launch_gpu_bwd(std::true_type{}, std::false_type{});
   else                              launch_gpu_bwd(std::true_type{}, std::true_type{});
 
-  // Pass 2 (GPU): warp-parallel coalesced fold into d_pos[N, 3] (+ optional atom_virial[N, 6], zero atomics!)
+  // Pass 2 (GPU): warp-parallel fold into d_pos[N, 3] (+ optional atom_virial[N, 6], no atomics)
   if (do_atom_virial) {
     Kokkos::parallel_for("mp::edge_pos_fold_gpu_v", RangePolicy(0, N * kWarpSize),
                          EdgePosFoldWarpFunctor<true>{dst_off, dst_edges, src_off, vec, edge_grad,
@@ -1035,7 +1035,7 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain, RView2D a
                                                        d_pos, atom_virial});
   }
 #else
-  // Pass 1 (CPU): per-edge dE/d(edge_vec) (zero atomics!)
+  // Pass 1 (CPU): per-edge dE/d(edge_vec) (no atomics)
   Kokkos::parallel_for(
       "mp::edge_geom_bwd", RangePolicy(0, E), KOKKOS_LAMBDA(const int e) {
         const double r = dist(e);
@@ -1217,7 +1217,7 @@ void bwd_edge_geometry(Workspace& ws, RView2D d_pos, RView2D d_strain, RView2D a
         }
       });
 
-  // Pass 3 (CPU): parallel fold into d_strain[B, 6] (parallel over edges even when B == 1!)
+  // Pass 3 (CPU): parallel fold into d_strain[B, 6] (parallel over edges for B == 1 as well)
   for (int b = 0; b < B; ++b) {
     if (!force_virial && !is_pbc(b)) continue;
     // When B == 1 (including ghost/exchange modes where kg.atom_offsets = {0, n_local}),
@@ -1654,7 +1654,7 @@ DeviceGeom Calculator::stage(const std::vector<System>& systems) const {
   dg.Ntot = ntot;
   dg.staged = true;
 
-  // Allocate standalone owned Kokkos views (never aliasing Calculator::ws!).
+  // Allocate standalone owned Kokkos views (do not alias Calculator::ws).
   dg.pos = RView2D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:pos"), ntot, 3);
   dg.sid = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:sid"), ntot);
   dg.spec = IView1D(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg:spec"), ntot);
@@ -2235,9 +2235,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     return out;
   }
 
-  // =========================================================================
-  // 1. Atomic energies + Initial node embedding + Edge geometry
-  // =========================================================================
+  // 1. Atomic energies, initial node embedding, and edge geometry
   RView1D e0_graph = ws.r1("mp:e0_g", B);
   {
     auto ae = m.atomic_energies;
@@ -2303,9 +2301,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
   eval_edge_geometry(bessel, cutoff, sh, node_es_acc, edge_pair, pair_lut, g, m, need_bessel,
                      use_pair_splines);
 
-  // =========================================================================
-  // 2. MACE Backbone Interaction Layers
-  // =========================================================================
+  // 2. MACE backbone interaction layers
   std::vector<IrrepTensor> node_feats_list;
   node_feats_list.reserve(m.num_interactions);
   std::vector<LayerForwardCache> layer_caches(m.num_interactions);
@@ -2356,7 +2352,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       equiv_linear_fwd(node_res, slice_nodes(node_up, N_out), layer.linear_res, false);
     }
 
-    // Edge MLP: conv_tp_weights (skipped completely when 1D cubic Hermite spline is enabled!)
+    // Edge MLP: conv_tp_weights (skipped when 1D cubic Hermite spline is enabled)
     const RadialSpline* tp_sp = active_tp_spline(li);
     if (!tp_sp && E > 0) {
       View2D tp_w_raw =
@@ -2380,7 +2376,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       lc.tp_w = tp_w;
     }
 
-    // Optional density_fn -> denom (only on N_out output nodes!)
+    // Optional density_fn -> denom (on N_out output nodes)
     View1D denom;
     if (layer.has_density && N_out > 0) {
       const RadialSpline* dn_sp = active_dens_spline(li);
@@ -2455,7 +2451,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       lc.denom = denom;
     }
 
-    // conv_tp + scatter -> msg_for_sym -> sym_contraction -> product.linear (ONLY on N_out nodes!)
+    // conv_tp + scatter -> msg_for_sym -> sym_contraction -> product.linear (on N_out nodes)
     const bool need_halo = (has_exch && li < m.num_interactions - 1);
     auto nf_next = IrrepTensor::alloc(ws, lp + ".nf", need_halo ? N : N_out, layer.product.linear.out);
     auto nf_out = slice_nodes(nf_next, N_out);
@@ -2584,7 +2580,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
             });
       }
 
-      // Spin-charge density source head (PolarMACE only; strictly on NP = n_own owned nodes!)
+      // Spin-charge density source head (PolarMACE only; on NP = n_own owned nodes)
       if (layer.has_lr_source && NP > 0) {
         auto lr_out = IrrepTensor::alloc(ws, lp + ".lrs", NP, layer.lr_source.out);
         equiv_linear_fwd(lr_out, slice_nodes(nf_out, NP), layer.lr_source, false);
@@ -2607,7 +2603,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       }
     }
 
-    // 1-cutoff mode exchange: halo-exchange owned node_feats -> 1-hop ghosts before next layer!
+    // 1-cutoff mode exchange: halo-exchange owned node_feats -> 1-hop ghosts before next layer
     if (need_halo) {
       irrep_nodes_forward(ws, nf_next, n_own, g.node_exchange);
     }
@@ -2616,7 +2612,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     node_feats_list.push_back(nf_out);
   }
 
-  // Scale-shift interaction energy per graph + per-atom short-range energy (zero-atomic!)
+  // Scale-shift interaction energy per graph and per-atom short-range energy
   RView1D inter_e_graph = ws.r1("mp:inter_e", B);
   RView1D per_atom_energy = ws.r1("mp:pa_e", N, m.has_polar && n_own < N);
   {
@@ -2652,9 +2648,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
   const double ms_bb_fwd = do_prof ? toc_ms(t0) : 0.0;
   t0 = tic();
 
-  // =========================================================================
-  // 3..6. Polar Block (only when m.has_polar)
-  // =========================================================================
+  // 3..6. Polar block (when m.has_polar)
   IrrepTensor features_mixed;
   ReadoutCache fukui0_ro_cache;
   EquilCache equil0;
@@ -2673,7 +2667,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
           total_e_graph(b) = e0_graph(b) + inter_e_graph(b);
         });
   } else {
-    // Polar Block runs strictly on NP = n_own owned atoms (ZERO ghost compute!)
+    // Polar block runs on NP = n_own owned atoms only (no ghost compute)
     features_mixed = IrrepTensor::alloc(ws, "mp:fmix", NP, pol.feature_mixer[0].out, true);
     if (NP > 0) {
       for (int li = 0; li < m.num_interactions; ++li) {
@@ -3001,9 +2995,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     }
   }
 
-  // =========================================================================
-  // 7. Complete Exact Analytic Backward Pass (if compute_forces)
-  // =========================================================================
+  // 7. Analytic backward pass (if compute_forces)
   const double ms_pol_fwd = do_prof ? toc_ms(t0) : 0.0;
   t0 = tic();
   double ms_pol_bwd = 0.0, ms_bb_bwd = 0.0;
@@ -3013,7 +3005,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
     d_pos = ws.r2("mp:d_pos", N, 3, true);
     d_strain = ws.r2("mp:d_strain", B, 6, true);
     if (compute_atom_virial) atom_virial = ws.r2("mp:atom_v", N, 6, E == 0);
-    // Allocate accumulated gradients on node_feats_list[li] (N_out nodes!)
+    // Allocate accumulated gradients on node_feats_list[li] (N_out nodes)
     std::vector<IrrepTensor> d_nf_list(m.num_interactions);
     for (int li = 0; li < m.num_interactions; ++li) {
       d_nf_list[li] = IrrepTensor::alloc(ws, "mp:dnf_" + std::to_string(li), N_out,
@@ -3030,7 +3022,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       RView2D d_qb_0 = ws.r2("mp:d_qb_0", NP, 4, true);
       RView2D d_qtot = ws.r2("mp:d_qtot", NP, 4, true);
 
-      // 7.1 Coulomb energy backward (reuses global spec_q from gto_energy_fwd in smooth-PME!)
+      // 7.1 Coulomb energy backward (reuses global spec_q from gto_energy_fwd in smooth-PME)
       gto_energy_bwd(ws, d_qtot, d_pos, d_strain, q_tot, g, kg, pol, /*reuse_fwd_spec=*/true);
 
       // 7.2 External field . dipole backward (owned atoms only)
@@ -3114,7 +3106,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
         equiv_linear_bwd(d_pot_last, d_v_up, le.linear_up_v, true);
       }
 
-      // 7.4 Polar recursion backward (shared Workspace prefix "BS" across steps!)
+      // 7.4 Polar recursion backward (shared Workspace prefix "BS" across steps)
       const int n_steps = pol.num_recursion_steps;
       for (int st = n_steps - 1; st >= 0; --st) {
         const auto& fu = pol.field_updates[st];
@@ -3328,7 +3320,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
       }
     }
 
-    // 7.6 Backward through MACE Backbone layers (reverse order!)
+    // 7.6 Backbone backward (reverse layer order)
     if (do_prof) { ms_pol_bwd = toc_ms(t0); t0 = tic(); }
     View2D d_bessel = need_bessel ? ws.n2("mp:d_bessel", E, m.num_bessel, true) : View2D();
     View1D d_cutoff = need_bessel ? ws.n1("mp:d_cutoff", E, true) : View1D();
@@ -3374,7 +3366,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
         }
         readout_bwd(ws, lp + ".ro", d_nf, d_ro_out, layer.readout, lc.ro_cache, true);
 
-        // 2) lr_source backward (PolarMACE only; strictly on NP = n_own owned nodes!)
+        // 2) lr_source backward (PolarMACE only; on NP = n_own owned nodes)
         if (layer.has_lr_source && NP > 0) {
           auto d_nf_p = slice_nodes(d_nf, NP);
           if (layer.lr_zero_charges) {
@@ -3632,7 +3624,7 @@ CoreOutputs compute_core_impl(const Model& m, Workspace& ws, const PairSplineCac
             equiv_linear_bwd(d_carry_sub, d_nf, layer.skip_tp, true);
           }
         }
-        // 1-cutoff mode exchange: reverse-sum ghost gradients back to owning ranks!
+        // 1-cutoff mode exchange: reverse-sum ghost gradients back to owning ranks
         if (has_exch) {
           irrep_nodes_reverse(ws, d_nf_carry, n_own, g.node_exchange);
         }

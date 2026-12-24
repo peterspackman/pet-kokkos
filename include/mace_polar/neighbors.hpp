@@ -20,7 +20,7 @@ namespace mace_polar {
 //   vec[e]   = pos[dst] - pos[src] + shift[e] @ cell[graph]
 //   dist[e]  = |vec[e]|
 // Includes CSR adjacency by sender (src_offsets) AND by receiver (dst_offsets, dst_edges)
-// so both forward scatter and backward gather run with ZERO atomic_adds!
+// so both forward scatter and backward gather run without atomic_add.
 struct BatchedGraph {
   int n_graphs = 0;
   int n_atoms = 0;
@@ -64,7 +64,7 @@ struct BatchedGraph {
 
 // Persistent Verlet-skin candidate neighbor cache owned by Calculator::Impl.
 // Reuses candidate (src, dst, shift) pairs whenever max atom displacement + cell drift < skin,
-// turning steady-state neighbor list construction into a single O(E_cand) device filter pass!
+// turning steady-state neighbor list construction into a single O(E_cand) device filter pass.
 struct NeighborCache {
   bool valid = false;
   bool device_refs_valid = false;

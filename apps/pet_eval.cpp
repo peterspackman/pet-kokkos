@@ -19,9 +19,9 @@
 #include <string>
 #include <vector>
 
+#include "mlip/io.hpp"
 #include "pet/calculator.hpp"
 #include "pet/d3.hpp"
-#include "pet/io.hpp"
 
 #include <memory>
 
@@ -504,7 +504,20 @@ int run(const Args& a) {
     return 0;
   }
 
-  std::vector<pet::System> frames = pet::read_extxyz(a.structure_path);
+  const auto mframes = mlip::read_extxyz(a.structure_path);
+  std::vector<pet::System> frames;
+  frames.reserve(mframes.size());
+  for (const auto& m : mframes) {
+    pet::System s;
+    s.n_atoms = m.n_atoms;
+    s.atomic_numbers = m.atomic_numbers;
+    s.positions = m.positions;
+    s.cell = m.cell;
+    s.pbc = m.pbc;
+    s.charge = static_cast<int>(std::llround(m.total_charge));
+    s.spin_multiplicity = static_cast<int>(std::llround(m.total_spin));
+    frames.push_back(std::move(s));
+  }
   // A model without system_conditioning ignores them: warn, don't fail.
   if (calc_owner && (a.charge != 0 || a.spin != 1)) {
     if (!calc_owner->hypers().system_conditioning)
@@ -530,7 +543,7 @@ int run(const Args& a) {
       if (!calc.supports(z)) {
         std::fprintf(stderr,
                      "pet-eval: frame %zu contains %s (Z=%d), which this model does not support\n",
-                     f, pet::element_symbol(z), z);
+                     f, mlip::element_symbol(z), z);
         return 1;
       }
 
@@ -600,7 +613,7 @@ int run(const Args& a) {
 
     if (a.per_atom && r.per_atom_energy.size() >= eoff + static_cast<std::size_t>(s.n_atoms))
       for (int i = 0; i < s.n_atoms; ++i)
-        std::printf("    %-3s % .10f eV\n", pet::element_symbol(s.atomic_numbers[i]),
+        std::printf("    %-3s % .10f eV\n", mlip::element_symbol(s.atomic_numbers[i]),
                     r.per_atom_energy[eoff + i]);
     if (b < r.energy_uncertainty.size()) {
       std::printf("  energy uncertainty: %.6f eV", r.energy_uncertainty[b]);
@@ -673,7 +686,15 @@ int run(const Args& a) {
     std::size_t off = 0;
     for (std::size_t b = 0; b < frames.size(); ++b) {
       const double e = r.energy[b];
-      pet::write_extxyz(out, frames[b], r.forces.empty() ? nullptr : &r.forces[off], &e);
+      mlip::System ms;
+      ms.n_atoms = frames[b].n_atoms;
+      ms.atomic_numbers = frames[b].atomic_numbers;
+      ms.positions = frames[b].positions;
+      ms.cell = frames[b].cell;
+      ms.pbc = frames[b].pbc;
+      ms.total_charge = static_cast<double>(frames[b].charge);
+      ms.total_spin = static_cast<double>(frames[b].spin_multiplicity);
+      mlip::write_extxyz(out, ms, r.forces.empty() ? nullptr : &r.forces[off], &e);
       off += static_cast<std::size_t>(frames[b].n_atoms) * 3;
     }
   }

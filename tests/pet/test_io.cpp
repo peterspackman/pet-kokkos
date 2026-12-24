@@ -4,28 +4,28 @@
 
 #include <sstream>
 
-#include "pet/io.hpp"
+#include "mlip/io.hpp"
 
 using Catch::Matchers::WithinAbs;
 
 TEST_CASE("element symbols round-trip", "[io]") {
-  CHECK(pet::element_number("H") == 1);
-  CHECK(pet::element_number("C") == 6);
-  CHECK(pet::element_number("Og") == 118);
-  CHECK(std::string(pet::element_symbol(1)) == "H");
-  CHECK(std::string(pet::element_symbol(118)) == "Og");
+  CHECK(mlip::element_number("H") == 1);
+  CHECK(mlip::element_number("C") == 6);
+  CHECK(mlip::element_number("Og") == 118);
+  CHECK(std::string(mlip::element_symbol(1)) == "H");
+  CHECK(std::string(mlip::element_symbol(118)) == "Og");
   // Case is normalized, because files in the wild are not consistent about it.
-  CHECK(pet::element_number("he") == 2);
-  CHECK(pet::element_number("HE") == 2);
+  CHECK(mlip::element_number("he") == 2);
+  CHECK(mlip::element_number("HE") == 2);
   // A numeric species column is legal extxyz.
-  CHECK(pet::element_number("26") == 26);
+  CHECK(mlip::element_number("26") == 26);
   // And an unknown symbol is reported rather than guessed at.
-  CHECK(pet::element_number("Zz") == 0);
-  CHECK(pet::element_number("") == 0);
+  CHECK(mlip::element_number("Zz") == 0);
+  CHECK(mlip::element_number("") == 0);
   // Out-of-range atomic numbers do not walk off the table.
-  CHECK(std::string(pet::element_symbol(0)) == "X");
-  CHECK(std::string(pet::element_symbol(9999)) == "X");
-  CHECK(std::string(pet::element_symbol(-1)) == "X");
+  CHECK(std::string(mlip::element_symbol(0)) == "X");
+  CHECK(std::string(mlip::element_symbol(9999)) == "X");
+  CHECK(std::string(mlip::element_symbol(-1)) == "X");
 }
 
 TEST_CASE("a non-periodic frame reads back", "[io]") {
@@ -35,9 +35,9 @@ TEST_CASE("a non-periodic frame reads back", "[io]") {
       "O 0.0 0.0 0.11926\n"
       "H 0.0 0.76323 -0.47704\n"
       "H 0.0 -0.76323 -0.47704\n");
-  const auto frames = pet::read_extxyz(in);
+  const auto frames = mlip::read_extxyz(in);
   REQUIRE(frames.size() == 1);
-  const pet::System& s = frames[0];
+  const mlip::System& s = frames[0];
   CHECK(s.n_atoms == 3);
   CHECK(s.atomic_numbers == std::vector<int>{8, 1, 1});
   CHECK_THAT(s.positions[2], WithinAbs(0.11926, 1e-12));
@@ -53,9 +53,9 @@ TEST_CASE("a Lattice= entry is read as rows and implies periodicity", "[io]") {
       "1\n"
       "Lattice=\"1 2 3 4 5 6 7 8 9\" Properties=species:S:1:pos:R:3\n"
       "Si 0.1 0.2 0.3\n");
-  const auto frames = pet::read_extxyz(in);
+  const auto frames = mlip::read_extxyz(in);
   REQUIRE(frames.size() == 1);
-  const pet::System& s = frames[0];
+  const mlip::System& s = frames[0];
   for (int i = 0; i < 9; ++i) CHECK_THAT(s.cell[i], WithinAbs(i + 1, 1e-12));
   // No pbc= entry, but a lattice is present -- ASE's writer implies periodic.
   CHECK(s.pbc[0]);
@@ -68,7 +68,7 @@ TEST_CASE("an explicit pbc= entry overrides the lattice default", "[io]") {
       "1\n"
       "Lattice=\"10 0 0 0 10 0 0 0 10\" pbc=\"T T F\" Properties=species:S:1:pos:R:3\n"
       "C 0 0 0\n");
-  const auto frames = pet::read_extxyz(in);
+  const auto frames = mlip::read_extxyz(in);
   REQUIRE(frames.size() == 1);
   CHECK(frames[0].pbc[0]);
   CHECK(frames[0].pbc[1]);
@@ -86,7 +86,7 @@ TEST_CASE("multiple frames and extra columns", "[io]") {
       "1\n"
       "Properties=species:S:1:pos:R:3\n"
       "He 1 1 1\n");
-  const auto frames = pet::read_extxyz(in);
+  const auto frames = mlip::read_extxyz(in);
   REQUIRE(frames.size() == 2);
   CHECK(frames[0].n_atoms == 2);
   CHECK(frames[1].n_atoms == 1);
@@ -96,28 +96,28 @@ TEST_CASE("multiple frames and extra columns", "[io]") {
 TEST_CASE("malformed files are rejected with a message, not silently truncated", "[io]") {
   SECTION("fewer atom lines than the count promises") {
     std::istringstream in("3\ncomment\nH 0 0 0\n");
-    CHECK_THROWS(pet::read_extxyz(in));
+    CHECK_THROWS(mlip::read_extxyz(in));
   }
   SECTION("an unparseable atom line") {
     std::istringstream in("1\ncomment\nH 0 0\n");
-    CHECK_THROWS(pet::read_extxyz(in));
+    CHECK_THROWS(mlip::read_extxyz(in));
   }
   SECTION("an unknown species") {
     std::istringstream in("1\ncomment\nZz 0 0 0\n");
-    CHECK_THROWS(pet::read_extxyz(in));
+    CHECK_THROWS(mlip::read_extxyz(in));
   }
   SECTION("a Lattice with the wrong number of entries") {
     std::istringstream in("1\nLattice=\"1 2 3\"\nH 0 0 0\n");
-    CHECK_THROWS(pet::read_extxyz(in));
+    CHECK_THROWS(mlip::read_extxyz(in));
   }
   SECTION("a missing comment line") {
     std::istringstream in("1\n");
-    CHECK_THROWS(pet::read_extxyz(in));
+    CHECK_THROWS(mlip::read_extxyz(in));
   }
 }
 
 TEST_CASE("writing then reading gives back the same structure", "[io]") {
-  pet::System s;
+  mlip::System s;
   s.n_atoms = 2;
   s.atomic_numbers = {8, 1};
   s.positions = {0.0, 0.5, 1.25, 2.0, -1.5, 0.125};
@@ -127,10 +127,10 @@ TEST_CASE("writing then reading gives back the same structure", "[io]") {
   const double energy = -12.5;
 
   std::ostringstream out;
-  pet::write_extxyz(out, s, forces, &energy);
+  mlip::write_extxyz(out, s, forces, &energy);
 
   std::istringstream in(out.str());
-  const auto back = pet::read_extxyz(in);
+  const auto back = mlip::read_extxyz(in);
   REQUIRE(back.size() == 1);
   CHECK(back[0].n_atoms == s.n_atoms);
   CHECK(back[0].atomic_numbers == s.atomic_numbers);

@@ -94,7 +94,7 @@ void conv_tp_scatter_fwd(IrrepTensor& msg, const IrrepTensor& node_up, View2D sh
                          IView1D edge_src, IView1D dst_offsets, IView1D dst_edges,
                          const ConvTP& tp);
 
-// Fused 1D cubic Hermite spline radial + conv_tp + scatter (zero [E, W] DRAM!)
+// Fused 1D cubic Hermite spline radial + conv_tp + scatter (avoids [E, W] scratch buffer).
 // When spline.n_pairs > 1, edge_pair(e) selects the species-pair spline table [0..n_pairs-1].
 void conv_tp_scatter_fwd_spline(IrrepTensor& msg, const IrrepTensor& node_up, View2D sh,
                                 RView1D edge_dist, IView1D edge_src, IView1D dst_offsets,
@@ -109,7 +109,7 @@ void conv_tp_scatter_bwd(IrrepTensor& d_node_up, View2D d_sh, View2D d_tp_w,
                          const ConvTP& tp, bool compute_d_node_up = true);
 
 // Fused spline VJP: computes d_node_up (if requested), accumulates d_sh and d_edge_dr (dE/dr)
-// with zero [E, W] DRAM traffic and zero RadialMLP backward!
+// avoiding [E, W] DRAM traffic and the RadialMLP backward pass.
 void conv_tp_scatter_bwd_spline(IrrepTensor& d_node_up, View2D d_sh, RView1D d_edge_dr,
                                 const IrrepTensor& d_msg, const IrrepTensor& node_up, View2D sh,
                                 RView1D edge_dist, IView1D edge_src, IView1D edge_dst,

@@ -12,13 +12,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
+#include "mlip/io.hpp"
 #include "pet/calculator.hpp"
-#include "pet/io.hpp"
 
 namespace {
 
@@ -98,7 +99,20 @@ int main(int argc, char** argv) {
   }
   Kokkos::initialize(argc, argv);
   {
-    const std::vector<pet::System> all = pet::read_extxyz(argv[2]);
+    const auto mframes = mlip::read_extxyz(argv[2]);
+    std::vector<pet::System> all;
+    all.reserve(mframes.size());
+    for (const auto& m : mframes) {
+      pet::System s;
+      s.n_atoms = m.n_atoms;
+      s.atomic_numbers = m.atomic_numbers;
+      s.positions = m.positions;
+      s.cell = m.cell;
+      s.pbc = m.pbc;
+      s.charge = static_cast<int>(std::llround(m.total_charge));
+      s.spin_multiplicity = static_cast<int>(std::llround(m.total_spin));
+      all.push_back(std::move(s));
+    }
     const int nb = std::min<int>(argc > 3 ? std::atoi(argv[3]) : 64, static_cast<int>(all.size()));
     const std::vector<pet::System> frames(all.begin(), all.begin() + nb);
     pet::Options opts;

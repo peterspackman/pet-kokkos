@@ -15,7 +15,6 @@ add_library(pet_kokkos STATIC
     d3.cpp
     d3_data.cpp
     checkpoint.cpp
-    io/extxyz.cpp
     ozaki.cpp
     gemm_lowp.cpp
     vesin_neighbors.cpp

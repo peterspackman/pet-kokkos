@@ -288,7 +288,7 @@ ConvTP parse_conv_tp(const json& j, const std::string& label) {
 
 // Merge adjacent identical (l, p) input groups of an EquivLinear so its input irreps
 // are simplified (e.g. PolarMACE L1 linear_1: 10 groups -> 4 groups, turning 10 small
-// GEMMs into 4 big GEMMs and guaranteeing <= 4 output groups for fused conv_tp!).
+// GEMMs into 4 big GEMMs and guaranteeing <= 4 output groups for fused conv_tp).
 void simplify_linear_in(EquivLinear& lin, const std::string& label) {
   const int G_old = lin.in.num_groups();
   if (G_old <= 1) return;
@@ -558,7 +558,7 @@ void align_conv_tp_output(ConvTP& tp, const IrrepsSpec& target, const std::strin
 // Upload spline coefficients either as FP64/FP32 [n_pairs*K*W, 4] or, in FP32/mixed builds
 // with W >= 16 (unless MACE_POLAR_SPLINE_FLOAT4=1), as lossless 8-byte FP32 float2 Hermite
 // knot pairs (y_k, m_k) at k = 0..K [n_pairs*(K+1)*W, 2] (2x smaller table, fits in MI250X 8MB L2,
-// zero quantization error, exact C^1 continuity!).
+// exact C^1 continuity).
 void finalize_spline(RadialSpline& sp, const std::vector<double>& coeff_h, const std::string& label) {
   const int n_pairs = sp.n_pairs;
   const int K = sp.K;
@@ -1055,7 +1055,7 @@ ProductBasisBlock parse_product(const json& j, const SafeTensors& st, const std:
   }
   pb.linear = parse_linear(j.at("linear"), st, label + ".linear");
 
-  // Try projecting onto exact universal coupled CG basis (13/29/49 weights vs 94/410/888!)
+  // Try projecting onto universal coupled CG basis (13/29/49 weights vs 94/410/888)
   const char* env_cb = std::getenv("MACE_POLAR_COUPLED_SYM");
   const bool allow_cb = !(env_cb && env_cb[0] == '0');
   const int n_con = static_cast<int>(pb.contractions.size());

@@ -179,10 +179,10 @@ struct ConvTP {
 // contiguously (16-byte aligned float4 in FP32/mixed for single LDG.E.128 vector loads).
 // When compact_ym == true (FP32/mixed builds, W >= 16), coeff_ym stores exact lossless C^1
 // Hermite knot pairs (y_k, m_k) at k = 0..K as FP32 float2 [n_pairs * (K + 1) * W, 2]
-// (8 bytes/knot = 2x smaller table to fit in GPU L2 cache, zero quantization error!).
+// (8 bytes/knot = 2x smaller table to fit in GPU L2 cache, with exact C^1 continuity).
 struct RadialSpline {
   bool enabled = false;
-  bool sqrt_grid = false;  // if true, knots uniform in u = sqrt(r / r_max) (denser at small r!)
+  bool sqrt_grid = false;  // uniform knots in u = sqrt(r / r_max) for denser short-range resolution
   bool compact_ym = false;
   int n_pairs = 1;
   int K = 0;
@@ -231,7 +231,7 @@ struct ProductBasisBlock {
   EquivLinear linear;
 
   // Fused register-resident coupled CG basis (lmax_in==3, correlation==3, l_out==0..Lmax)
-  // Projects 94/410/888 flat monomial weights onto exact 13/29/49 CG basis weights (14-18x smaller!).
+  // Projects 94/410/888 flat monomial weights onto 13/29/49 CG basis weights (14-18x smaller).
   bool has_coupled_basis = false;
   int coupled_lmax_out = -1;  // 0 (13), 1 (29), or 2 (49)
   int coupled_P = 0;

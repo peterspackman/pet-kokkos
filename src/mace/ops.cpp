@@ -911,7 +911,7 @@ void gate_fwd(IrrepTensor& out, const IrrepTensor& in, const GateSpec& g) {
         out0(n, c) = s_cst * silu_fn(in0(n, c));
       });
 
-  // Gated non-scalar groups (hoist sigmoid_fn outside m = 0..dim -> 3-7x fewer exp calls!)
+  // Gated non-scalar groups (hoist sigmoid_fn outside m = 0..dim)
   int g_off = ns;
   for (std::size_t k = 0; k < g.gated.size(); ++k) {
     const int dim = g.gated[k].dim();

@@ -22,13 +22,3 @@ if(MLIP_ENABLE_PET)
         install(TARGETS pet_eval RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
 endif()
-
-if(MLIP_ENABLE_MACE)
-    add_executable(mace_polar_eval mace_polar_eval.cpp)
-    set_target_properties(mace_polar_eval PROPERTIES OUTPUT_NAME mace-eval)
-    target_link_libraries(mace_polar_eval PRIVATE mace::kokkos nlohmann_json::nlohmann_json mlip_warnings)
-
-    if(MLIP_INSTALL)
-        install(TARGETS mace_polar_eval RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    endif()
-endif()
