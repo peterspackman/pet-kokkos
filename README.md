@@ -43,9 +43,11 @@ uv pip install mlip-kk --extra-index-url https://peterspackman.github.io/mlip-kk
 import mlip_kk
 from mlip_kk.ase import MLIPCalculator
 
-calc = mlip_kk.Calculator("models/mace-polar-1-m")
-res = calc.compute(numbers, positions, cell, pbc=(True, True, True), charge=0.0, spin_multiplicity=1.0)
+# Auto-detects PET, MACE, or MACE-POLAR from the checkpoint
+calc = mlip_kk.Calculator("models/pet-mad-s")
+res = calc.compute(numbers, positions, cell, pbc=(True, True, True))
 
+# ASE calculator (with optional DFT-D3, charge, spin, or external electric field)
 atoms.calc = MLIPCalculator("models/mace-omat-0-medium", d3="pbe")
 ```
 
@@ -53,7 +55,7 @@ A backward-compatible `pet_kokkos` shim (`PETCalculator`) is bundled alongside `
 
 ### LAMMPS (`MLIP-KK`)
 
-Patch a LAMMPS source tree (`stable` or `develop`) and build with `-D PKG_MLIP-KK=ON` (and `-D PKG_KOKKOS=ON` for GPU-resident `mlip/kk`):
+One `MLIP-KK` package provides `pair_style mlip` (CPU) and `pair_style mlip/kk` (GPU-resident Kokkos) for **PET**, **MACE**, and **MACE-POLAR** models (plus backward-compatible `pet` / `pet/kk` aliases). Patch a LAMMPS source tree (`stable` or `develop`) and build with `-D PKG_MLIP-KK=ON`:
 
 ```bash
 ./lammps/patch_lammps.sh /path/to/lammps
@@ -66,23 +68,36 @@ boundary   p p p
 newton     on
 
 # Architecture is auto-detected from MODEL.json; mode auto selects 1-cutoff exchange on >1 MPI ranks
-pair_style mlip/kk models/mace-polar-1-m charge 0 spin 1 efield 0.0 0.0 0.0
+
+# PET (e.g. PET-MAD, PET-MOLS, PET-OMOL)
+pair_style mlip/kk models/pet-mad-s gemm fp16 attn fp16
 pair_coeff * * H O
 
-# MACE + DFT-D3
+# Generic MACE (e.g. MACE-OFF23, MACE-OMAT, MACE-MP) with Grimme DFT-D3
 pair_style mlip/kk models/mace-omat-0-medium d3 pbe d3_damping bj d3_atm no
 pair_coeff * * H C N O
+
+# MACE-POLAR with charge, spin multiplicity, and external electric field
+pair_style mlip/kk models/mace-polar-1-m charge 0 spin 1 efield 0.0 0.0 0.0
+pair_coeff * * H O
 ```
 
-Supports `compute pe/atom`, `compute stress/atom`, `eflag_only` (MC/FEP), backward-compatible `pair_style pet` / `pet/kk` aliases, and GPU-aware multi-rank MPI across PET, MACE, and MACE-POLAR.
+Run on GPU with Kokkos:
+
+```bash
+lmp -k on g 1 -sf kk -pk kokkos newton on neigh half -in in.lmp
+```
+
+Supports `compute pe/atom`, `compute stress/atom`, `eflag_only` (MC/FEP), Grimme DFT-D3, and GPU-aware multi-rank MPI across all three architectures.
 
 | Keyword | Values | Description |
 |---|---|---|
-| `mode` | `auto` \| `images` \| `exchange` \| `ghosts` | Domain decomposition (`auto`: `images` on 1 rank, 1-cutoff `exchange` on >1 ranks) |
+| `mode` | `auto` \| `images` \| `exchange` \| `ghosts` | Domain decomposition (`auto`: `images` on 1 rank, 1-cutoff `exchange` on >1 ranks for PET, MACE, and MACE-POLAR) |
 | `gpu_aware` | `auto` \| `yes` \| `no` | GPU-aware MPI for `exchange` and distributed MACE-POLAR electrostatics |
-| `charge`, `spin`, `efield` | floats | Total charge, spin multiplicity `2S + 1`, and external field `Ex Ey Ez` (V/Å) |
-| `gemm` | `native` \| `tf32` \| `bf16` \| `fp16` \| `tf32x3` \| `fp8` \| `ozaki` | GEMM precision mode |
+| `gemm` | `native` \| `tf32` \| `bf16` \| `fp16` \| `tf32x3` \| `fp8` \| `ozaki` | GEMM precision mode (PET and MACE) |
 | `attn` | `native` \| `tf32` \| `tf32x3` \| `fp16` | Attention precision mode (PET) |
+| `charge`, `spin` | floats | Total charge and spin multiplicity `2S + 1` (conditioned PET and MACE-POLAR) |
+| `efield` | `Ex Ey Ez` (V/Å) | External electric field (MACE-POLAR) |
 | `skin` | float (Å) | Neighbor skin thickness |
 | `d3` | functional name | Enable Grimme DFT-D3 (`d3_damping`, `d3_atm`, `d3_cutoff`, `d3_cn_cutoff`, `d3_atm_cutoff`, `d3_taper`, `d3_tail`, `d3_precision`) |
 
@@ -111,37 +126,39 @@ Sign and unit conventions (uniform across all architectures):
 
 ## Performance
 
-### Multi-GCD MD on AMD MI250X
+Single evaluation (energy, forces, virial, and neighbor list) in fp32 on 648-atom liquid water:
 
-LAMMPS `mlip/kk` liquid water on Pawsey Setonix (ROCm 7.0.1, `MLIP_PME=1`, GPU-aware MPI, 1-cutoff `mode exchange`):
+| model | RTX 4080 SUPER | MI250X (1 GCD) |
+|---|---:|---:|
+| pet-mad-xs | 7.5 ms | 7.2 ms |
+| pet-mad-s | 27.7 ms | 27.1 ms |
+| pet-mad-m | — | 121 ms |
+| pet-omat-l | 206 ms | — |
 
-| Atoms | Model | 1 GCD (ms/step) | 2 GCD (ms/step) | 4 GCD (ms/step) | 4-GCD ns/day (0.5 / 1.0 fs) |
-|---:|---|---:|---:|---:|---:|
-| 648 | `mace-polar-1-s` (FP32, NPT) | 9.82 | — | — | 4.40 / 8.80 *(1 GCD)* |
-| 648 | `mace-polar-1-m` (FP32, NPT) | 15.88 | — | — | 2.72 / 5.44 *(1 GCD)* |
-| 5,184 | `mace-polar-1-s` (FP32, NVT) | 45.80 | 26.63 (`1.72×`) | 19.03 (`2.41×`) | 2.27 / 4.54 |
-| 5,184 | `mace-polar-1-m` (FP32, NPT) | 83.27 | 49.22 (`1.69×`) | 32.18 (`2.59×`) | 1.34 / 2.69 |
-| 5,184 | `mace-off23-small` (FP32, NVT) | 7.37 | 4.76 (`1.55×`) | 3.41 (`2.16×`) | 12.67 / 25.34 |
-| 17,496 | `mace-polar-1-s` (FP32, NVT) | 146.28 | 78.06 (`1.87×`) | 48.02 (`3.05×`) | 0.90 / 1.80 |
-| 17,496 | `mace-polar-1-m` (FP32, NVT) | 269.15 | 147.99 (`1.82×`) | 86.51 (`3.11×`) | 0.50 / 1.00 |
-| 17,496 | `mace-polar-1-m` (BF16, NVT) | 237.93 | 131.61 (`1.81×`) | 79.35 (`3.00×`) | 0.54 / 1.09 |
-| 17,496 | `mace-off23-small` (FP32, NVT) | 21.92 | 12.44 (`1.76×`) | 7.19 (`3.05×`) | 6.01 / 12.02 |
+LAMMPS `mlip/kk` liquid water on MI250X (ROCm 7.0.1, `MLIP_PME=1`, `mode exchange`, fp32, ms/step):
 
-### CPU OpenMP (Ryzen 7 7800X3D, 8 threads)
+| model | atoms | 1 GCD | 2 GCDs | 4 GCDs |
+|---|---:|---:|---:|---:|
+| mace-off23-small | 5,184 | 7.4 | 4.8 | 3.4 |
+| mace-off23-small | 17,496 | 21.9 | 12.4 | 7.2 |
+| mace-polar-1-s | 5,184 | 45.8 | 26.6 | 19.0 |
+| mace-polar-1-s | 17,496 | 146.3 | 78.1 | 48.0 |
+| mace-polar-1-m | 5,184 | 83.3 | 49.2 | 32.2 |
+| mace-polar-1-m | 17,496 | 269.2 | 148.0 | 86.5 |
 
-192-atom periodic water (energy + forces + stress, mixed FP32/FP64, ms/eval):
+CPU OpenMP on 192-atom water (Ryzen 7 7800X3D, 8 threads, ms/eval):
 
-| Model | `mlip-kk` | PyTorch (`mace-torch` / `upet`) | `symmetrix-xl` (ASE) |
-|---|---:|---:|---:|
-| `mace-off23-small` | 4.39 | 156.6 | 11.73 |
-| `mace-off23-medium` | 10.77 | 686.3 | 22.44 |
-| `mace-omat-0-medium` | 15.58 | 902.4 | 30.36 |
-| `mace-polar-1-s` | 40.22 | 747.9 | — |
-| `mace-polar-1-m` | 88.10 | 1,934 | — |
-| `pet-mad-xs` (v1.6) | 53.5 | 105.1 | — |
-| `pet-mad-s` | 272.5 | 416.5 | — |
+| model | mlip-kk | PyTorch |
+|---|---:|---:|
+| mace-off23-small | 4.4 | 157 |
+| mace-off23-medium | 10.8 | 686 |
+| mace-omat-0-medium | 15.6 | 902 |
+| mace-polar-1-s | 40.2 | 748 |
+| mace-polar-1-m | 88.1 | 1934 |
+| pet-mad-xs | 53.5 | 105 |
+| pet-mad-s | 272 | 417 |
 
-See [tools/pet/roofline.md](tools/pet/roofline.md) for PET roofline notes on RTX 4080 SUPER and MI250X.
+See [tools/pet/roofline.md](tools/pet/roofline.md) for the PET roofline breakdown.
 
 ## Building
 
