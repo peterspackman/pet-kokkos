@@ -7,6 +7,7 @@
 // C^T = op(B)^T op(A)^T: B and A swap places, and so do m and n.
 #pragma once
 
+#include "mlip/blas.hpp"
 #include "pet/kokkos.hpp"
 
 #include <algorithm>
@@ -94,14 +95,15 @@ inline GemmMode& gemm_mode() {
 }
 
 // How attention's own products (scores, weights times values, and their
-// adjoints) run: Native fp32 on the CUDA cores; TF32x3, the TF32 kernels with
-// each operand split into two TF32 parts and three products for one (as
-// GemmMode::TF32x3), as accurate as Native (CUDA, compute capability 8.0 and
-// later, else Native); or TF32 on tensor cores, which changes the answer and is
-// off unless asked for. Separate from the GEMM mode, so each can be measured on
-// its own. Process-global, from PET_ATTN=native|tf32|3xtf32; unset, Native
-// (TF32x3, like the GEMM mode's, is opt-in).
-enum class AttentionMode { Native, TF32, TF32x3 };
+// adjoints) run: Native fp32 on the CUDA cores (or fp32 MFMA on AMD CDNA);
+// TF32x3, the TF32 kernels with each operand split into two TF32 parts and
+// three products for one (as GemmMode::TF32x3), as accurate as Native (CUDA,
+// compute capability 8.0 and later, else Native); TF32 on NVIDIA tensor cores;
+// or FP16 on AMD CDNA matrix cores (v_mfma_f32_16x16x16f16, fp32 softmax and
+// accumulation). Separate from the GEMM mode, so each can be measured on its
+// own. Process-global, from PET_ATTN=native|tf32|3xtf32|fp16; unset, Native.
+#define PET_HAS_ATTN_FP16 1
+enum class AttentionMode { Native, TF32, TF32x3, FP16 };
 
 inline AttentionMode default_attention_mode() { return AttentionMode::Native; }
 
@@ -110,10 +112,14 @@ inline AttentionMode parse_attention_mode(const char* e) {
   if (std::strcmp(e, "native") == 0) return AttentionMode::Native;
   if (std::strcmp(e, "tf32") == 0) return AttentionMode::TF32;
   if (std::strcmp(e, "3xtf32") == 0) return AttentionMode::TF32x3;
+  if (std::strcmp(e, "fp16") == 0) return AttentionMode::FP16;
   throw std::runtime_error(std::string("pet: unknown PET_ATTN mode '") + e + "'");
 }
 inline const char* attention_mode_name(AttentionMode m) {
-  return m == AttentionMode::TF32 ? "tf32" : m == AttentionMode::TF32x3 ? "3xtf32" : "native";
+  return m == AttentionMode::TF32     ? "tf32"
+         : m == AttentionMode::TF32x3 ? "3xtf32"
+         : m == AttentionMode::FP16   ? "fp16"
+                                      : "native";
 }
 
 inline AttentionMode& attention_mode() {
@@ -148,17 +154,7 @@ inline std::uintptr_t numerics_key() {
 }
 
 #if defined(KOKKOS_ENABLE_CUDA)
-inline cublasHandle_t blas_handle() {
-  // On Kokkos's stream, so GEMMs are ordered with the kernels around them. Never
-  // destroyed: static destruction would run after Kokkos::finalize.
-  static cublasHandle_t h = [] {
-    cublasHandle_t hh;
-    cublasCreate(&hh);
-    cublasSetStream(hh, Kokkos::DefaultExecutionSpace().cuda_stream());
-    return hh;
-  }();
-  return h;
-}
+inline cublasHandle_t blas_handle() { return mlip::blas::cublas_handle(); }
 // The compute type for an fp32 GEMM: TF32 tensor cores in that mode. (cuBLAS's
 // "fast" bf16 and fp16 compute types only permit down-conversion, and in
 // practice choose the same TF32 kernels; those modes convert explicitly, in
@@ -184,15 +180,7 @@ inline void vendor_gemm(cublasOperation_t oa, cublasOperation_t ob, int m, int n
   cublasDgemm(blas_handle(), oa, ob, m, n, k, &al, A, lda, B, ldb, &be, C, ldc);
 }
 #elif defined(KOKKOS_ENABLE_HIP)
-inline rocblas_handle blas_handle() {
-  static rocblas_handle h = [] {
-    rocblas_handle hh;
-    rocblas_create_handle(&hh);
-    rocblas_set_stream(hh, Kokkos::DefaultExecutionSpace().hip_stream());
-    return hh;
-  }();
-  return h;
-}
+inline rocblas_handle blas_handle() { return mlip::blas::rocblas_handle_get(); }
 inline void vendor_gemm(rocblas_operation oa, rocblas_operation ob, int m, int n, int k, float al,
                         const float* A, int lda, const float* B, int ldb, float be, float* C,
                         int ldc) {
@@ -220,9 +208,21 @@ inline void vendor_gemm(CBLAS_TRANSPOSE oa, CBLAS_TRANSPOSE ob, int m, int n, in
 
 // C(i, j) += b(j): the bias pass for every path that cannot fuse it.
 inline void add_bias(const View2D& C, const View1D& b) {
-  const int n = C.extent(1);
+  const int m = C.extent(0), n = C.extent(1);
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
   Kokkos::parallel_for(
-      "bias", RangePolicy(0, C.extent(0) * n),
+      "bias", RangePolicy(0, m), KOKKOS_LAMBDA(int r) {
+        Net* __restrict__ cp = &C(r, 0);
+        const Net* __restrict__ bp = b.data();
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+        for (int j = 0; j < n; ++j) cp[j] += bp[j];
+      });
+  return;
+#endif
+  Kokkos::parallel_for(
+      "bias", RangePolicy(0, m * n),
       KOKKOS_LAMBDA(int i) { C(i / n, i % n) += b(i % n); });
 }
 
@@ -239,9 +239,9 @@ inline bool lt_gemm_bias(bool ta, bool tb, int m, int n, int k, float alpha, con
     cublasLtMatrixLayout_t a, b, c;
     cublasLtMatmulAlgo_t algo;
   };
-  constexpr std::size_t kWs = 32u << 20;
-  static cublasLtHandle_t lt = [] { cublasLtHandle_t h; cublasLtCreate(&h); return h; }();
-  static void* ws = [] { void* p = nullptr; cudaMalloc(&p, kWs); return p; }();
+  std::size_t kWs = 0;
+  cublasLtHandle_t lt = mlip::blas::cublaslt_handle();
+  void* ws = mlip::blas::cublaslt_workspace(&kWs);
   static std::map<std::tuple<int, bool, bool, int, int, int, int, int, int>, Plan> plans;
   const cublasComputeType_t compute = fp32_compute_type();
   auto [it, fresh] = plans.try_emplace({int(compute), ta, tb, m, n, k, lda, ldb, ldc});
@@ -288,9 +288,9 @@ inline bool lt_gemm_bias(bool ta, bool tb, int m, int n, int k, float alpha, con
     hipblasLtMatmulAlgo_t algo{};
     bool ok = false;
   };
-  constexpr std::size_t kWs = 32u << 20;
-  static hipblasLtHandle_t lt = [] { hipblasLtHandle_t h; hipblasLtCreate(&h); return h; }();
-  static void* ws = [] { void* p = nullptr; (void) hipMalloc(&p, kWs); return p; }();
+  std::size_t kWs = 0;
+  hipblasLtHandle_t lt = mlip::blas::hipblaslt_handle();
+  void* ws = mlip::blas::hipblaslt_workspace(&kWs);
   static auto* plans = new std::map<std::tuple<bool, bool, int, int, int, int, int, int>, Plan>;
   auto [it, fresh] = plans->try_emplace({ta, tb, m, n, k, lda, ldb, ldc});
   Plan& p = it->second;
@@ -395,6 +395,7 @@ inline void gemm(char transA, char transB, Net alpha, const View2D& A, const Vie
         "bias_rows", RangePolicy(0, m), KOKKOS_LAMBDA(int i) {
           for (int j = 0; j < n; ++j) C(i, j) = bias(j);
         });
+  mlip::blas::sync_host_blas_threads();
   ExecSpace().fence();  // A, B and C come from kernels that may still be running
   vendor_gemm(ta ? CblasTrans : CblasNoTrans, tb ? CblasTrans : CblasNoTrans, m, n, k, alpha, A.data(),
               pitch(A), B.data(), pitch(B), bias_first ? Net(1) : beta, C.data(), pitch(C));

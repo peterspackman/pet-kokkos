@@ -15,7 +15,7 @@ import pytest
 import pet_kokkos
 from pet_kokkos import _core
 
-GOLDEN = Path(__file__).resolve().parents[2] / "tests" / "golden"
+GOLDEN = Path(__file__).resolve().parents[2] / "tests" / "pet" / "golden"
 GOLDENS = sorted(GOLDEN.glob("*.json"))
 
 

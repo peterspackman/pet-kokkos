@@ -13,7 +13,7 @@ import pytest
 import pet_kokkos
 from pet_kokkos import _core
 
-REFERENCE = Path(__file__).resolve().parents[2] / "tests" / "golden" / "d3" / "reference.json"
+REFERENCE = Path(__file__).resolve().parents[2] / "tests" / "pet" / "golden" / "d3" / "reference.json"
 CASES = json.loads(REFERENCE.read_text())["cases"]
 
 
