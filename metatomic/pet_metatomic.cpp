@@ -378,7 +378,7 @@ class PetModel final : public metatomic::BaseModel {
                  .cutoff(calc_->cutoff())
                  .full_list(true)
                  .strict(false)
-                 .add_requestor("pet-kokkos")
+                 .add_request("pet-kokkos")
                  .build();
   }
 
@@ -435,9 +435,11 @@ class PetModel final : public metatomic::BaseModel {
         .build();
   }
 
-  std::vector<metatomic::PairListOptions> requested_pair_lists() const override { return {pairs_}; }
+  std::vector<metatomic::PairListOptions> requested_pair_lists(const std::vector<metatomic::Quantity>&) const override {
+    return {pairs_};
+  }
 
-  std::vector<metatomic::Quantity> requested_inputs() const override {
+  std::vector<metatomic::Quantity> requested_inputs(const std::vector<metatomic::Quantity>&) const override {
     if (!calc_->hypers().system_conditioning) return {};
     return {
         metatomic::Quantity::builder().name("charge").unit("e").sample_kind(metatomic::SampleKind::System).build(),
@@ -447,7 +449,10 @@ class PetModel final : public metatomic::BaseModel {
 
   std::vector<metatensor::TensorMap> execute_inner(const std::vector<metatomic::System>& systems,
                                                    std::optional<metatensor::Labels> selected_atoms,
-                                                   const std::vector<metatomic::Quantity>& requested_outputs) override {
+                                                   const std::vector<metatomic::Quantity>& requested_outputs,
+                                                   std::optional<int64_t> stream) override {
+    // Kokkos reads the inputs on its own stream.
+    metatomic::stream_synchronize(pet_metatomic::kokkos_device(), stream);
     bool positions = false, strain = false;
     for (const auto& output : requested_outputs) {
       if (output.name() != "energy") throw metatomic::Error("pet-kokkos: unsupported output '" + output.name() + "'");
