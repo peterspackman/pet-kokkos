@@ -440,7 +440,8 @@ class Calculator {
                     int spin_multiplicity) const {
     check_open();
 #if defined(MLIP_HAVE_PET)
-    if (!pet_calc_) throw std::runtime_error("mlip_kk: analytic response() is only implemented for PET models");
+    if (!pet_calc_)
+      throw std::runtime_error("mlip_kk: analytic Hessian-vector product response() is only implemented for PET models");
     const pet::System s = to_pet_system(
         make_mlip_system(numbers, positions, cell, pbc, double(charge), double(spin_multiplicity), {0, 0, 0}));
     const std::size_t n = s.n_atoms, K = std::max(displacements.shape(0), strains.shape(0));

@@ -36,10 +36,48 @@ class MLIPCalculator(Calculator):
         self.mlip = _MLIP(model, cache_neighbors=cache_neighbors, **options)
         # Backward-compat alias for callers inspecting calc.pet
         self.pet = self.mlip
+        props = ["energy", "free_energy", "energies", "forces", "stress"]
+        if self.mlip.architecture == "mace-polar":
+            props.extend(["charges", "dipole"])
+        self.implemented_properties = props
+        self._last_info: tuple[float, float, tuple[float, float, float]] | None = None
+
+    @staticmethod
+    def _info_state(atoms) -> tuple[float, float, tuple[float, float, float]]:
+        ef = atoms.info.get("external_field", None)
+        if ef is None:
+            ef_tuple = (0.0, 0.0, 0.0)
+        else:
+            arr = np.asarray(ef, dtype=np.float64).reshape(3)
+            ef_tuple = (float(arr[0]), float(arr[1]), float(arr[2]))
+        return (
+            float(atoms.info.get("charge", 0.0)),
+            float(atoms.info.get("spin", 1.0)),
+            ef_tuple,
+        )
+
+    def reset(self):
+        super().reset()
+        self._last_info = None
+
+    def check_state(self, atoms, tol=1e-15):
+        changes = super().check_state(atoms, tol=tol)
+        if atoms is not None and self._last_info is not None:
+            cur = self._info_state(atoms)
+            prev = self._last_info
+            if (
+                abs(cur[0] - prev[0]) > tol
+                or abs(cur[1] - prev[1]) > tol
+                or any(abs(a - b) > tol for a, b in zip(cur[2], prev[2]))
+            ):
+                changes.append("info")
+        return changes
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         super().calculate(atoms, properties, system_changes)
         atoms = self.atoms
+        charge, spin, efield = self._info_state(atoms)
+        self._last_info = (charge, spin, efield)
         pbc = tuple(bool(p) for p in atoms.pbc)
         cell = np.asarray(atoms.cell.array, dtype=np.float64) if any(pbc) else None
         want_forces = any(p in properties for p in ("forces", "stress"))
@@ -49,9 +87,9 @@ class MLIPCalculator(Calculator):
             cell,
             pbc,
             forces=want_forces,
-            charge=float(atoms.info.get("charge", 0.0)),
-            spin_multiplicity=float(atoms.info.get("spin", 1.0)),
-            external_field=atoms.info.get("external_field", None),
+            charge=charge,
+            spin_multiplicity=spin,
+            external_field=efield,
         )
         self.results["energy"] = self.results["free_energy"] = float(r["energy"])
         self.results["energies"] = np.array(r["energies"])

@@ -1,4 +1,4 @@
-"""Finding MLIP models (PET, MACE, MACE-POLAR), and fetching published PET models."""
+"""Finding and downloading published MLIP models (PET, MACE, MACE-POLAR)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ def data_dir() -> Path:
 
 
 def download(name: str, directory: str | os.PathLike | None = None) -> Path:
-    """Download a published PET model into ``directory`` (default ``data_dir()``)."""
+    """Download a published model into ``directory`` (default ``data_dir()``)."""
     target = Path(directory) if directory is not None else data_dir()
     target.mkdir(parents=True, exist_ok=True)
     for suffix in (".json", ".safetensors"):

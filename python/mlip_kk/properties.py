@@ -1,6 +1,6 @@
 """Second-derivative properties: Hessians, vibrations, phonons, elastic tensors.
 
->>> from pet_kokkos import Calculator, properties
+>>> from mlip_kk import Calculator, properties
 >>> calc = Calculator("pet-mad-s")
 >>> vib = properties.vibrations(calc, atoms)            # cm^-1
 >>> el = properties.elastic_tensor(calc, crystal)        # GPa
@@ -111,10 +111,25 @@ def _structure(s):
     return np.asarray(numbers), positions, cell, pbc
 
 
+def _info_cond(s):
+    info = getattr(s, "info", None)
+    if not isinstance(info, dict):
+        return 0.0, 1.0, (0.0, 0.0, 0.0)
+    q = float(info.get("charge", 0.0))
+    sp = float(info.get("spin", 1.0))
+    ef = info.get("external_field", None)
+    if ef is None:
+        ef_tuple = (0.0, 0.0, 0.0)
+    else:
+        arr = np.asarray(ef, dtype=np.float64).reshape(3)
+        ef_tuple = (float(arr[0]), float(arr[1]), float(arr[2]))
+    return q, sp, ef_tuple
+
+
 def _check(calc):
     if getattr(calc, "non_conservative", False):
         raise ValueError(
-            "pet_kokkos.properties: this Calculator has non_conservative=True; those forces are not the "
+            "mlip_kk.properties: this Calculator has non_conservative=True; those forces are not the "
             "energy's gradient, so their derivatives are not a Hessian")
 
 
@@ -159,17 +174,20 @@ def response(calc, structure, displacements=None, strains=None, *, method: str =
     if points not in STENCILS:
         raise ValueError(f"points must be one of {sorted(STENCILS)}")
     numbers, x, cell, pbc = _structure(structure)
+    q, sp, ef = _info_cond(structure)
+    has_cond = q != 0.0 or sp != 1.0 or any(v != 0.0 for v in ef)
     n = len(numbers)
     periodic = cell is not None and any(pbc)
     disp = np.zeros((0, n, 3)) if displacements is None else np.asarray(displacements, dtype=np.float64).reshape(-1, n, 3)
     eps = np.zeros((0, 3, 3)) if strains is None else np.asarray(strains, dtype=np.float64).reshape(-1, 3, 3)
     if len(eps) and not periodic:
         raise ValueError("strain directions need a periodic structure")
-    if method != "fd":
+    if method != "fd" and (method == "exact" or getattr(calc, "architecture", "pet") == "pet"):
         try:
-            return _exact(calc, (numbers, x, cell, pbc), disp, eps)
+            return _exact(calc, (numbers, x, cell, pbc), disp, eps, charge=int(round(q)), spin_multiplicity=int(round(sp)))
         except RuntimeError as e:
-            if method == "exact" or "Hessian-vector product" not in str(e):
+            msg = str(e)
+            if method == "exact" or ("Hessian-vector product" not in msg and "only implemented for PET" not in msg):
                 raise
     _check_fd_precision(allow_reduced_precision)
     stencil = STENCILS[points]
@@ -177,11 +195,13 @@ def response(calc, structure, displacements=None, strains=None, *, method: str =
     def structures() -> Iterator[tuple]:
         for d in disp:
             for o, _ in stencil:
-                yield numbers, x + (o * step) * d, cell, pbc
+                item = (numbers, x + (o * step) * d, cell, pbc)
+                yield (*item, q, sp, ef) if has_cond else item
         for e in eps:
             for o, _ in stencil:
                 deform = np.eye(3) + (o * strain_step) * e
-                yield numbers, x @ deform.T, cell @ deform.T, pbc
+                item = (numbers, x @ deform.T, cell @ deform.T, pbc)
+                yield (*item, q, sp, ef) if has_cond else item
 
     K = len(disp) + len(eps)
     forces = np.zeros((K, n, 3))
@@ -202,12 +222,12 @@ def response(calc, structure, displacements=None, strains=None, *, method: str =
     return Response(forces, virial)
 
 
-def _exact(calc, structure, disp, eps):
+def _exact(calc, structure, disp, eps, *, charge: int = 0, spin_multiplicity: int = 1):
     numbers, x, cell, pbc = structure
     n = len(numbers)
     u = np.concatenate([disp, np.zeros((len(eps), n, 3))])
     e = np.concatenate([np.zeros((len(disp), 3, 3)), eps])
-    r = calc.response(numbers, x, cell, pbc, displacements=u, strains=e)
+    r = calc.response(numbers, x, cell, pbc, displacements=u, strains=e, charge=charge, spin_multiplicity=spin_multiplicity)
     return Response(np.asarray(r["forces"]), np.asarray(r["virial"]))
 
 
@@ -639,7 +659,7 @@ def elastic_tensor(calc, structure, *, relaxed_ions: bool = True, rcond: float =
         try:
             X, its = _block_pcg(op, op._project(L), solve, rtol, maxiter)
         except _NotConverged as e:
-            warnings.warn(f"pet_kokkos.properties.elastic_tensor: {e}; building the Hessian instead", stacklevel=2)
+            warnings.warn(f"mlip_kk.properties.elastic_tensor: {e}; building the Hessian instead", stacklevel=2)
         else:
             C = C0 - L.T @ X / V
             asym = float(np.abs(C - C.T).max()) * EV_A3_TO_GPA
@@ -666,7 +686,7 @@ def elastic_tensor(calc, structure, *, relaxed_ions: bool = True, rcond: float =
         keep = order[3:]
         if w[keep].min() < -1e-4 * np.abs(w).max():
             warnings.warn(
-                f"pet_kokkos.properties.elastic_tensor: the Hessian has negative eigenvalues (down to "
+                f"mlip_kk.properties.elastic_tensor: the Hessian has negative eigenvalues (down to "
                 f"{w[keep].min():.3g} eV/A^2): the atoms are not at a minimum, and the relaxed-ion tensor "
                 "divides by those modes. Relax the structure first.", stacklevel=2)
         keep = keep[np.abs(w[keep]) > rcond * np.abs(w).max()]
@@ -721,7 +741,7 @@ def phonons(calc, structure, supercell_matrix, *, primitive_matrix="auto", sympr
         from phonopy import Phonopy
         from phonopy.structure.atoms import PhonopyAtoms
     except ImportError as e:
-        raise ImportError("pet_kokkos.properties.phonons needs phonopy (pip install phonopy)") from e
+        raise ImportError("mlip_kk.properties.phonons needs phonopy (pip install phonopy)") from e
     numbers, x, cell, pbc = _structure(structure)
     if cell is None or not all(pbc):
         raise ValueError("phonons needs a structure periodic in all three directions")

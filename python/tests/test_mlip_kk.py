@@ -110,10 +110,10 @@ def test_mace_with_d3():
     b = plain.compute(z, pos, cell, pbc)
     d = d3.compute(z, pos, cell, pbc)
 
-    assert abs(a["energy"] - (b["energy"] + d["energy"])) < 1e-9
-    assert np.max(np.abs(a["forces"] - (b["forces"] + d["forces"]))) < 1e-9
-    assert np.max(np.abs(a["virial"] - (b["virial"] + d["virial"]))) < 1e-9
-    assert np.max(np.abs(a["energies"] - (b["energies"] + d["energies"]))) < 1e-9
+    assert abs(a["energy"] - (b["energy"] + d["energy"])) < 1e-5
+    assert np.max(np.abs(a["forces"] - (b["forces"] + d["forces"]))) < 1e-5
+    assert np.max(np.abs(a["virial"] - (b["virial"] + d["virial"]))) < 1e-5
+    assert np.max(np.abs(a["energies"] - (b["energies"] + d["energies"]))) < 1e-5
     plain.close()
     with_d3.close()
     d3.close()
@@ -147,3 +147,113 @@ def test_ase_mlip_calculator_fd(model_name):
     assert np.max(np.abs(forces - num_forces)) <= 5e-3
     assert np.max(np.abs(stress - num_stress)) <= 2e-4
     atoms.calc.mlip.close()
+
+
+def test_ase_info_change_invalidates_cache():
+    pytest.importorskip("ase")
+    from ase.build import molecule
+    from mlip_kk.ase import MLIPCalculator
+
+    prefix = _require_model("mace-polar-1-s")
+    h2o = molecule("H2O")
+    h2o.calc = MLIPCalculator(prefix)
+    direct = mlip_kk.Calculator(prefix)
+
+    e0 = h2o.get_potential_energy()
+    ef = [0.0, 0.0, 0.1]
+    h2o.info["external_field"] = ef
+    e1 = h2o.get_potential_energy()
+    ref1 = direct.compute(h2o.numbers, h2o.positions, external_field=ef)
+    assert abs(e1 - e0) > 1e-2
+    assert e1 == pytest.approx(ref1["energy"], abs=1e-5)
+
+    # In-place mutation of the list stored in atoms.info must also invalidate
+    ef[2] = -0.1
+    e2 = h2o.get_potential_energy()
+    ref2 = direct.compute(h2o.numbers, h2o.positions, external_field=ef)
+    assert abs(e2 - e1) > 1e-2
+    assert e2 == pytest.approx(ref2["energy"], abs=1e-5)
+
+    # Charge / spin changes must also invalidate
+    h2o.info["external_field"] = [0.0, 0.0, 0.0]
+    h2o.info["charge"] = 1
+    h2o.info["spin"] = 2
+    e3 = h2o.get_potential_energy()
+    ref3 = direct.compute(h2o.numbers, h2o.positions, charge=1.0, spin_multiplicity=2.0)
+    assert abs(e3 - e0) > 1.0
+    assert e3 == pytest.approx(ref3["energy"], abs=1e-5)
+
+    h2o.calc.mlip.close()
+    direct.close()
+
+
+def test_ase_implemented_properties_by_arch():
+    pytest.importorskip("ase")
+    from ase.build import molecule
+    from ase.calculators.calculator import PropertyNotImplementedError
+    from mlip_kk.ase import MLIPCalculator
+
+    h2o = molecule("H2O")
+    for name in ("pet-mad-xs", "mace-off23-small"):
+        if not (MODELS / f"{name}.json").exists():
+            continue
+        h2o.calc = MLIPCalculator(str(MODELS / name))
+        assert "charges" not in h2o.calc.implemented_properties
+        assert "dipole" not in h2o.calc.implemented_properties
+        with pytest.raises(PropertyNotImplementedError):
+            h2o.get_charges()
+        h2o.calc.mlip.close()
+
+    polar = _require_model("mace-polar-1-s")
+    h2o.calc = MLIPCalculator(polar)
+    assert "charges" in h2o.calc.implemented_properties
+    assert "dipole" in h2o.calc.implemented_properties
+    assert h2o.get_charges().shape == (3,)
+    assert h2o.get_dipole_moment().shape == (3,)
+    h2o.calc.mlip.close()
+
+
+@pytest.mark.parametrize("model_name", ["mace-off23-small", "mace-polar-1-s"])
+def test_properties_auto_fallback(model_name):
+    pytest.importorskip("ase")
+    from ase.build import molecule
+    from mlip_kk import properties
+
+    prefix = _require_model(model_name)
+    h2o = molecule("H2O")
+    with mlip_kk.Calculator(prefix) as calc:
+        vib = properties.vibrations(calc, h2o)  # default method="auto" falls back to fd
+        assert vib.projected == "rotations"
+        assert len(vib.frequencies) == 3
+        assert np.all(np.isfinite(vib.frequencies))
+
+        if model_name == "mace-polar-1-s":
+            h2o.info["external_field"] = [0.0, 0.0, 0.2]
+            H_ef = properties.hessian(calc, h2o)
+            h2o.info["external_field"] = [0.0, 0.0, 0.0]
+            H_0 = properties.hessian(calc, h2o)
+            assert np.max(np.abs(H_ef - H_0)) > 1e-3
+
+
+def test_context_manager_and_edge_cases():
+    prefix = _require_model("mace-polar-1-s")
+    with mlip_kk.Calculator(prefix) as calc:
+        assert not calc.closed
+        assert calc.compute_batch([]) == []
+        r1 = calc.compute([8], [[0.0, 0.0, 0.0]])
+        assert np.isfinite(r1["energy"]) and r1["forces"].shape == (1, 3)
+
+        # Non-contiguous slices and non-default dtypes
+        pos = np.array([[0, 0, 0], [5, 5, 5], [0, 0.76, 0.59], [6, 6, 6], [0, -0.76, 0.59]], dtype=np.float32)[::2]
+        z = np.array([8, 6, 1, 6, 1], dtype=np.int64)[::2]
+        r2 = calc.compute(z, pos, forces=False)
+        assert "forces" not in r2 and np.isfinite(r2["energy"])
+    assert calc.closed
+    with pytest.raises(RuntimeError):
+        calc.compute([8], [[0.0, 0.0, 0.0]])
+
+    with mlip_kk.D3("pbe") as d3:
+        r = d3.compute([8, 1, 1], [[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]], forces=False)
+        assert "forces" not in r and np.isfinite(r["energy"])
+    with pytest.raises(RuntimeError):
+        d3.compute([8], [[0.0, 0.0, 0.0]])

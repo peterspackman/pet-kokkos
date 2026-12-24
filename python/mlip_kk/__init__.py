@@ -142,6 +142,12 @@ class D3:
     def close(self) -> None:
         self._d3.close()
 
+    def __enter__(self) -> "D3":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     def __repr__(self) -> str:
         p = self.params
         return f"D3({self.functional!r}, damping={p['damping']!r}, s9={p['s9']})"
@@ -278,8 +284,18 @@ class Calculator:
     def memory_report(self) -> str:
         return self._calc.memory_report()
 
+    @property
+    def closed(self) -> bool:
+        return self._calc.closed
+
     def close(self) -> None:
         self._calc.close()
+
+    def __enter__(self) -> "Calculator":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 @atexit.register
