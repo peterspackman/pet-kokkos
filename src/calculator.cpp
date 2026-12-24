@@ -911,7 +911,8 @@ Calculator::Totals Calculator::compute_step(const DeviceArrays& a, const double*
 
 double Calculator::ghost_cutoff() const {
   const Hypers& h = impl_->ckpt.hypers;
-  const double pet = (h.num_gnn_layers + (h.adaptive() ? 1 : 0)) * h.cutoff;
+  const int feedforward = h.featurizer_type == FeaturizerType::FeedForward ? 1 : 0;
+  const double pet = (h.num_gnn_layers + feedforward + (h.adaptive() ? 1 : 0)) * h.cutoff;
   return impl_->d3 ? std::max(pet, impl_->d3->ghost_cutoff(false)) : pet;
 }
 
