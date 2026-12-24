@@ -152,14 +152,17 @@ def unwrap(model):
     """The PET module itself, out of any wrapper (composition and scaler
     attached; it exposes .additive_models, .scaler, .atomic_types, plus the
     network itself -- see pet_backbone())."""
-    if not (hasattr(model, "gnn_layers") or hasattr(model, "backend")):
-        model = getattr(model, "model", model)
-    # Newer metatrain versions keep the composition and scaler on the wrapper.
-    if hasattr(model, "core") and not hasattr(model.core, "scaler"):
-        core = model.core
-        core.additive_models = model.additive_models
-        core.scaler = model.scaler
-        model = core
+    while not (hasattr(model, "gnn_layers") or hasattr(model, "backend")):
+        if hasattr(model, "core"):
+            core = model.core
+            if not hasattr(core, "scaler") and hasattr(model, "scaler"):
+                core.additive_models = model.additive_models
+                core.scaler = model.scaler
+            model = core
+        elif hasattr(model, "model"):
+            model = model.model
+        else:
+            break
     return model
 
 
@@ -269,24 +272,34 @@ def extract_llpr(raw, target: str):
     needs only a triangular matrix-vector product. The ensemble's linear layer
     (members x features, no bias) comes along when there is one.
     """
-    if not hasattr(raw, "llpr_ensemble_layers"):
+    llpr = getattr(raw, "core", raw)
+    if hasattr(llpr, "llpr_ensemble_layers"):
+        name = "energy_uncertainty" if target == "energy" else f"mtt::aux::{target}_uncertainty"
+        if name not in llpr.supported_outputs():
+            return None
+        L = llpr._get_cholesky(name).detach().double()
+        multiplier = float(llpr._get_multiplier(name).reshape(-1)[0])
+        layer = llpr.llpr_ensemble_layers[target] if target in llpr.llpr_ensemble_layers else None
+    elif hasattr(llpr, "targets") and target in llpr.targets:
+        t = llpr.targets[target]
+        L = t.covariances[0].cholesky.detach().double()
+        multiplier = float(t.multipliers.reshape(-1)[0])
+        layer = t.ensemble_layers[0] if getattr(t, "has_ensemble", False) and len(t.ensemble_layers) > 0 else None
+    else:
         return None
-    name = "energy_uncertainty" if target == "energy" else f"mtt::aux::{target}_uncertainty"
-    if name not in raw.supported_outputs():
-        return None
-    L = raw._get_cholesky(name).detach().double()
-    multiplier = float(raw._get_multiplier(name).reshape(-1)[0])
     if not math.isfinite(multiplier):
         return None  # never calibrated
     inv = torch.linalg.solve_triangular(L, torch.eye(L.shape[0], dtype=torch.float64), upper=False)
     meta = {"multiplier": multiplier, "features": int(L.shape[0])}
     tensors = {"llpr.energy.inv_cholesky": inv.contiguous()}
-    layer = raw.llpr_ensemble_layers[target] if target in raw.llpr_ensemble_layers else None
     if layer is not None:
-        if layer.bias is not None:
+        if getattr(layer, "bias", None) is not None:
             raise SystemExit("LLPR ensemble layer with a bias: not implemented")
-        tensors["llpr.energy.ensemble"] = layer.weight.detach().double().contiguous()
-        meta["ensemble"] = int(layer.weight.shape[0])
+        w = getattr(layer, "weight", None)
+        if w is None:
+            w = next(iter(layer.parameters()))
+        tensors["llpr.energy.ensemble"] = w.detach().double().contiguous()
+        meta["ensemble"] = int(w.shape[0])
     return {"meta": {"energy": meta}, "tensors": tensors}
 
 
