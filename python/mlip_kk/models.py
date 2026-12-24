@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ._backend import core as _core
 
-REPOSITORY = "peterspackman/pet-kokkos-models"
+REPOSITORY = "peterspackman/mlip-kk-models"
 _URL = "https://huggingface.co/{repo}/resolve/main/{file}"
 
 
